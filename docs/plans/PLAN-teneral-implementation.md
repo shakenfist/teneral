@@ -1348,6 +1348,33 @@ chosen to defer to here, so that we do not forget them.
   to carry a framework is a packaging decision and belongs with the
   rest of the deployment, so the packaging phase should make it.
 
+* **A zone's serial can go backwards, and nothing notices because
+  nothing reads it.** It is derived rather than stored: the greatest
+  cursor sequence among the zone row and the static records inside
+  it. Deleting the newest record therefore lowers it. Nothing
+  compares serials here -- zone transfer is refused, there is no
+  secondary and no NOTIFY -- so the defect is latent rather than
+  live, and it belongs to whichever phase adds a secondary. Two
+  fixes would close it, each with a cost: a serial column, which is
+  a migration and the bookkeeping the derivation exists to avoid;
+  or the store's own global cursor, which is monotonic but advances
+  on every write anywhere, so a secondary would re-transfer every
+  zone whenever an unrelated lease moved. Deciding between them
+  wants the consumer that cares.
+* **`ring` is in `Cargo.lock` and in no build, and a future
+  advisory against it could still fail CI.** `hickory-proto`'s
+  `std` feature carries the weak reference `"ring?/std"`, which
+  enables ring's own `std` feature only if something else has
+  already enabled ring; nothing has, because `dnssec-ring` is off.
+  Cargo records a lockfile entry for the referenced optional
+  dependency anyway, so `ring` and `untrusted` sit in the lockfile
+  while `cargo tree -e normal` and every build's compile lines show
+  neither. `cargo deny check advisories` reads the lockfile rather
+  than the build graph, so a RUSTSEC advisory against `ring` would
+  fail the supply-chain lane over a crate this project never
+  compiles. The fix, when that day comes, is an advisory ignore
+  naming the crate and this reason -- not an `exceptions` entry,
+  which is about licences.
 * **A static record can only be an address record.** The store's
   `static_record` table CHECKs its type against a list that holds
   `a` and nothing else, so the alias to something off-network that

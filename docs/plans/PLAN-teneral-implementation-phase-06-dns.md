@@ -592,6 +592,20 @@ wrap, which is written into `docs/dns.md` with the arithmetic that
 says when: at a million writes a day, something over eleven
 thousand years.
 
+**"Monotonic by construction" was wrong, and step 6e found it.**
+The serial is the greatest cursor sequence among the zone row and
+the static records inside it, so **deleting the newest record
+lowers it**. A serial that goes backwards is a real protocol defect
+wherever anything compares serials, and here nothing does -- no
+AXFR, no NOTIFY, no secondary -- so what this costs is not a bug
+today but a latent one for whichever phase adds a secondary. The
+master plan's *Future work* carries it with the two fixes that
+would close it. The decision stands: a serial nothing reads is not
+worth a column, and the alternative that is genuinely monotonic --
+the store's own global cursor -- advances on every write anywhere,
+which would make a future secondary re-transfer every zone on
+every unrelated change.
+
 ### 10. An authoritative-only network answers REFUSED outside its zones
 
 A network with no upstreams (decision 5) is asked for
@@ -670,6 +684,17 @@ there is nothing below the IP layer worth carrying. The comparison
 is field-wise over the header flags, the counts, each section's
 records and the TTLs, and reports every difference rather than the
 first -- which is what phase 5 built the comparison to do.
+
+**Expect a length difference that is not a defect.** Step 6e
+measured hickory writing an answer's owner name uncompressed, so a
+`printer.lan` A reply is 56 octets where a compressing server's is
+45. A case comparing whole datagram lengths against a dnsmasq
+capture fails on that alone, so the length is either declared
+divergent with this as its reason or compared only where both
+implementations encode the same way. Message compression is
+optional in RFC 1035 section 4.1.4 and a conforming receiver must
+accept either form, so this is a divergence to assert rather than a
+bug to fix.
 
 A case names its protocol, and the harness refuses a case whose
 protocol it has no subject for. That is the check that keeps a
@@ -909,9 +934,18 @@ than ticking it.
    `.github/workflows/` and the `Makefile` could not find before
    this phase.
 5. No `rustls`, `ring`, `aws-lc` or other TLS or crypto provider
-   appears in `Cargo.lock`, and the `hickory-server` feature list
-   in `teneral-dns/Cargo.toml` carries a comment per feature
-   saying what needed it.
+   **is compiled**, proved by `cargo tree --workspace -e normal`
+   and by no such crate appearing in a build's compile lines, and
+   the `hickory-server` feature list in `teneral-dns/Cargo.toml`
+   carries a comment per feature saying what needed it. This item
+   said "appears in `Cargo.lock`" until step 6e showed that to be
+   the wrong test: `hickory-proto`'s `std` feature carries the weak
+   reference `"ring?/std"`, which enables ring's own `std` only if
+   something else has already enabled ring -- nothing has -- but
+   cargo records a lockfile entry for the referenced optional
+   dependency regardless. `ring` and `untrusted` are therefore in
+   `Cargo.lock` and in no build, which was verified at
+   `hickory-proto-0.26.4/Cargo.toml:99` rather than inferred.
 6. The schema version is 11, the migrations are forward-only, and
    a store created by 0001-0009 opens, reports no zones, and
    reports client-supplied names as not accepted, without an
@@ -1364,3 +1398,77 @@ nothing has gone wrong, which is the one way these differ from
 `cross_network_answers`, whose zero is the alarm. `ARCHITECTURE.md`
 is corrected again for the same reason as in 6b; its claim about
 listening on no TCP port is the one sentence left for 6g.
+
+**2026-11-29, AEDT. Step 6e: decision 2 holds -- a custom
+`ZoneHandler` over the binding store works, and there is no cache in
+this front-end.** The `teneral-dns` crate exists, 441 tests pass, up
+from 420, and the phase's one real technical unknown is closed in
+the affirmative. The trait is `#[async_trait] pub trait ZoneHandler:
+Send + Sync` and with no features enabled it wants seven items.
+
+Two things had to be done to satisfy it, and one is worth recording
+because it will shape 6f and 6g. `origin()` returns a borrow, so the
+handler owns a `LowerName`. And `#[async_trait]` boxes a future that
+must be `Send`, while `ReadHandle` is `Send` and **not** `Sync`, so a
+`&dyn ReadHandle` held across an await does not compile; the view is
+passed as `&mut dyn ReadHandle` instead. Unique access is the right
+shape for a view in any case. One compile error found it.
+
+The feature set is **empty**. `default-features = false` and nothing
+added, reached from nothing as decision 16 asked, with each feature
+left off recorded against what would need it: `resolver` is 6f's
+because it gates the forwarder, `metrics` stays off per decision 15,
+and the DoT, DoH, QUIC and DNSSEC features are what keep TLS out.
+Nineteen third-party crates are actually compiled for Linux, against
+thirty-four lockfile entries added.
+
+That gap is a finding against this phase's own definition of done,
+and the item was wrong rather than the result.
+`hickory-proto-0.26.4/Cargo.toml:99` carries `"ring?/std"` inside its
+`std` feature -- a weak reference that enables ring's own `std` only
+if something else has already enabled ring, which nothing has --
+and cargo records a lockfile entry for the referenced optional
+dependency anyway. So `ring` and `untrusted` are in `Cargo.lock`,
+and `cargo tree --workspace -e normal` and every build's compile
+lines contain neither. The management session verified both ends of
+that before rewording item 5 from "appears in `Cargo.lock`" to "is
+compiled". One consequence is in *Future work*: `cargo deny check
+advisories` reads the lockfile rather than the build graph, so an
+advisory against `ring` would one day fail the supply-chain lane
+over a crate this project never compiles.
+
+Decision 9 was also wrong, and the step said so plainly. The serial
+is the greatest cursor among the zone row and its static records, so
+deleting the newest record **lowers** it -- it is not "monotonic by
+construction". Nothing compares serials here, so the defect is
+latent rather than live, and it is in *Future work* with the two
+fixes and what each costs. The decision itself stands.
+
+Twenty-one tests, every one of them two networks publishing `lan`
+and both holding `printer.lan` at different addresses, served on two
+loopback sockets with a catalog each. They pin the flags word and
+the section counts by reading the twelve-octet header by hand rather
+than asking hickory's builder, which is what makes them evidence
+about bytes. Among them: the TTL split from decision 13 proved in
+one process on one name, a lapsed lease's name vanishing with
+nothing swept, a zone deleted through the API ceasing to be
+authoritative at once while the other network is untouched, and
+three hostile query names denied rather than erroring.
+
+One measured encoding fact is carried into decision 12 for 6h:
+hickory writes an answer's owner name uncompressed, so a
+`printer.lan` A reply is 56 octets where a compressing server's is
+45. A length comparison against a dnsmasq capture will fail on that
+alone, and compression is optional in RFC 1035 section 4.1.4, so it
+is a divergence to assert rather than a defect to chase.
+
+Ten judgements, all accepted. The two that a reader should know
+about: `ANY` is answered as `A`, an address record being the only
+type a name below the apex can hold; and there are no apex NS
+records, so an NS query at the apex is NODATA -- the reference's
+declared authoritative zone was measured emitting one, so this is a
+divergence, and it is tolerable only because nothing here delegates
+or transfers. `AGENTS.md` and `ARCHITECTURE.md` were corrected again
+on 6b's precedent, which also retired a stale sentence claiming the
+repository has no remote and that no CI lane has ever run; four
+merged pull requests say otherwise.

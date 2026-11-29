@@ -1,9 +1,10 @@
 # Architecture
 
 **This describes the intended shape of the system. The binding
-store at the middle of it, the control plane over it, and the first
-front-end -- DHCPv4, on a socket per interface -- are built; the
-other front-ends and the namespace datapath are not yet.** The plan
+store at the middle of it, the control plane over it, and two
+front-ends -- DHCPv4, on a socket per interface, and DNS, which the
+daemon does not yet open a socket for -- are built; the remaining
+front-ends and the namespace datapath are not yet.** The plan
 that builds the rest, and the research spikes that gate it, are in
 [docs/plans/PLAN-teneral-implementation.md](docs/plans/PLAN-teneral-implementation.md).
 
@@ -73,8 +74,20 @@ store's lease time or from the interface itself. It does not serve
 BOOTP-only clients, relayed requests or any option outside those
 nine, and it serves no namespace: an interface in no namespace is
 attached under `root`. It depends on the store and not on the control
-plane. See [docs/dhcpv4.md](docs/dhcpv4.md). DNS, TFTP and the
-metadata service are not built.
+plane. See [docs/dhcpv4.md](docs/dhcpv4.md).
+
+The second exists, as the `teneral-dns` crate: a `ZoneHandler` over
+the store rather than a zone kept in memory, so a query is a store
+read and there is no cache to go stale, with one catalog per network
+and the socket a datagram arrived on as what picks it. It answers
+forward address queries for a network's own names -- a record an
+operator wrote, a binding's host name, and the name a client asked to
+be called -- with an authoritative NXDOMAIN for a name inside a zone
+that nothing holds and an empty answer with the zone's SOA for a type
+a held name does not carry. It forwards nothing yet, serves no PTR,
+and the daemon does not yet open a socket for it; it depends on the
+store and not on the control plane. TFTP and the metadata service are
+not built.
 
 **The datapaths** are how a request reaches a front-end. There is
 one design, with a variation: a socket per interface, created

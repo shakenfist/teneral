@@ -5,13 +5,13 @@ client on a known interface with the content configured for that
 client. See `ARCHITECTURE.md` for the shape of the system and
 `docs/plans/` for what is being built and in what order.
 
-The Cargo workspace holds four crates: `teneral-store`, the
+The Cargo workspace holds five crates: `teneral-store`, the
 binding store; `teneral-api`, the control plane over it, whose
 schema, server and client are what another repository links;
-`teneral-dhcp`, the DHCPv4 front-end, which depends on the store
-and not on the API; and `teneral`, the daemon and its debugging
-client. No front-end speaks DNS yet, and the repository has no
-remote, so no CI lane has ever run. See `docs/development.md`,
+`teneral-dhcp` and `teneral-dns`, the DHCPv4 and DNS front-ends,
+each of which depends on the store and not on the API; and
+`teneral`, the daemon and its debugging client. The daemon does not
+yet open a DNS socket. See `docs/development.md`,
 `docs/binding-store.md` for the store and `docs/control-api.md` for
 the API.
 
