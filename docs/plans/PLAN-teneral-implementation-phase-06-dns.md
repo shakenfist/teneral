@@ -1,0 +1,946 @@
+# Teneral implementation phase 6: the DNS front-end
+
+## Planning effort
+
+High, on three of this repository's own criteria at once. This
+phase parses and emits bytes from the network, it decides which
+network a request belongs to, and it adds resources to the binding
+store and to the API's shape. It also does something no phase so
+far has done: it makes one network's *names* visible, where every
+earlier phase dealt in addresses. Two networks may legitimately
+use the same address, and they may equally legitimately use the
+same name -- `printer.lan` in both -- so the isolation property
+this project exists for has a second axis from this phase onward.
+
+Review effort: high. A DNS answer served from the wrong network's
+zone is a silent cross-network information leak, and it is worse
+than a wrong address: an address that does not work is noticed in
+minutes, while a name that resolves to somebody else's host is a
+working connection to the wrong machine. A forwarder cache shared
+between networks is the same bug in a place no test looks.
+
+## Scope
+
+**In.**
+
+- A DNS front-end, in a new crate `teneral-dns`, authoritative for
+  each network's own names and forwarding the rest, with DNSSEC
+  off throughout -- built on `hickory-server` 0.26.4, whose
+  composition phase 1d proved.
+- Zones and static records in the binding store, as
+  `docs/api-design.md` already specifies them: a zone is
+  `(network, suffix)` and a static record is
+  `(network, name, type, rdata)`.
+- Per-network upstream resolvers, which is what makes forwarding
+  opt-in per network rather than a global switch.
+- Forward records projected from the store: a binding's hostname
+  and a lease's, with the projection being a read of the store per
+  query rather than a cache the front-end holds.
+- The name a DHCP client asks to be called: stored on the lease
+  where its network accepts client-supplied names, subject to the
+  three collision rules in decision 7, and echoed in the ACK as
+  the reference implementation was measured doing.
+- PTR, answered from the arrival interface's own prefix.
+- The hygiene behaviours the master plan's sketch names:
+  `local=` (which falls out of a per-network zone), and the
+  `domain-needed` and `bogus-priv` equivalents on the forward
+  path.
+- UDP and TCP on port 53, both handed to hickory as already-bound
+  sockets, which is the shape phase 8's `setns` needs.
+- Wiring into `teneral serve --dns-interface`, the capability set
+  it needs, and what the daemon does when asked to serve DNS and
+  cannot.
+- The lab: redeploy `playbooks/linux-bridge-lab-debian-13.yml`,
+  measure the reference implementation's DNS side -- which nobody
+  has ever measured -- then run teneral in the same deployment and
+  compare.
+- The differential rig extended to a second protocol: a DNS
+  subject, a DNS fixture shape, and the cases the lab produces.
+
+**Out, with the reason.**
+
+- **DNSSEC, in either direction.** Out of the whole project so
+  far and not revisited here. A validating forwarder is a
+  different product and an authoritative signer needs key
+  management this project has no answer for.
+- **AAAA and `ip6.arpa`.** Out of the whole plan, per the master
+  plan's open question 6. Note that this is not the same as
+  ignoring the type: an AAAA query for a name the zone holds must
+  be answered NODATA and not NXDOMAIN, which is decision 11 and a
+  test rather than an omission.
+- **Namespaces and `setns`.** Phase 8. Decision 4 states the one
+  thing this phase must not do to that phase, and the socket
+  hand-off is chosen for it.
+- **A cache in front of the store.** Decision 3 declines it and
+  decision 14 says what would reopen the question, with the
+  measurement that would decide it.
+- **Zone transfer, in either direction.** `AxfrPolicy::Deny`,
+  which is what phase 1d's spike used. There is no secondary and
+  no notify, so a serial is bookkeeping with no consumer; decision
+  9 says what it is derived from anyway and why that is free.
+- **The `metrics` feature of `hickory-server`.** Decision 15
+  turns it off, reversing phase 1d's feature list with a reason,
+  and puts the DNS counters in the diagnostics the daemon already
+  serves.
+- **A DNS front-end that writes anything.** A query never creates
+  a record, never extends a lease and never writes an event. The
+  crate takes a read-only view of the store and decision 2 makes
+  that structural rather than a rule somebody remembers.
+- **DNS over TLS, DNS over HTTPS, and any listener that is not
+  port 53.** No consumer has asked, and each brings a TLS stack
+  into a tree that has none; see decision 16 on the feature set.
+- **Packaging and the unit file.** Phase 7, as for DHCP.
+- **Content blobs, TFTP and metadata.** Phase 10.
+
+## What the survey found
+
+The master plan's phase 6 sketch is four lines, and this is the
+unusual case where the sketch is almost entirely right and the
+*tree around it* is what has moved. Everything below was checked
+against the tree and against the running infrastructure on
+2026-11-29. Corrections are made at their source in the same
+commit as this plan; each finding says where.
+
+**1. The lab phase 5 left running on purpose is gone.** Phase 5's
+execution notes record deployment `lbrlab-1795723089` as
+"left running on purpose: a re-measurement is two commands while
+it is up and impossible once it is gone"
+(`PLAN-teneral-implementation-phase-05-dhcpv4.md:1460`). There is
+no such instance: `sf-client instance list` returns sixty-two
+instances on `sfcbr` and not one name matches `lbr`, in any
+namespace. Something reaps them, and nothing in the plan said so.
+So phase 6 redeploys, which also means its rows are scoped to a
+third deployment with a third kernel and dnsmasq package version.
+Corrected at source: phase 5's note now records that the lab did
+not survive, and the master plan's *Future work* entry about
+measuring the DNS side says the lab must be redeployed rather than
+reused. **The practical consequence for this phase is decision 1:
+the lab comes first, not last.**
+
+**2. Nobody has measured the reference implementation's DNS side,
+and the master plan already says so.** `docs/provenance.md` holds
+forty rows and every one of them is DHCP or network-namespace
+behaviour; there is no row whose id contains `dns`. The *Future
+work* entry is accurate and names this phase: the hosts-file
+quirks, what `--local`, `domain-needed` and `bogus-priv` do to a
+query, which DNS files a SIGHUP re-reads, and the shape of a reply
+for a name the server does not hold are all unmeasured. Nothing to
+correct; the entry was right.
+
+**3. The store holds no zones and no records, and the API
+schema says so in a comment that reserves the numbers.** The
+tables are network, attachment, address range, binding, lease,
+token and the event log; `grep -i zone` over
+`teneral-store/src/migrations/` matches two comments and no
+column. `EventKind` has exactly five variants
+(`teneral-store/src/history.rs:130`) and a test asserts that the
+string `zone` does **not** parse as one (`:1089`) -- which is the
+store saying, in a test, that this phase has not happened yet.
+`ResourceKind` in `teneral-api/proto/teneral.v1.proto:183` stops
+at five with the comment "6 onwards is held for the kinds a later
+phase adds -- zones, static records, projected records and content
+blobs". So the API anticipated this phase and left it room.
+Nothing to correct.
+
+**4. `docs/api-design.md` already specifies the resource model
+this phase builds, and the phase file is written against that
+document rather than against the master plan's paragraph.** Its
+resource table (`:252`) gives Zone as `(network, suffix)` written
+by an operator, Static record as `(network, name, type, rdata)`
+written by an operator, and Projected record as
+`(network, name, type)` written by **nobody**. Its *Names are
+facts about bindings* section (`:435`) carries the rule that
+matters most: forward and reverse records for a client are a
+projection and cannot be written, and there is no global name
+lookup -- asking what `printer.lan` resolves to without naming a
+network is an error rather than a search. This is the same
+relationship phase 3 had with that document and it is why decision
+2 and decision 3 are shaped as they are.
+
+**5. The sketch's "records registered from DHCP leases" is not
+reachable without new work, because a lease has no name.** The
+`lease` table is network, address, holder kind and value, lease id,
+acquired-at, expires-at and cursor
+(`teneral-store/src/migrations/0004_leases.sql:80`) -- no
+hostname. Only a *binding* has one
+(`teneral-store/src/model.rs:137`). And the name the client itself
+asks for is parsed and then discarded: `Request::hostname` exists
+at `teneral-dhcp/src/wire/request.rs:141`, and `grep -rn
+'\.hostname' teneral-dhcp/src` finds it read by five assertions in
+two test files and by nothing else. `docs/dhcpv4.md` does not
+mention the client's host name anywhere, in either direction, so
+teneral also does not echo option 12 in an ACK although
+`dhcp-ack-echoes-the-clients-host-name` records the reference
+implementation doing exactly that. Phase 5 neither used the field
+nor wrote a deferral for it, so nothing in the tree says it was a
+choice. This is the largest premise correction in the survey and
+decision 7 is the answer; the master plan's *Future work* gains
+nothing for it, because this phase closes it rather than deferring
+it.
+
+**6. Phase 5 already tells every DHCP client that teneral is its
+resolver.** Option 6 in an answer is "the interface's own address"
+(`docs/dhcpv4.md:148`), because that is what the reference
+implementation does with nothing else configured and teneral has
+nothing else to configure. So the daemon as shipped hands out a
+nameserver address that nothing is listening on. That is not a
+defect to file -- it is the correct answer to give, and this phase
+is what makes it true. It does mean phase 6 is not optional before
+a real deployment: phase 7 cannot put this on the operator's own
+network until the resolver it advertises exists.
+
+**7. There is no domain name anywhere, and option 15 is
+deliberately absent.** The `network` table is `name`,
+`cursor_seq` and `lease_seconds`
+(`0002_resources.sql:38`, `0009_lease_time.sql:56`). A domain
+name is in `docs/dhcpv4.md`'s deferred list. The zone resource
+supplies the suffix this phase needs, which leaves the question of
+whether DHCP should then serve option 15 from it; decision 8
+answers it.
+
+**8. `hickory-server` 0.26.4 is now the latest release, and
+`hickory-proto` 0.26.4 is already in the lockfile.** Phase 1d
+spiked against 0.26.3. `dhcproto` 0.15.0 depends on
+`hickory-proto ^0.26.1`, which resolves to 0.26.4 today
+(`Cargo.lock:327`), and crates.io reports 0.26.4 as the newest
+`hickory-server`. So the version to adopt is 0.26.4 and it adds no
+second copy of `hickory-proto` -- the twenty-seven crates phase 5
+noted arriving a phase early for the domain-name options are the
+ones this phase wanted. The tree has no `rustls`, `ring` or
+`aws-lc` in it, and decision 16 is about keeping it that way.
+
+**9. The 0.26 API from the spike is the API to use, and two of its
+properties decide this phase's shape.** There is no `Authority`
+trait; the pieces are `zone_handler::{Catalog, ZoneHandler,
+ZoneType, AxfrPolicy}`, `store::in_memory::InMemoryZoneHandler`,
+`store::forwarder::{ForwardConfig, ForwardZoneHandler}` and
+`server::Server`, and the spike's working `main.rs` is quoted
+verbatim in the phase 1 file at
+`PLAN-teneral-implementation-phase-01-research-spikes.md:684`.
+Fall-through is *positional*: `Catalog::find` walks labels off the
+query name and the forwarder is registered at the root, which
+makes one `Catalog` per network the natural shape and is decision
+4. And `Server::register_socket` takes an already-bound
+`tokio::net::UdpSocket`, which is exactly the hand-off a socket
+created inside a network namespace needs -- so phase 8 inherits a
+seam rather than a rewrite.
+
+**10. Unlike DHCP, this phase's whole datapath is testable in the
+repository's own test target, and that reverses phase 5's
+structural argument rather than extending it.** `make test` runs
+with `--network none`, as the invoking uid, with no added
+capabilities and one interface
+(`docs/development.md:24`). DNS needs no socket below the IP layer
+-- so the `EPERM` that shaped phase 5's three layers does not
+apply -- and the container *can* bind a privileged port, because
+it has a network namespace of its own where
+`net.ipv4.ip_unprivileged_port_start` is zero (`:31`). What
+`--network none` does forbid is reaching a real upstream resolver,
+so every forwarder test points at a stub the test itself binds on
+loopback. Decision 2 takes the consequence: the layering here is
+chosen for the store boundary and not for an untestable socket,
+because there is no untestable socket.
+
+**11. The differential rig is DHCPv4-shaped below its generic
+layer, and its own documentation already anticipates this.**
+`teneral/tests/differential/` has generic `corpus.rs`,
+`compare.rs`, `subject.rs`, `provenance.rs` and `fixture.rs`
+beside protocol-specific `dhcpv4.rs` and `frame.rs`, and all
+thirteen corpus cases are named `dhcpv4-*`. The case format's
+fixture is Ethernet, BOOTP fields and options one per line
+(`docs/differential-rig.md:232`). The page already says the
+capture command is "port 67 or port 68 (or 53, for DNS)" (`:59`),
+so the intent was there; the shape is not. Decision 12 says how a
+DNS case is carried.
+
+**12. `scripts/check-store-trait.sh` and
+`scripts/check-api-docs.sh` are run by nobody.** Both exist, both
+are referred to by phases 3's, 4's and 5's definitions of done,
+and `grep -rn` over `.pre-commit-config.yaml`, the `Makefile` and
+`.github/workflows/` finds neither. `ci.yml` runs `pre-commit run
+--all-files`, which reaches `check-rust.sh` and
+`check-wrapped-strings.sh` and not these two. They are the gates
+on exactly what this phase does -- a store method that does not
+name its network, an operation in the schema that the reference
+page does not document -- so step 6d wires both into
+`.pre-commit-config.yaml`, which is a two-hook change and makes
+them CI-enforced for free.
+
+**13. Nothing else in the sketch is stale.** `hickory`,
+authoritative plus forwarding, the three dnsmasq equivalents and
+DNSSEC off all hold. The phase is larger than the sketch implies,
+but it is larger because of findings 3, 5 and 11 -- resources that
+do not exist, a name that is thrown away and a rig that speaks one
+protocol -- rather than because the sketch was wrong.
+
+## Decisions
+
+### 1. The lab comes first, and one deployment serves both ends
+
+Phase 5 ran its lab at step 5g, second from last, because phase 1
+had already measured the DHCP behaviours it needed. Nothing about
+the DNS side has ever been measured (finding 2), and the master
+plan's own *Future work* says the cheapest time to take those
+measurements is in a redeployed lab "rather than from a crate's
+behaviour after the fact". A phase that implemented first would be
+choosing its wire behaviour from `hickory`'s defaults and then
+looking for evidence, which is the order this repository's
+provenance rule exists to forbid.
+
+So 6a deploys the lab and measures the reference implementation,
+and the deployment then **stays up** for the rest of the phase so
+that 6h can run teneral on the same two bridges and compare
+against captures taken from the same package versions. That is one
+approval for one deployment rather than two, and it removes the
+cross-deployment scoping caveat that phase 5 had to write.
+
+Finding 1 is the caution: phase 5 made the same bet and lost it.
+So 6a's write-up records the deployment identifier, the kernel and
+the dnsmasq package version, and 6h's brief begins by checking the
+instance still exists and redeploying if it does not. The phase
+tears the lab down when 6h is done, rather than leaving it up for
+a phase that will find it gone.
+
+### 2. A `ZoneHandler` over the store, not an `InMemoryZoneHandler` kept in step
+
+This is the central decision of the phase and the one most likely
+to be argued with, so the alternative is stated first. The obvious
+build is phase 1d's spike: an `InMemoryZoneHandler` per network,
+populated from the store and rebuilt or patched as the store
+changes -- which the control API's watch primitive makes easy,
+since it delivers a snapshot, an in-sync marker and then every
+change with a cursor.
+
+This phase does not do that, for three reasons that compound.
+
+`AGENTS.md` says a front-end holds no per-network state of its own
+and that anything it needs to remember belongs in the store. An
+`InMemoryZoneHandler` per network is a per-network cache of the
+store, and the invariant is not a style preference: it is there
+because the project's first premise is that a wrong answer is
+silent. A stale record is precisely the "stale reservation"
+failure that premise names, and a cache-invalidation defect
+produces one with no error anywhere.
+
+Second, a lease can be revoked by a single API call, and a lease
+is the shortest-lived thing this phase projects. A cache whose
+correctness depends on a watch stream being healthy puts the
+freshness of an authoritative answer behind the liveness of a
+subscription -- and phase 4 built disconnection of a reader that
+falls behind, so "the stream dropped me" is a normal event rather
+than an exceptional one.
+
+Third, the DHCP front-end already answers from a store read per
+request, and it does so for the same reason. Two front-ends with
+opposite caching stories is two sets of reasoning to maintain and
+one of them will be wrong.
+
+So `teneral-dns` implements `hickory_server::zone_handler::
+ZoneHandler` itself, over a read handle on the `BindingStore`, and
+a query is a store lookup. The forwarder stays hickory's, because
+forwarding is not a projection of anything we hold.
+
+The cost is a store read per query, and decision 14 says how it is
+measured and what would reopen this.
+
+### 3. Projection is a read, and a record is never written
+
+Following from decision 2 and from `docs/api-design.md`: a forward
+or reverse record for a client is computed from a binding or a
+lease at query time. There is no record row for it, no event when
+it changes, and no API operation that creates one. `ResourceKind`
+gains a value for a projected record so that a consumer can *watch*
+the thing a name is derived from, but no write exists for it and
+the API refuses one.
+
+This is also why the DNS front-end takes a read-only view: the
+only writes in this phase are the operator's, through the API, and
+one on the DHCP side (decision 7). A query that could write would
+let an unauthenticated byte on the wire change what another client
+is told, which is the whole of this project's threat model in one
+sentence.
+
+### 4. One `Catalog` per network, and the socket is what picks it
+
+Finding 9: hickory's fall-through is positional, so a `Catalog`
+holding this network's zone handler at its suffix and this
+network's forwarder at the root *is* the per-network answer. A
+socket is created per served interface, an interface belongs to
+exactly one network and the database refuses a second claim on it
+(`0002_resources.sql:46`), so the path from a datagram to a
+`Catalog` has no lookup in it that could choose wrongly: the
+socket carries the network.
+
+That is a stronger isolation story than DHCP's, where one decider
+serves every socket and the network is a parameter, and it should
+be stated in `docs/dns.md` as such. It is also the property phase 8
+must not break: the socket is created inside its namespace and
+handed to the runtime already bound, which is what
+`Server::register_socket` takes, so the namespace variation changes
+where the socket is made and nothing else.
+
+The bound this accepts: a daemon serving N networks holds N
+catalogs, N forwarders and N resolver caches. For the home case N
+is one; for Shaken Fist's it is in the hundreds, which is a
+footprint to measure in phase 8 and not here. Written up in
+*Future work*.
+
+### 5. Forwarding is opt-in per network, by configuring upstreams on it
+
+There is no configuration file, so upstream resolvers are store
+state. They go on the **network**, as a child collection, for the
+reason `AGENTS.md` gives: state is per-network unless there is a
+stated reason it is not, and two networks legitimately want
+different upstreams -- a home network's ISP resolver and a tenant
+network's nothing at all.
+
+A network with no upstreams configured does not forward. That is
+the Shaken Fist case exactly: `docs/api-design.md` records that
+DNS there "is usually switched off entirely" (`:164`), and a
+network that is authoritative-only needs no switch, just an empty
+collection. It is also the safe default, because the alternative
+-- inheriting the host's `/etc/resolv.conf` -- would make a tenant
+network a resolver for whatever the host can reach, configured by
+nobody.
+
+What such a network answers for a name outside its zones is
+decision 10.
+
+### 6. A zone carries its suffix and a TTL, and everything else is derived
+
+Phase 5's lesson, applied: the store gained one column -- the
+lease time -- and every other option in an answer is derived from
+the arrival interface. The same discipline here. A zone row is
+`(network, suffix)` plus a TTL for the static records in it, and
+that is all.
+
+The SOA is derived: MNAME is the zone's own suffix, RNAME is
+`hostmaster.<suffix>`, and the five timers are fixed values. 6a
+measures what the reference implementation emits and 6b takes that
+answer where it is informative; where it is not, the fallback above
+is what ships, with an RFC-cited row rather than an observed one.
+Nothing secondary exists to consume a refresh or a retry, so these
+are the fields of a record that must be well-formed rather than
+parameters anybody tunes. A zone that one day needs them gains
+columns then, driven by the consumer that asked.
+
+The projected records' TTL is **not** the zone's TTL; it is
+decision 13.
+
+### 7. A client's own name is accepted where its network says so, and never wins
+
+Finding 5 is the gap. The answer has four parts and the first is
+the one that makes the rest safe.
+
+**The network opts in.** A column on the network says whether
+client-supplied names are accepted. Default off. This is the
+`--dhcp-ignore-names` equivalent the sketch asks for under a
+different name, and it is a column rather than a daemon flag
+because it is per-network state and because Shaken Fist's answer
+differs from the home network's: Shaken Fist writes the name it
+wants into a binding and should never let a guest choose one.
+
+**The name is stored on the lease.** A `hostname` column on the
+`lease` table, written by the DHCP front-end when it grants or
+renews, from `Request::hostname` which already exists and is
+already discarded.
+
+**It never overrides operator-written data, and never takes a
+name already held.** In order: a static record's name wins over
+everything; a binding's hostname wins over any lease's; between
+two leases, the one that holds the name keeps it. The loser gets
+**no name at all** rather than a mangled one -- no `-2` suffix, no
+truncation -- because a client that silently became
+`laptop-2.lan` is a worse outcome than a client with no name, and
+because inventing a name is inventing a fact about a machine.
+
+**It is one label, and it is validated before it is stored.** A
+client-supplied name containing a dot, an octet outside
+`[A-Za-z0-9-]`, a leading or trailing hyphen, or more than 63
+octets is refused *as a name* and the lease is granted anyway --
+the same shape phase 5 chose for an option whose value will not
+decode (`dhcp-undecodable-option-value-still-answered`). The
+zone's suffix is appended; a client cannot place itself in another
+zone because it cannot send a dot.
+
+And the ACK echoes the name back, which the reference
+implementation was measured doing
+(`dhcp-ack-echoes-the-clients-host-name`) and which teneral does
+not do today. It is echoed only where the name was accepted,
+because echoing a name that was refused tells the client something
+untrue.
+
+The counter-argument, which should be heard: this puts an
+attacker-controlled write into the authoritative name space in the
+same phase that introduces the name space, alongside this phase's
+other two novelties -- an unproven custom `ZoneHandler` and the
+first TCP listener in the tree. A reviewer could reasonably want it
+as its own phase. The back brief offers exactly that split. The
+reason it is here is that without it a dynamic client has no name,
+which is the single most common thing a home network is asked --
+"what address is my laptop on" -- and phase 7 is the home IPAM.
+Shipping a DNS front-end that cannot answer it, when the field is
+already parsed and sitting in a struct, is a gap that would be
+noticed immediately by the first user.
+
+### 8. DHCP serves option 15 from the zone, and only where there is one zone
+
+Finding 7. Once a network has a zone, the domain name option has a
+non-invented source, and a client that gets `laptop` as its name
+and no domain cannot form a FQDN. So an answer carries option 15
+with the zone's suffix where the network has exactly one zone, and
+carries no option 15 where it has none or more than one.
+
+More than one is a refusal rather than a choice, for the same
+reason an interface with two addresses is a refusal in phase 5: a
+server that picked one of two suffixes would answer differently
+depending on row order, and answering inconsistently is worse than
+not answering. The choice is logged once per network at startup,
+not per packet.
+
+This makes the measured nine-option set ten where a zone exists.
+That is a wire-visible change to the DHCP front-end, so it needs
+its own provenance row from 6a -- what the reference
+implementation emits for option 15 and where in the order -- and a
+differential case. If 6a cannot measure it, option 15 is not
+shipped and the deferral is written up; the phase does not guess at
+an ordering.
+
+### 9. The serial is the zone's cursor, because the store already has an order
+
+A SOA needs a serial. The store has a total order over every change
+-- that is what the event log is for -- so a zone's serial is the
+cursor sequence of the most recent change affecting it. No
+generator, no column, no bookkeeping, deterministic in a test, and
+monotonic by construction.
+
+It is free because nothing consumes it: AXFR is denied, there is
+no secondary and no NOTIFY. What the decision really buys is the
+absence of a serial-management bug in a field no consumer reads.
+The bound is that a cursor sequence exceeding `u32::MAX` would
+wrap, which is written into `docs/dns.md` with the arithmetic that
+says when: at a million writes a day, something over eleven
+thousand years.
+
+### 10. An authoritative-only network answers REFUSED outside its zones
+
+A network with no upstreams (decision 5) is asked for
+`www.debian.org`. Three candidate answers: forward it anyway from
+somewhere, return SERVFAIL, or return REFUSED.
+
+REFUSED is the honest one. The daemon is not a recursive resolver
+for that name and has been configured not to be; SERVFAIL claims a
+failure where there is a policy, and a client retrying a SERVFAIL
+will retry forever. REFUSED tells a client to use another
+resolver, which is the true statement.
+
+6a measures what the reference implementation does with
+`--no-resolv` and no `server=`, and if it is something else, the
+row records both and `docs/dns.md` states the divergence --
+`docs/differential-rig.md` already requires a deliberate
+divergence to be asserted rather than deleted (`:330`).
+
+### 11. A type the zone does not hold is NODATA, not NXDOMAIN
+
+The distinction is the one that breaks clients when it is wrong. A
+name that exists in the zone with an A record and no AAAA must be
+answered NOERROR with an empty answer section and the zone's SOA
+in the authority section. NXDOMAIN says the name does not exist,
+which makes a client give up on every type at once, and with IPv6
+out of this plan (open question 6) an AAAA query for a local name
+is the common case rather than an edge one.
+
+Phase 1d's spike already measured the sibling behaviour and it is
+the reason it was worth running: a name *inside* the local zone
+that does not exist came back as an authoritative NXDOMAIN rather
+than being leaked to the forwarder. Both halves get a test, and
+both get rows.
+
+### 12. The rig gains a protocol, and the generic half is what proves the split
+
+Finding 11. `teneral/tests/differential/` already separates the
+corpus, the comparison, the subject registry and the provenance
+check from `dhcpv4.rs` and `frame.rs`. A DNS case therefore adds
+`dns.rs` beside `dhcpv4.rs` and a fixture shape of its own, and
+touches the generic modules only where they assume a frame.
+
+A DNS fixture is the query and the reply as DNS wire bytes with a
+decoded rendering beside them, not an Ethernet frame: the exchange
+is ordinary unicast UDP between two addresses that both exist, so
+there is nothing below the IP layer worth carrying. The comparison
+is field-wise over the header flags, the counts, each section's
+records and the TTLs, and reports every difference rather than the
+first -- which is what phase 5 built the comparison to do.
+
+A case names its protocol, and the harness refuses a case whose
+protocol it has no subject for. That is the check that keeps a
+third protocol in phase 10 from being added by copying.
+
+### 13. A projected record's TTL is zero, and a static record's is the zone's
+
+A name projected from a lease can stop being true at any moment:
+an operator revokes the lease through the API and the address
+belongs to nobody. A resolver that cached that name for the zone's
+TTL would answer from its cache after the fact, and a client
+holding a cached answer for a revoked lease is the silent wrong
+answer this project is organised around.
+
+So a record projected from a lease carries TTL 0. A record
+projected from a *binding* is operator-written and changes only
+when an operator changes it, so it carries the zone's TTL, as a
+static record does.
+
+6a measures what the reference implementation does here -- a
+`--local-ttl` default of zero is expected and should be confirmed
+rather than assumed -- and the row says which of the two claims it
+supports.
+
+### 14. The store read per query is measured, not asserted
+
+Decision 2's cost. A DNS query rate is higher than a DHCP one by
+orders of magnitude, and SQLite behind an async trait on the
+store's own threads is an unmeasured quantity at that rate.
+
+6h records a measured figure from the lab: queries per second
+sustained for a local name and for a forwarded one, with the
+method. It is a number in the plan rather than a gate, because
+there is no target to meet -- the home case is a handful of
+queries a second and anything at all suffices.
+
+What the number is *for* is deciding the deferral honestly. If it
+comes back poor, the entry in *Future work* is a per-network cache
+invalidated by the cursor the watch primitive already delivers --
+which is the design decision 2 declined, with the measurement that
+would justify revisiting it. If it comes back comfortable,
+the entry says so and the question is closed.
+
+### 15. The DNS counters go in the diagnostics, and hickory's `metrics` stays off
+
+Phase 1d enabled `hickory-server`'s `metrics` feature in the spike
+and recommended noting it, on the grounds that free counters are
+worth knowing about and that "the master plan demands that changes
+say how they would be detected in the field". The feature does not
+ship in this phase, and this reverses that.
+
+The reason is that phase 1d also found the exporter is phase 7's
+choice, not this phase's. A feature that pulls the `metrics` crate
+into the tree and is read by nothing is a dependency with no
+consumer, and `cargo deny` reviews the tree this phase leaves
+behind. Meanwhile the daemon already answers a `Diagnostics`
+request over the API, which is where an operator asks a running
+daemon anything today.
+
+So the DNS counters are fields on `Diagnostics`: queries answered
+authoritatively, queries forwarded, queries refused, and -- the one
+that matters -- a counter of answers refused for having come from
+the wrong network, the DNS sibling of `cross_network_answers`. That
+last is the alarm shape phase 4 chose and the comment at
+`teneral.v1.proto:755` explains: a counter that is always zero in a
+correct system is a better alarm than any dashboard. Fields 8-15
+of that message are held for other things (the comment at `:763`
+says what for), so these take 16 onward. Phase 7 turns hickory's feature on if its exporter wants
+it.
+
+### 16. The feature set keeps TLS out of the tree
+
+The tree has no `rustls`, `ring` or `aws-lc` today (finding 8).
+`hickory-server` with `default-features = false` and only what
+forwarding needs is what keeps it that way, and every DoT/DoH/QUIC
+feature brings a TLS stack and its crypto provider -- which is a
+supply-chain surface, a licence surface and a build-time cost, for
+a transport no consumer has asked for.
+
+6e's brief establishes the minimal feature set empirically rather
+than copying the spike's: start from `default-features = false`
+with nothing, add only what fails to compile, and record the final
+list with what each feature was needed for. `make deny` over the
+result is what proves no GPL or AGPL crate arrived, and the crate
+count is recorded the way phase 5 recorded `dhcproto`'s.
+
+## Step plan
+
+Sequential, every step, for the reasons phase 5's table gives:
+one worktree, one build image, one `target/`. The order is also a
+dependency order -- nothing can be implemented before it is
+measured, nothing can be served before the store holds it, and the
+rig cannot compare before there is something to compare.
+
+This is the largest phase in the plan so far. The natural split
+point, if it is wanted, is 6c: see the back brief.
+
+| Step | Effort | Model | Isolation | Brief for sub-agent |
+|------|--------|-------|-----------|---------------------|
+| 6a | high | opus | none | The lab and the measurement. **Do not deploy anything until the management session confirms the back brief's first gate has been answered yes** -- this step touches real infrastructure. Read decision 1 and findings 1 and 2 first. Then: `cd ~/src/private/homelab-deployments-lfs`, `git pull`, and deploy `playbooks/linux-bridge-lab-debian-13.yml`, whose topology is already what this phase wants -- two Linux bridges, four endpoints, two groups deliberately sharing `10.0.0.0/24` with each gateway at `10.0.0.1/24`. Read `docs/linux-bridge-lab.md` first; experiments 1 to 6 are DHCP and this step adds experiment 7, following their shape exactly. **Nothing here reads dnsmasq's source.** This is observation of a running program and the write-up says so, which is the whole provenance story; `docs/differential-rig.md` sections *The rig must not run dnsmasq* and *How a captured pair gets into the corpus lawfully* are the rules and they are not negotiable. Record every command and its actual output, and the deployment identifier, kernel version and dnsmasq package version, because the rows are scoped to them. Measure, each with `dig` and a `tcpdump -w` capture on port 53: (i) a local name from `--dhcp-hostsfile` or `--host-record`, answered authoritatively -- the flags, the TTL and the SOA's fields; (ii) a name *inside* the local domain that does not exist -- NXDOMAIN or a forward, and the authority section; (iii) an AAAA query for a name that has only an A -- NODATA or NXDOMAIN, which is decision 11 and the one most likely to surprise; (iv) a PTR for an address a lease holds and one for an address in the prefix that nothing holds; (v) a forwarded name, with and without `--domain-needed`, and a single-label name with each; (vi) a reverse query for RFC1918 space outside the network's own prefix, with and without `--bogus-priv`; (vii) `--no-resolv` with no `server=`, asked for a public name -- REFUSED, SERVFAIL or something else, which is decision 10; (viii) which DNS files a SIGHUP re-reads, by `strace` on the signal as experiment 4 did for DHCP; (ix) what a DHCP answer carries for option 15 when `--domain` is set, and **where in the option order**, which decision 8 needs; (x) whether a client-supplied option 12 name appears in the zone, and what happens when two clients send the same name -- decision 7's collision case. For each, add a row to `docs/provenance.md` in this repository with a `Row id` beginning `dns-`, the behaviour, `Observed, dnsmasq <version>` and a citation into `docs/linux-bridge-lab.md`. Retain the captures outside the repository beside their digests, as phase 5 did. **Leave the lab running** and record its identifier in this plan's execution notes. A behaviour that cannot be measured in this topology is reported as unmeasured rather than guessed, and the decision that depended on it falls back to what the decision says. Commit subject: "Measure the reference implementation's DNS side." |
+| 6b | high | opus | none | Zones, static records and upstream resolvers in the store. Read decisions 5, 6, 9 and 10, finding 3, `docs/binding-store.md` in full, and `docs/api-design.md`'s resource table at `:252` and *Names are facts about bindings* at `:435` -- that document is the specification and this step is written against it, not against the master plan's paragraph. Add migration `0010_zones.sql`, following `0009_lease_time.sql`'s shape for a STRICT table and a registered migration (`teneral-store/src/schema.rs`), taking the schema to 10. Three tables: `zone` keyed `(network, suffix)` with a TTL column; `static_record` keyed `(network, name, type, rdata)` per the api-design table, where including the rdata in the key is deliberate because one name legitimately holds several; and `upstream_resolver` keyed `(network, address)`. Every one references `network` with `ON DELETE RESTRICT`, as every child in this schema does, and every index leads with the network -- read `0002_resources.sql:46` and the comment above `lease_by_holder` in `0004_leases.sql:98` for why that is the single most important property here and what the alternative key would silently permit. Add the model types beside `Binding` at `teneral-store/src/model.rs:129`, the trait methods on `BindingStore` (`store.rs:142`) and `ReadHandle` (`:689`), and three `EventKind` variants at `history.rs:130` with their `as_str` strings `zone`, `static-record` and `upstream-resolver` -- note the test at `history.rs:1089` asserts `zone` does *not* parse and must now be changed to a kind that still does not exist. **Every mutating method takes the actor** and returns the cursor it was assigned; `scripts/check-store-trait.sh` is the mechanical check and its verb list may need the new write verbs added in this same commit. Every test uses two networks holding the same suffix *and* the same name, which is this phase's signature case and is stronger than two networks holding one address. Also: validate a suffix and a record name on the way in, which `ops.rs:1615` explicitly defers to "the zones that publish it" -- that is this step. Update `docs/binding-store.md` in this commit rather than leaving a page that says the store holds no zones. Commit subject: "Hold zones, records and upstreams in the store." |
+| 6c | high | opus | none | The name a client asks for. Read decision 7 in full, finding 5, the `dhcp-ack-echoes-the-clients-host-name` and `dhcp-undecodable-option-value-still-answered` provenance rows, and 6a's row from measurement (x). Migration `0011_client_names.sql`: a `hostname` column on `lease`, and a column on `network` saying whether client-supplied names are accepted, defaulting to off -- follow `0009`'s shape, including its backfill, and take the schema to 11. Then the store side: the three collision rules in precedence order (static record over binding over incumbent lease), implemented where the name is *read* rather than where it is written, so that a binding configured after a lease took the name takes it back without a sweep. Validation per decision 7: one label, `[A-Za-z0-9-]` with no leading or trailing hyphen, at most 63 octets, no dot -- refused as a name while the lease is still granted. Then `teneral-dhcp`: `Request::hostname` at `teneral-dhcp/src/wire/request.rs:141` is currently read by nothing outside tests; pass it to the decision layer, store it on grant and renewal where the network accepts names, and echo option 12 in the ACK **only** where it was accepted. The echo is a wire-visible change, so `teneral/tests/differential/` gets a case and the provenance row is the measured one. Two networks, the same name, both clients: each keeps its own, and that is the test. Commit subject: "Let a client ask to be named." |
+| 6d | high | opus | none | The new resources over the wire. Read `docs/control-api.md` in full and decision 3. In `teneral-api/proto/teneral.v1.proto`: `ResourceKind` gains zone, static record, upstream resolver and projected record, taking the numbers the comment at `:183` reserved -- and the comment is rewritten rather than left promising what has now arrived. Messages and operations for the three writable resources, following `CreateBindingRequest` (`:908`) and `UpdateBindingRequest` (`:927`) for the shape, including the expected-cursor field and the reason the comment above `ListNetworksRequest` gives for one message per operation. **A projected record has no write operation**, and the refusal of one is a test: decision 3 is the reason, and a reviewer should reject a handler that creates a record. Which capability each operation needs goes in the one exhaustive `match` in `teneral-api` with no default arm, as `AGENTS.md` requires. The watch primitive delivers the new kinds; a projected record's event is the event of the binding or lease it derives from, and the page says so rather than implying a second event. Add `Diagnostics` fields 16 onward per decision 15 -- note 8 to 15 are held for other things and the comment at `:763` says what. Add client subcommands for every new operation: `teneral/src/cli.rs` and `client.rs`, and the test that names every operation in the schema rather than counting subcommands must still pass. Then the two gates finding 12 found unwired: add `scripts/check-store-trait.sh` and `scripts/check-api-docs.sh` as hooks in `.pre-commit-config.yaml`, which makes them CI-enforced because `ci.yml` runs `pre-commit run --all-files`. Both must pass, and `check-api-docs.sh` means `docs/control-api.md` is updated in this commit. Commit subject: "Serve zones and records over the control API." |
+| 6e | xhigh | opus | none | The DNS crate, and the question that could reshape the phase. Read decisions 2, 4, 11 and 16, and `PLAN-teneral-implementation-phase-01-research-spikes.md:684` onward -- the spike's working `main.rs` is quoted verbatim there and is the only tested example of this API in the project. **Establish the `ZoneHandler` trait's exact signature from the crate source in the build image before writing anything else**, and make a handler that answers one hard-coded name, served over loopback in a test. If a custom handler cannot be satisfied over an async store -- because the trait's lifetimes, its `Send` bounds or its return type will not take one -- **stop and report to the management session** rather than reaching for an `InMemoryZoneHandler` and a cache: decision 2 explains why that is a different phase shape rather than a fallback, and the risks section names it. Then: create `teneral-dns` with `publish = false`, `rust-version.workspace = true`, the workspace lints inherited, `teneral-store` as a dependency and **not** `teneral-api` -- read the comment in `teneral-dhcp/Cargo.toml:28` onward, which says why that line is load-bearing and what checks it. `hickory-server = "0.26.4"` with the feature set established empirically per decision 16, each feature recorded with what needed it. The handler answers forward A queries for a network's zone from the store: a static record, then a binding's hostname, then a lease's, with the precedence 6c implemented. Authoritative NXDOMAIN for a name in the zone that does not exist, NODATA with the SOA in the authority for a type the name does not hold (decision 11), and the SOA itself from decision 6 with the serial from decision 9. One `Catalog` per network per decision 4. Every test: two networks, the same zone suffix, the same name, different addresses -- and each gets its own. `make test` has loopback and may bind a privileged port but has **no network** (`docs/development.md:24`) and **no test may bind a listener in a process that spawns children** (`AGENTS.md`); read `stale_socket` in `teneral/tests/daemon.rs` for what that rules out. Commit subject: "Answer a network's own names from the store." |
+| 6f | high | opus | none | The forwarder, PTR and the hygiene rules. Read decisions 5, 10 and 13, and 6a's rows for measurements (iv), (v), (vi) and (vii). One `ForwardZoneHandler` per network, built from that network's upstream resolvers and registered at the root of its `Catalog` so that `Catalog::find` reaches it by walking labels off the query name -- the mechanism finding 9 describes. **One forwarder, and therefore one resolver cache, per network, never shared**: a cache keyed by name and shared between networks is this phase's signature leak, because a split-horizon name legitimately resolves differently in two networks, and the test is two networks whose stub upstreams return different answers for the same name. A network with no upstreams answers REFUSED outside its zones (decision 10). PTR: answered authoritatively for an address inside the arrival interface's own prefix, read from the interface as phase 5 reads the mask -- `docs/dhcpv4.md`'s paragraph on reading an interface's address being observation rather than state is the precedent and the reasoning carries over. `domain-needed`: a single-label query is not forwarded, and is answered NXDOMAIN. `bogus-priv`: a reverse query for RFC1918, CGNAT or link-local space outside the network's own prefix is not forwarded, and is answered NXDOMAIN. `local=` needs no code, because a per-network zone's miss is already authoritative -- say so in the documentation rather than implementing it twice. Every forwarder test points at a stub upstream the test binds on loopback itself, because `make test` runs `--network none`; a test that reaches a real resolver is a test that fails in CI. Commit subject: "Forward what is not ours, and refuse what should not leave." |
+| 6g | high | opus | none | The daemon. Read decision 4 and 8, and `teneral/src/cli.rs:41` (`ServeArgs`) and `teneral/src/dhcp.rs` for the pattern -- particularly the judgement beside `after()` that phase 5's review produced, which carries the approved network name rather than returning a yes, so a caller cannot answer from a name the judgement did not approve. Add `--dns-interface` (repeatable, mirroring `dhcp_interface` at `cli.rs:113`) and `--dns-port` (mirroring `dhcp_port` at `:121`, and existing for the same reason: a test must not take a well-known port). Per served interface: resolve the interface to the network that claimed it, build that network's `Catalog`, bind UDP **and TCP** on the interface's address, and hand both to `hickory_server::Server` via `register_socket` and `register_listener` -- already-bound sockets, which is the seam phase 8 needs and the reason this shape is chosen. TCP is the first listening TCP socket in this tree; `ARCHITECTURE.md` currently says the daemon "listens on no TCP port" and that sentence becomes false in this commit. Refuse to start when `--dns-interface` names an interface no network has claimed, naming it, as phase 5 does for DHCP. The startup line names, per served interface: the network, the namespace, the derived address and prefix, the zone suffixes, the upstream count and whether client names are accepted. `teneral serve` with no `--dns-interface` behaves exactly as before, proved by phase 5's and phase 4's own daemon tests passing unchanged. Option 15 per decision 8, which touches `teneral-dhcp`: the zone's suffix where the network has exactly one zone, nothing where it has none or several, logged once per network at startup, in the order 6a measured -- and if 6a could not measure the order, option 15 is not shipped and the deferral is written into the master plan's *Future work*. The capability set for DNS alone is `CAP_NET_BIND_SERVICE` and nothing else: no `AF_PACKET`, so no `CAP_NET_RAW`, which is worth stating because it is less than DHCP needs. Commit subject: "Serve DNS on the interfaces an operator names." |
+| 6h | high | opus | none | The lab again, and the rig. Read decisions 1, 12 and 14. **Check the lab from 6a still exists before anything else** -- `sf-client instance list` and grep for the identifier 6a recorded -- and redeploy if it does not, saying so in the execution notes, because finding 1 is that this has already happened once. Run teneral in it serving DNS on both overlapping `10.0.0.0/24` networks from one process, as the uid 1000 holding `cap_net_bind_service` and nothing else, with a zone on each network holding the same suffix and the same name at different addresses. Capture `dig` from a client in each namespace and confirm each gets its own network's answer; read the DNS counters and the wrong-network counter from the running daemon and record them. Then extend the rig per decision 12: `teneral/tests/differential/dns.rs` beside `dhcpv4.rs`, a DNS fixture shape (query and reply as wire bytes with a decoded rendering, no Ethernet frame -- decision 12 says why), a field-wise comparison over header flags, counts, each section's records and the TTLs that reports every difference, and a `protocol` key on a case with the harness refusing a case whose protocol has no subject. Turn 6a's captures into cases, each citing the `dns-` rows it is evidence for; the harness already fails a case citing no row or a row not in the table. Record the measurement decision 14 asks for: sustained queries per second for a local name and for a forwarded one, with the method. Then **tear the lab down** and confirm it is gone. Commit subject: "Compare teneral's DNS bytes with dnsmasq's." |
+| 6i | medium | sonnet | none | Documentation and fold-back. This step writes no front-end code. (1) `docs/dns.md`: the front-end as a reference for somebody with no plan in hand -- the shape (a `ZoneHandler` over the store, one `Catalog` per network, and why the socket is what picks it), what is answered authoritatively and what is forwarded, the zone resource and what is derived from it rather than configured, the SOA and the serial with the wrapping arithmetic decision 9 names, the projected records and their TTL with the revocation argument, the client-supplied name with its opt-in and its three collision rules, REFUSED for an authoritative-only network, the `domain-needed` and `bogus-priv` equivalents, NODATA against NXDOMAIN, the capability set and how to run it by hand, and the limits -- no DNSSEC, no AAAA, no zone transfer, no DoT or DoH. (2) `ARCHITECTURE.md`: the front-end layer's second member exists, and two sentences there are now false and must be corrected rather than appended to -- "DNS, TFTP and the metadata service are not built" and the control plane's "it does not serve zones, records or content blobs, which the store does not hold, and it listens on no TCP port". This is a shape change, so it belongs there. (3) `AGENTS.md`: only conventions that changed -- a fifth crate, and the rule that a name is a projection and never a row. Nothing else; every line there costs context on every task. (4) `docs/development.md`: the new crate in the layout, and that a DNS test may bind a privileged port on loopback but may not reach an upstream, so a forwarder test carries its own stub. (5) `docs/differential-rig.md`: the rig speaks two protocols, what a DNS case carries and how it differs from a DHCPv4 one. (6) Fold back into the master plan: phase 6's row, the *Future work* entries this phase closes or rewrites -- the "nobody has measured dnsmasq's DNS side" entry, which this phase closes -- and new entries written **in full** rather than named: the per-network footprint decision 4 accepts, the store-read-per-query figure decision 14 produced with what it implies, the client-name questions decision 7 did not answer (a name released when a lease lapses, a name that collides across a binding added later), and anything 6a could not measure. Commit subject: "Document the DNS front-end." |
+
+## Risks and mitigations
+
+**A custom `ZoneHandler` cannot be implemented over the async
+store.** This is the phase's one real technical unknown: phase 1d
+proved hickory's own handlers compose, not that a third-party
+handler can be written against an async data source. If the
+trait's bounds will not take one, decision 2's whole argument has
+no implementation. Mitigation: 6e's first act is a handler
+answering a constant, before any store code exists, so the answer
+arrives in the first hour of the step rather than the last. If it
+is no, the step stops and reports; the management session then
+decides between a cursor-invalidated cache and a different library,
+and that is a re-plan rather than a patch.
+
+**A name served from the wrong network's zone.** The signature
+failure, on a new axis -- the same *name* in two networks, which no
+earlier phase could produce. Mitigation: every test from 6b
+onward uses two networks holding the same suffix and the same name,
+the `Catalog` is per network so the mix-up has no path (decision
+4), the lab runs both at once, and the wrong-network counter from
+decision 15 is read after the lab run and recorded.
+
+**A forwarder cache shared between networks.** The same leak in
+the one place a per-network `Catalog` does not obviously cover,
+because the cache is inside hickory's resolver rather than in our
+code. Mitigation: one forwarder per network, constructed per
+network and never from a shared resolver; and 6f's test is two
+networks whose stub upstreams answer the same name differently,
+which fails loudly if a cache is shared.
+
+**The lab measurement comes back thin.** The lab boots no guest
+and its topology is two flat bridges, so some DNS behaviour may not
+be reproducible there. Mitigation: 6a's brief enumerates ten
+specific measurements rather than asking for a survey; each
+decision that depends on one states its fallback; and an
+unmeasured behaviour is implemented from the RFC with an RFC-cited
+row, which `docs/provenance.md` already supports as a distinct
+kind of row from an observed one. The failure to avoid is a row
+that claims observation it does not have.
+
+**The phase is large, and 6c is a second attack surface.** Nine
+steps, three new store resources, two new listening socket kinds,
+a new crate, a new rig protocol and an attacker-controlled write.
+Mitigation: the order is a dependency order so a stop after any
+step leaves a coherent tree, and the back brief offers the split at
+6c explicitly. The management session reviews each step's diff
+before the next begins, which is the shared execution model and is
+the only check these steps get before the lab.
+
+**A client takes a name it should not have.** Decision 7's rules
+are the mitigation and the risk is that they are implemented in the
+wrong place: implemented on the write path, a binding configured
+after a lease took a name would not take it back. Mitigation: 6c's
+brief says the precedence is implemented where the name is *read*,
+and the test is a binding created after the lease.
+
+**TCP changes the daemon's exposure.** The first listening TCP
+socket in the tree, on a port every scanner knows, in a process
+that holds every network's data. Mitigation: it is bound to the
+served interface's own address rather than the wildcard, hickory
+owns the connection handling, and `ARCHITECTURE.md`'s claim that
+the daemon listens on no TCP port is corrected in 6i rather than
+left to be discovered.
+
+## Definition of done
+
+Every item is checkable, and the management session runs it rather
+than ticking it.
+
+1. `make test` passes, and the count is recorded in the execution
+   notes alongside phase 5's 375 so the change is visible.
+2. `make lint` is clean with `-D warnings`, including the
+   standalone `cargo check --frozen -p teneral-store` that exists
+   because workspace feature unification would otherwise put
+   `spawn_blocking` back within the store's reach.
+3. `make deny` reports advisories, bans, licences and sources ok
+   with `exceptions` still `[]`, over a tree that now includes
+   `hickory-server` and whatever it brings, and the crate count
+   the DNS subtree adds is recorded -- measured, not copied from
+   this plan.
+4. `pre-commit run --all-files` passes, and it now runs
+   `check-store-trait.sh` and `check-api-docs.sh`, which
+   `grep -rn` over `.pre-commit-config.yaml`,
+   `.github/workflows/` and the `Makefile` could not find before
+   this phase.
+5. No `rustls`, `ring`, `aws-lc` or other TLS or crypto provider
+   appears in `Cargo.lock`, and the `hickory-server` feature list
+   in `teneral-dns/Cargo.toml` carries a comment per feature
+   saying what needed it.
+6. The schema version is 11, the migrations are forward-only, and
+   a store created by 0001-0009 opens, reports no zones, and
+   reports client-supplied names as not accepted, without an
+   operator writing anything.
+7. `scripts/check-store-trait.sh` passes over the new methods,
+   reports each as network-scoped and cursor-returning, and a copy
+   of the trait with a new write's `network` parameter removed
+   still fails it.
+8. `scripts/check-api-docs.sh` reports every operation documented
+   and every documented operation present, and fails when one of
+   this phase's operations is removed from either side.
+9. Every operation in the schema is reachable from the debugging
+   client, asserted by the existing test that names them rather
+   than by counting subcommands, and the lab in 6h was configured
+   and inspected with that client and nothing else.
+10. `teneral-dns` depends on `teneral-store` and not on
+    `teneral-api`, checked by reading its `Cargo.toml` and by
+    `cargo tree -p teneral-dns` showing no `teneral-api`.
+11. No API operation creates, updates or deletes a projected
+    record, asserted by a test that sends one and is refused, and
+    the DNS front-end holds a read-only view -- a write method
+    called from `teneral-dns` does not compile.
+12. Two networks holding the same zone suffix **and the same
+    name** at different addresses: each query is answered from its
+    own network, for a static record, a binding's hostname and a
+    lease's, and for a PTR of the same address in both.
+13. Two networks whose stub upstreams answer one name differently
+    each receive their own upstream's answer, repeatedly and in
+    both orders, which is the test that a resolver cache is not
+    shared.
+14. A name in a zone that does not exist is an authoritative
+    NXDOMAIN with the zone's SOA in the authority section, and is
+    not forwarded -- asserted against the bytes.
+15. A name that exists with an A and no AAAA answers NOERROR with
+    an empty answer section and the SOA in the authority, for an
+    AAAA query, and the test name says which of NODATA and
+    NXDOMAIN it is pinning.
+16. A single-label query is not forwarded and answers NXDOMAIN; a
+    reverse query for RFC1918 space outside the network's prefix
+    is not forwarded and answers NXDOMAIN; and in each case the
+    stub upstream records having been asked nothing.
+17. A network with no upstream resolvers answers REFUSED for a
+    name outside its zones, and the row records whether that
+    matches the reference implementation or diverges from it
+    deliberately.
+18. A record projected from a lease carries TTL 0 and one
+    projected from a binding carries the zone's TTL, asserted
+    against the reply bytes rather than against the builder's
+    inputs.
+19. A zone's SOA serial equals the cursor sequence of the most
+    recent change affecting it, and changes when a record in it
+    changes.
+20. A client-supplied name is stored only where its network
+    accepts them, is refused as a name while the lease is still
+    granted when it contains a dot or an illegal octet or exceeds
+    63 octets, and is echoed in the ACK only where it was
+    accepted -- each with a test whose name says which input it
+    carries.
+21. A binding configured *after* a lease took the same name takes
+    the name back, with no sweep and no restart, which is the test
+    that decision 7's precedence lives on the read path.
+22. Two clients in one network sending the same name: the
+    incumbent keeps it and the other has no name at all -- not a
+    suffixed one.
+23. The daemon refuses to start when `--dns-interface` names an
+    interface no network has claimed, and the refusal names it.
+24. The daemon's startup line names, per served interface, the
+    network, the namespace, the derived address and prefix, the
+    zone suffixes, the upstream count and whether client names are
+    accepted -- read from a real run, not from the source.
+25. `teneral serve` with neither `--dns-interface` nor
+    `--dhcp-interface` behaves exactly as phase 5 shipped it,
+    proved by phase 4's and phase 5's own daemon tests passing
+    unchanged.
+26. A DHCP answer carries option 15 with the zone's suffix where
+    the network has exactly one zone and no option 15 where it has
+    none or more than one, in the position 6a measured -- or
+    option 15 is not shipped and the deferral is in *Future work*
+    in full.
+27. The lab was deployed, teneral served DNS for both overlapping
+    networks through one process as an unprivileged uid holding
+    `CAP_NET_BIND_SERVICE` alone, and a `dig` from a client in
+    each namespace got its own network's answer, with the client's
+    own output recorded rather than teneral's.
+28. The DNS wrong-network counter is zero in the diagnostics after
+    the lab run, read from the running daemon, and the other DNS
+    counters are non-zero in the proportions the run implies.
+29. Every new provenance row cites an RFC section or a named
+    observed-behaviour test; each **observed** row is cited by at
+    least one case, and the rig fails a case citing a row that
+    does not exist.
+30. The rig carries at least one `dns-*` case that is `compared`
+    rather than `pending`, a deliberately wrong field in the
+    subject makes it fail naming that field, and a case naming a
+    protocol with no registered subject is refused.
+31. `docs/dns.md` exists and states the shape, the zone and what
+    is derived, the serial and its bound, the projected TTL and
+    why, the client-name policy, REFUSED, the two hygiene rules,
+    the capability set, and the limits.
+32. No document says DNS is unbuilt or that the daemon listens on
+    no TCP port: `grep -rn 'not built\|no TCP port' ARCHITECTURE.md
+    docs/` returns only accurate sentences.
+33. The master plan's phase 6 row and every *Future work* entry
+    this phase closes or rewrites are updated, and each new
+    deferral is written in full rather than named.
+34. Nothing this phase started is still running: no teneral
+    process on this host, no container, no `cargo` on the host,
+    and the lab torn down and confirmed gone.
+
+## Back brief
+
+My understanding of this phase, and the points that need an answer
+before a step runs.
+
+The phase builds a DNS front-end on `hickory-server` 0.26.4, whose
+composition phase 1d already proved, and it does three things
+beyond that: it teaches the store about zones, static records and
+upstream resolvers, which it has never held; it uses the name a
+DHCP client asks for, which phase 5 parses and throws away; and it
+extends the differential rig to a second protocol. Nine steps,
+strictly sequential, one commit each, reviewed in this session. The
+lab comes first because nothing about the reference
+implementation's DNS side has ever been measured, and this
+repository does not ship a wire behaviour without a row.
+
+The structural choice is that a query is a store read. The DNS
+front-end implements hickory's `ZoneHandler` over the binding
+store rather than keeping an `InMemoryZoneHandler` populated from
+it, so there is no cache to go stale -- which matters here because
+a lease can be revoked by one API call and a stale authoritative
+answer is exactly the silent wrong answer this project is
+organised around. The cost is a store read per query, and the
+phase measures it rather than asserting it is fine.
+
+Four things want your answer.
+
+**The lab.** Step 6a deploys
+`playbooks/linux-bridge-lab-debian-13.yml` to real infrastructure
+on `sfcbr` and takes ten measurements of dnsmasq's DNS side, and
+6h runs teneral in the same deployment. Without it the phase ships
+a front-end whose wire behaviour has no provenance, which the
+project's own success criteria say is incomplete. I will not deploy
+anything until you say so. Note that the lab phase 5 deliberately
+left running is gone -- I checked, and there is no `lbrlab`
+instance on `sfcbr` -- so this is a fresh deployment either way.
+
+**Whether 6c should be its own phase.** Decision 7 lets a DHCP
+client ask to be named, gated per network, never overriding
+operator-written data and never taking a name already held. It
+belongs to this phase because without it a dynamic client has no
+DNS name, which is the most common thing a home network is asked
+and phase 7 is the home IPAM. The argument against is that it puts
+an attacker-controlled write into the authoritative name space in
+the same phase that introduces the name space, next to this
+phase's other two novelties -- a custom `ZoneHandler` and the
+first TCP listener in the tree. Splitting it out gives a
+seven-step phase 6 and a small phase 6b afterwards; the cost is
+that phase 7 arrives before it unless the order changes.
+
+**TCP on port 53.** This is the first listening TCP socket in the
+tree, and `ARCHITECTURE.md` currently states as a property that
+the daemon listens on none. I think it belongs in: a resolver
+without TCP fails on an answer that does not fit a datagram, and
+that failure is in the field rather than in a test. The
+alternative is UDP only, with truncation and a written-up
+deferral, which is one less socket class for phase 8 to carry
+through `setns`.
+
+**Hickory's `metrics` feature** (decision 15). Phase 1d enabled it
+in the spike and recommended noting it. I am turning it off and
+putting the DNS counters on the `Diagnostics` message instead,
+because the exporter is phase 7's choice and a feature nothing
+reads is a dependency with no consumer. That reverses a phase 1
+recommendation, which is why it is here rather than only in the
+decision.

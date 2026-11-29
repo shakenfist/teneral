@@ -356,7 +356,7 @@ by the time it was executed.
 | 3. The binding store | [PLAN-teneral-implementation-phase-03-binding-store.md](PLAN-teneral-implementation-phase-03-binding-store.md) | Complete | teneral `a6189fc..190425f` |
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
 | 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
-| 6. DNS front-end | PLAN-teneral-implementation-phase-06-dns.md | Proposed | |
+| 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | In progress | |
 | 7. Home IPAM v1 | PLAN-teneral-implementation-phase-07-home-ipam.md | Proposed | |
 | 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
@@ -372,9 +372,13 @@ that the store held none of the configuration a DHCPv4 answer needs;
 it merged on 2026-11-28 as `c2cfacc`, the merge commit of the
 repository's first pull request, and phase 6's first commit is what
 recorded that -- the `Merged` cell holds the commit that landed the
-phase, which nothing inside the phase can name. Phases 6 to 11
-remain `Proposed` rather than `Not started`, which is the honest
-status and should not be promoted to make the table look busier.
+phase, which nothing inside the phase can name. Phase 6 was planned
+on 2026-11-29; its survey found that the store holds no zones, that
+nobody has measured the reference implementation's DNS side, and
+that the name a DHCP client asks for is parsed and discarded.
+Phases 7 to 11 remain `Proposed` rather than `Not started`, which
+is the honest status and should not be promoted to make the table
+look busier.
 
 Phases 2, 3 and 4 all landed on `develop` without a pull request,
 because there is still no remote, so their `Merged` cells carry a
@@ -533,6 +537,21 @@ redeploys it.
   names, forwarding for the rest, forward and PTR records
   registered from DHCP leases, and the equivalents of
   `domain-needed`, `bogus-priv` and `local=`. DNSSEC stays off.
+
+  Being planned, and its own file is the record. Three things this
+  sketch takes for granted that the tree does not provide, each
+  found by the phase's survey and each most of a step. The store
+  holds no zones and no records: `docs/api-design.md` specifies
+  them and phase 3 deferred them here deliberately, so the phase
+  file is written against that document rather than against this
+  paragraph. Records "registered from DHCP leases" cannot happen
+  as written, because a lease has no name -- only a binding does,
+  and the name a client asks for is parsed into
+  `teneral-dhcp`'s request type and then discarded, which phase 5
+  neither used nor recorded as a deferral. And nobody has measured
+  the reference implementation's DNS side at all, so the phase
+  measures before it implements rather than after, which is the
+  reverse of phase 5's order.
 - **Phase 7: Home IPAM v1.** A single binary, a systemd unit,
   packaging, and the first real deployment on the operator's own
   network. The milestone at which this becomes useful rather than
@@ -1098,8 +1117,11 @@ chosen to defer to here, so that we do not forget them.
   `bogus-priv` actually do to a query, which DNS files a SIGHUP
   re-reads, and the shape of a reply for a name the server does
   not hold are all unmeasured. Phase 6 needs them, and the
-  cheapest time to take them is in a redeployed Linux-bridge
-  lab rather than from a crate's behaviour after the fact.
+  cheapest time to take them is in a Linux-bridge lab rather than
+  from a crate's behaviour after the fact. The lab must be
+  **redeployed**: the deployment phase 5 left running on purpose
+  so that a re-measurement would be two commands did not survive
+  to be re-measured, and the entry below says so.
 * **A network namespace holding more than one interface was
   never tested.** Phase 1c found `SO_BINDTODEVICE` and
   `IP_PKTINFO` unnecessary on the receive path, but only because
@@ -1129,6 +1151,17 @@ chosen to defer to here, so that we do not forget them.
   and the boot options wait for phase 10, and what the reference
   implementation does with a BOOTP-only client where one *is*
   configured was not measured.
+
+  **The deployment did not survive, and the bet it rested on should
+  not be made again.** Phase 5 left `lbrlab-1795723089` running on
+  purpose, on the reasoning that a re-measurement is two commands
+  while the lab is up and impossible once it is gone. Phase 6's
+  survey looked for it on 2026-11-29 and found no instance on
+  `sfcbr` whose name matches `lbr`, in any namespace, out of
+  sixty-two. Something reaps them, and nothing here said so. A phase
+  that wants a measurement deploys the lab for itself, records the
+  deployment identifier with the kernel and dnsmasq versions its
+  rows are scoped to, and tears it down when it is done.
 * **The `dhcproto` defect is fixed upstream and the fix is not
   released.** `Message::chaddr()` panics on a DISCOVER whose
   `hlen` exceeds 16, and the zero-copy path over-reads into
