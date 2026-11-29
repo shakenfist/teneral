@@ -355,7 +355,7 @@ by the time it was executed.
 | 2. Repository foundations | [PLAN-teneral-implementation-phase-02-foundations.md](PLAN-teneral-implementation-phase-02-foundations.md) | Complete | teneral `482edf7..8fa1b4b` |
 | 3. The binding store | [PLAN-teneral-implementation-phase-03-binding-store.md](PLAN-teneral-implementation-phase-03-binding-store.md) | Complete | teneral `a6189fc..190425f` |
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
-| 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | In progress | |
+| 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
 | 6. DNS front-end | PLAN-teneral-implementation-phase-06-dns.md | Proposed | |
 | 7. Home IPAM v1 | PLAN-teneral-implementation-phase-07-home-ipam.md | Proposed | |
 | 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
@@ -363,17 +363,16 @@ by the time it was executed.
 | 10. Generic content front-ends | PLAN-teneral-implementation-phase-10-content.md | Proposed | |
 | 11. Push audit | - | Proposed | |
 
-Phases 1 to 4 are complete. The first two said that they were the
+Phases 1 to 5 are complete. The first two said that they were the
 only ones that would be scheduled, because the operator had other
 projects in flight and had said this one should not proceed past
 the prototype until those were further along; he resumed it on
 2026-11-23. Phase 5 was planned on 2026-11-26 and its survey found
 that the store held none of the configuration a DHCPv4 answer needs;
-every one of its steps has landed on its branch and it is `In
-progress` until that branch merges. It stays that way in its own
-pull request deliberately: the row's `Merged` cell holds the commit
-that landed the phase, which nothing inside the phase can name, so
-phase 6's first commit is what closes this row. Phases 6 to 11
+it merged on 2026-11-28 as `c2cfacc`, the merge commit of the
+repository's first pull request, and phase 6's first commit is what
+recorded that -- the `Merged` cell holds the commit that landed the
+phase, which nothing inside the phase can name. Phases 6 to 11
 remain `Proposed` rather than `Not started`, which is the honest
 status and should not be promoted to make the table look busier.
 
