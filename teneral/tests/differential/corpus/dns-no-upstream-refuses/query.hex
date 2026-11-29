@@ -1,0 +1,15 @@
+# Header: id 59850, flags 0x0120 (rd, ad), one question.
+e9 ca 01 20 00 01 00 00 00 00 00 01
+
+# Question: www.debian.org. IN A -- a name outside every zone this
+# server holds, asked of a server configured with no upstream at all.
+03 77 77 77                                # "www"
+06 64 65 62 69 61 6e                       # "debian"
+03 6f 72 67                                # "org"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 b7 25 db 60 eb 73 f3 41

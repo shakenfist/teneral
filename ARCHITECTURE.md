@@ -1,9 +1,10 @@
 # Architecture
 
 **This describes the intended shape of the system. The binding
-store at the middle of it, the control plane over it, and the first
-front-end -- DHCPv4, on a socket per interface -- are built; the
-other front-ends and the namespace datapath are not yet.** The plan
+store at the middle of it, the control plane over it, and two
+front-ends -- DHCPv4 on a socket per interface, and DNS on a UDP
+socket and a TCP listener per interface -- are built; the remaining
+front-ends and the namespace datapath are not yet.** The plan
 that builds the rest, and the research spikes that gate it, are in
 [docs/plans/PLAN-teneral-implementation.md](docs/plans/PLAN-teneral-implementation.md).
 
@@ -44,12 +45,14 @@ first commit rather than acquiring that key later.
 It exists, as the `teneral-store` crate: SQLite behind an
 asynchronous trait, holding networks, attachments, address ranges,
 bindings and leases, with the event log that gives the control
-plane's cursor a total order. It also holds the tokens a consumer
-authenticates with, and every write names the actor that made it --
-a token, a local peer, or a named part of the daemon -- on both the
-event and the row. Zones and records, content blobs and protocol
-options are all deferred to the layers that will consume them: the
-store holds no option of any kind today. See
+plane's cursor a total order. It also holds the zones a network
+publishes, the records configured in them and the resolvers it
+forwards to, which arrived with the DNS front-end that consumes
+them -- and the tokens a consumer authenticates with. Every write
+names the actor that made it -- a token, a local peer, or a named
+part of the daemon -- on both the event and the row. Content blobs
+and protocol options are still deferred to the layers that will
+consume them: the store holds no option of any kind today. See
 [docs/binding-store.md](docs/binding-store.md).
 
 **The front-ends** each turn a wire request into a lookup and a
@@ -71,8 +74,38 @@ store's lease time or from the interface itself. It does not serve
 BOOTP-only clients, relayed requests or any option outside those
 nine, and it serves no namespace: an interface in no namespace is
 attached under `root`. It depends on the store and not on the control
-plane. See [docs/dhcpv4.md](docs/dhcpv4.md). DNS, TFTP and the
+plane. See [docs/dhcpv4.md](docs/dhcpv4.md).
+
+The second exists, as the `teneral-dns` crate: a `ZoneHandler` over
+the store rather than a zone kept in memory, so a query is a store
+read and there is no cache to go stale, with one catalog per network
+and the socket a datagram arrived on as what picks it. It answers
+forward address queries for a network's own names -- a record an
+operator wrote, a binding's host name, and the name a client asked to
+be called -- with an authoritative NXDOMAIN for a name inside a zone
+that nothing holds and an empty answer with the zone's SOA for a type
+a held name does not carry. It forwards what no zone of the network
+covers to that network's own upstream resolvers, refuses the rest
+where a network has none, and answers PTR for the arrival interface's
+own prefix without ever forwarding one. It depends on the store and
+not on the control plane. See [docs/dns.md](docs/dns.md). TFTP and the
 metadata service are not built.
+
+The daemon opens that front-end's sockets: one UDP socket and one TCP
+listener per interface an operator named, bound to that interface's
+own address *and to its name*, and handed to the server already bound
+-- which is the seam the namespace datapath needs, a socket created
+inside a namespace and given to a runtime outside it. Naming the
+interface is what lets two served interfaces hold the same address in
+one namespace, which is this project's whole case: two sockets on one
+address and port are a conflict unless each names a different
+interface, and the name decides the egress too where two equally
+specific routes cover one prefix
+(`sock-same-address-port-needs-bindtodevice`). Serving DNS alone needs
+`CAP_NET_BIND_SERVICE` and nothing else, which is strictly less than
+the DHCPv4 front-end needs, there being no socket below the IP layer
+here. The DNS counters on the diagnostics are the daemon's, because
+the front-end does not depend on the control plane that reports them.
 
 **The datapaths** are how a request reaches a front-end. There is
 one design, with a variation: a socket per interface, created
@@ -100,13 +133,19 @@ interchangeable clients of the same API, and the API is the only
 way into the store. It exists, as the `teneral-api` crate: a
 protobuf schema, a server over any binding store, and the client a
 consumer links, speaking length-delimited messages over one Unix
-socket. It serves the five resources the store holds, the three ways
-a consumer learns an address, the watch primitive with its snapshot,
-resume and named resyncs, the diagnostics, and the operator's own
-operations -- tokens and minting an epoch. It does not serve zones,
-records or content blobs, which the store does not hold, and it
-listens on no TCP port. The `teneral` binary is a thin daemon around
-it. See [docs/control-api.md](docs/control-api.md).
+socket. It serves the eight resources the store holds -- the five it
+began with and the zones, records and resolvers that are the names a
+network publishes -- the three ways a consumer learns an address, the
+watch primitive with its snapshot, resume and named resyncs, the
+diagnostics, and the operator's own operations -- tokens and minting
+an epoch. It does not serve content blobs, which the store does not
+hold, nor the forward and reverse records a binding or a lease
+projects, which are computed per query and so have nothing to write
+and no event of their own. Its own listener is a Unix socket and it
+listens on no TCP port -- the daemon does, where it was asked to serve
+DNS, and that listener belongs to the front-end rather than to this
+layer. The `teneral` binary is a thin daemon around it.
+See [docs/control-api.md](docs/control-api.md).
 
 No front-end serves a browser from this repository. This repository
 is teneral's core libraries; the home IPAM is a separate product in
@@ -172,6 +211,10 @@ language, not the reason for the project.
 - [docs/dhcpv4.md](docs/dhcpv4.md) -- the DHCPv4 front-end as
   built: which messages are answered, where each option comes from,
   how to run it, and what its parser refuses and why.
+- [docs/dns.md](docs/dns.md) -- the DNS front-end as built: what is
+  answered authoritatively and what is forwarded, the zone and what is
+  derived from it, the lifetimes and why they differ, how to run it,
+  and the limits.
 - [docs/provenance.md](docs/provenance.md) -- where each behaviour
   came from, and the licence reason that matters.
 - [docs/differential-rig.md](docs/differential-rig.md) -- how a

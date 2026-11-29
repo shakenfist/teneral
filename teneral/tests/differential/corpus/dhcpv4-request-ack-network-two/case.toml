@@ -4,6 +4,11 @@
 
 summary = "A REQUEST and ACK on the second of two overlapping networks."
 
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
 # The docs/provenance.md rows these bytes are the evidence for, by
 # row id. The harness fails this case if the list is empty or if a
 # row id is not in that file.
@@ -41,6 +46,12 @@ interface = "gw-n2"
 server_address = "10.0.0.1"
 prefix_length = 24
 lease_seconds = 43200
+# The server was taking client names: dnsmasq accepts them unless
+# --dhcp-ignore-names says otherwise, and this exchange's reply carries
+# one. teneral's default is the other way round, so the case has to say
+# so for the comparison to be against the configuration the capture was
+# taken under.
+accept_client_names = true
 
 [[network.ranges]]
 name = "pool"
@@ -48,7 +59,6 @@ first = "10.0.0.200"
 last = "10.0.0.250"
 
 [comparison]
-subject = "dhcpv4"
 status = "compared"
 fields = [
     "op",
@@ -72,6 +82,9 @@ fields = [
     "option-28",
     "option-3",
     "option-6",
+    "option-12",
+    "option-codes",
+    "payload-length",
     "ethernet-destination",
     "ip-source",
 ]
@@ -81,8 +94,6 @@ agree = [
 ]
 diverges = [
     "siaddr",
-    "option-codes",
-    "payload-length",
 ]
 asserts = """
 The acknowledgement half of the second network's exchange. The client
@@ -95,8 +106,13 @@ failure this case is placed against: 10.0.0.241 is not inside
 network it found first would refuse this client rather than
 acknowledge it, and the comparison would fail on `option-53`.
 
-The declared divergences are the sibling case's: `siaddr`, and the
-host name dnsmasq adds as option 12, which is also the whole of why
-its message is 316 octets where teneral's is the 300 that RFC 1542
-section 2.1 makes the floor.
+The client's name is echoed here as it is in the first network's
+exchange, and that is the half of the two-network property this case
+adds: both networks accept client names, both clients called
+themselves the same thing, and each is told its own name back out of
+its own network. Option 12's value, the whole set of option codes and
+the 316-octet length are all compared.
+
+The one declared divergence is the sibling case's: `siaddr`, which
+dnsmasq fills with its own address and teneral leaves at zero.
 """

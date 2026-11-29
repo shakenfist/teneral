@@ -15,17 +15,20 @@
 //! Where a subject is registered the case is compared as well, field
 //! by field against the configuration it was captured under. That
 //! comparison reports every difference rather than the first: one byte
-//! offset says two frames differ, and a list of fields says what
+//! offset says two replies differ, and a list of fields says what
 //! teneral got wrong.
 //!
 //! `make test` runs this. See `tests/differential/README.md` and
 //! `docs/differential-rig.md`.
 
 mod compare;
+mod configure;
 mod corpus;
 mod dhcpv4;
+mod dns;
 mod fixture;
 mod frame;
+mod message;
 mod provenance;
 mod subject;
 
@@ -33,6 +36,7 @@ use corpus::{Case, Entry, Expect, Status};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
+use subject::Answered;
 
 /// The provenance record, named the way a reader of a failure should
 /// see it: a path from the root of the repository.
@@ -55,12 +59,12 @@ fn main() -> ExitCode {
     };
 
     println!(
-        "differential rig: {} case(s) in {}, {} row(s) in {}, {} subject(s) registered",
+        "differential rig: {} case(s) in {}, {} row(s) in {}, subject(s) for {}",
         entries.len(),
         corpus::DIR_FROM_ROOT,
         rows.len(),
         RECORD,
-        subject::SUBJECTS.len(),
+        subject::registered().join(" and "),
     );
 
     let mut failures: Vec<String> = Vec::new();
@@ -107,6 +111,7 @@ fn check(entry: &Entry, rows: &BTreeSet<String>, failures: &mut Vec<String>) {
     };
 
     println!("      summary      {}", case.summary);
+    println!("      protocol     {}", case.protocol);
     println!(
         "      capture      observed {}, {} frames {}, from {}",
         case.capture.observed, case.capture.link_type, case.capture.frames, case.capture.pcap
@@ -117,7 +122,8 @@ fn check(entry: &Entry, rows: &BTreeSet<String>, failures: &mut Vec<String>) {
     println!("                   write-up {}", case.capture.write_up);
 
     println!(
-        "      network      {} on {} at {}/{}, lease {}s, {} range(s), {} lease(s) held",
+        "      network      {} on {} at {}/{}, lease {}s, {} range(s), {} lease(s) held, \
+         client names {}",
         case.network.name,
         case.network.interface,
         case.network.server_address,
@@ -125,6 +131,23 @@ fn check(entry: &Entry, rows: &BTreeSet<String>, failures: &mut Vec<String>) {
         case.network.lease_seconds,
         case.network.ranges.len(),
         case.network.leases.len(),
+        if case.network.accept_client_names {
+            "accepted"
+        } else {
+            "ignored"
+        },
+    );
+    println!(
+        "                   {} zone(s) [{}], {} record(s), {} resolver(s)",
+        case.network.zones.len(),
+        case.network
+            .zones
+            .iter()
+            .map(|zone| format!("{} ttl {}", zone.suffix, zone.ttl_seconds))
+            .collect::<Vec<String>>()
+            .join(", "),
+        case.network.records.len(),
+        case.network.resolvers.len(),
     );
 
     check_provenance(entry, case, rows, failures);
@@ -294,8 +317,8 @@ fn read_frame(
     if bytes.len() != expected {
         failures.push(format!(
             "{case_name}: {} decodes to {} bytes, and the case records {expected} as observed. \
-             One of the two has been edited: a fixture is a frame as it was captured, so the \
-             bytes are not the thing to adjust to make this agree.",
+             One of the two has been edited: a fixture is the bytes as they were captured, so \
+             they are not the thing to adjust to make this agree.",
             path.display(),
             bytes.len()
         ));
@@ -344,74 +367,87 @@ fn check_comparison(
         ));
     }
 
-    let subject = subject::find(&case.comparison.subject);
-    match (&case.comparison.status, subject) {
-        (Status::Pending, None) => {
-            println!(
-                "      comparison   pending: no `{}` subject exists in this repository yet",
-                case.comparison.subject
-            );
-        }
-        (Status::Pending, Some(_)) => {
-            println!("      comparison   FAILED: a subject is registered and the case is pending");
+    // The check that keeps a protocol from arriving by copying. A
+    // case names the protocol its bytes are of, and this rig refuses
+    // one it has no subject for rather than reporting it as something
+    // nothing can compare yet: a corpus that accepted such a case
+    // would accept a third protocol's directory copied from a
+    // second's, with its strings edited and nothing in the tree able
+    // to answer it.
+    let Some(subject) = subject::find(&case.protocol) else {
+        println!(
+            "      comparison   FAILED: no subject answers the protocol `{}`",
+            case.protocol
+        );
+        failures.push(format!(
+            "{}: names the protocol `{}`, and no subject is registered for it in \
+             tests/differential/subject.rs. The registered protocols are {}. A case whose \
+             protocol nothing answers is bytes nobody compares: capture it in the commit that \
+             registers the subject which answers it, rather than ahead of one.",
+            entry.name,
+            case.protocol,
+            subject::registered().join(", ")
+        ));
+        return;
+    };
+
+    // A registered protocol's case has to compare. `pending` is the
+    // state a case was in before its front-end existed, and the
+    // protocol check above has made it unreachable: a case can only be
+    // in the corpus if something answers its protocol, and then there
+    // is no reason for it not to run.
+    if case.comparison.status == Status::Pending {
+        println!("      comparison   FAILED: a subject is registered and the case is pending");
+        failures.push(format!(
+            "{}: a subject for `{}` is registered, and this case still reads \
+             `status = \"pending\"`, so its comparison does not run. Flip it to `\"compared\"` \
+             in the commit that registers the subject -- a case left pending beside working code \
+             is a comparison everyone believes is happening.",
+            entry.name, case.protocol
+        ));
+        return;
+    }
+
+    let Some(frames) = frames else {
+        return;
+    };
+    let answered = match (subject.answer)(&case.network, &frames.request) {
+        Ok(answered) => answered,
+        Err(why) => {
+            println!("      comparison   FAILED");
             failures.push(format!(
-                "{}: a subject named `{}` is registered, but this case still reads \
-                 `status = \"pending\"`, so its comparison does not run. Flip it to \
-                 `\"compared\"` in the commit that registers the subject -- a case left pending \
-                 beside working code is a comparison everyone believes is happening.",
-                entry.name, case.comparison.subject
+                "{}: the `{}` subject could not answer the captured request: {why}",
+                entry.name, case.protocol
             ));
+            return;
         }
-        (Status::Compared, None) => {
-            println!("      comparison   FAILED: no subject to compare against");
-            failures.push(format!(
-                "{}: reads `status = \"compared\"` but no subject named `{}` is registered in \
-                 tests/differential/subject.rs, so there is nothing to compare the captured \
-                 reply with. A case that compares nothing must not report a comparison.",
-                entry.name, case.comparison.subject
-            ));
+    };
+
+    // The decoded rendering, beside the bytes and on every run. A
+    // fixture is hex so that a change to it is a diff a human can
+    // read; this is so that a human does not have to read the hex to
+    // see what was answered.
+    match &answered {
+        Answered::Sent(reply) => println!("      teneral      {}", reply.rendering()),
+        Answered::Silent(why) => println!("      teneral      answered nothing: {why}"),
+    }
+
+    let problems = compare::compare(&case.comparison, frames.response.as_deref(), &answered);
+    if problems.is_empty() {
+        if case.comparison.expect == Expect::Silence {
+            println!("      comparison   ok: teneral answered nothing, as the case asserts");
+            return;
         }
-        (Status::Compared, Some(subject)) => {
-            let Some(frames) = frames else {
-                return;
-            };
-            let answered = match (subject.answer)(&case.network, &frames.request) {
-                Ok(answered) => answered,
-                Err(why) => {
-                    println!("      comparison   FAILED");
-                    failures.push(format!(
-                        "{}: `{}` could not answer the captured request: {why}",
-                        entry.name, case.comparison.subject
-                    ));
-                    return;
-                }
-            };
-            let problems = compare::compare(
-                &case.comparison,
-                &frames.request,
-                frames.response.as_deref(),
-                &answered,
-            );
-            if problems.is_empty() {
-                if case.comparison.expect == Expect::Silence {
-                    println!(
-                        "      comparison   ok: teneral answered nothing, as the case asserts"
-                    );
-                    return;
-                }
-                println!(
-                    "      comparison   ok: {} field(s), {} agreement(s), {} declared \
-                     divergence(s)",
-                    case.comparison.fields.len(),
-                    case.comparison.agree.len(),
-                    case.comparison.diverges.len(),
-                );
-                return;
-            }
-            println!("      comparison   FAILED: {} problem(s)", problems.len());
-            for problem in problems {
-                failures.push(format!("{}: {problem}", entry.name));
-            }
-        }
+        println!(
+            "      comparison   ok: {} field(s), {} agreement(s), {} declared divergence(s)",
+            case.comparison.fields.len(),
+            case.comparison.agree.len(),
+            case.comparison.diverges.len(),
+        );
+        return;
+    }
+    println!("      comparison   FAILED: {} problem(s)", problems.len());
+    for problem in problems {
+        failures.push(format!("{}: {problem}", entry.name));
     }
 }

@@ -54,6 +54,18 @@ pub const CLIENT: &str = "00:11:22:33:44:55";
 /// test's answers depend on when it ran.
 pub const LEASE_SECONDS: i64 = 3600;
 
+/// The suffix both networks publish a zone for. The same suffix in two
+/// networks is two unrelated name spaces, which is the axis names
+/// travel on and the newer half of the property these suites are
+/// shaped around.
+pub const SUFFIX: &str = "lan";
+
+/// A name both networks hold a record for, inside that zone.
+pub const RECORD: &str = "printer.lan";
+
+/// A resolver both networks forward to.
+pub const RESOLVER: &str = "192.168.1.1";
+
 /// Distinguishes the directories of tests running at the same time in
 /// the same process.
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -321,6 +333,7 @@ impl Daemon {
                 &identity,
                 address(address_text),
                 LEASE_SECONDS,
+                None,
             )
             .await
             .expect("a lease");
@@ -460,6 +473,7 @@ pub fn every_scoped_request(network: &str) -> Vec<request::Kind> {
             name: network.to_owned(),
             expected: Some(position.clone()),
             lease_seconds: 3_600,
+            accept_client_names: false,
         }),
         request::Kind::DeleteNetwork(proto::DeleteNetworkRequest {
             name: network.to_owned(),
@@ -563,6 +577,102 @@ pub fn every_scoped_request(network: &str) -> Vec<request::Kind> {
         }),
         request::Kind::Digest(proto::DigestRequest {
             network: network.to_owned(),
+        }),
+    ]
+    .into_iter()
+    .chain(every_name_read(network))
+    .chain(every_name_write(network))
+    .collect()
+}
+
+/// Every read of the names `network` publishes.
+///
+/// Its own list because it is walked twice: once for a credential
+/// whose scope does not reach the network, and once for one that lacks
+/// the capability a read needs. A zone's suffix and a record's name
+/// are shared between networks as a matter of course, so each of these
+/// names the network it is asked of -- and that is what the scope check
+/// acts on.
+pub fn every_name_read(network: &str) -> Vec<request::Kind> {
+    vec![
+        request::Kind::ListZones(proto::ListZonesRequest {
+            network: network.to_owned(),
+        }),
+        request::Kind::GetZone(proto::GetZoneRequest {
+            network: network.to_owned(),
+            suffix: SUFFIX.to_owned(),
+        }),
+        request::Kind::ListStaticRecords(proto::ListStaticRecordsRequest {
+            network: network.to_owned(),
+        }),
+        request::Kind::GetStaticRecord(proto::GetStaticRecordRequest {
+            network: network.to_owned(),
+            name: RECORD.to_owned(),
+            r#type: proto::RecordType::A as i32,
+            rdata: BOUND.to_owned(),
+        }),
+        request::Kind::ListUpstreamResolvers(proto::ListUpstreamResolversRequest {
+            network: network.to_owned(),
+        }),
+        request::Kind::GetUpstreamResolver(proto::GetUpstreamResolverRequest {
+            network: network.to_owned(),
+            address: wire_address(RESOLVER),
+        }),
+    ]
+}
+
+/// Every write to the names `network` publishes.
+///
+/// There is no update for a record or a resolver, because every
+/// non-bookkeeping column of each is in its key; and there is nothing
+/// here for a projected record, because a name derived from a binding
+/// or a lease is computed per query and has no row to write. Both
+/// absences are asserted elsewhere rather than only being visible as
+/// the length of this list.
+pub fn every_name_write(network: &str) -> Vec<request::Kind> {
+    let position = proto::Cursor {
+        epoch: "not-this-store".to_owned(),
+        sequence: 1,
+    };
+
+    vec![
+        request::Kind::CreateZone(proto::CreateZoneRequest {
+            network: network.to_owned(),
+            suffix: SUFFIX.to_owned(),
+            ttl_seconds: 600,
+        }),
+        request::Kind::UpdateZone(proto::UpdateZoneRequest {
+            network: network.to_owned(),
+            suffix: SUFFIX.to_owned(),
+            expected: Some(position.clone()),
+            ttl_seconds: 1_200,
+        }),
+        request::Kind::DeleteZone(proto::DeleteZoneRequest {
+            network: network.to_owned(),
+            suffix: SUFFIX.to_owned(),
+            expected: Some(position.clone()),
+        }),
+        request::Kind::CreateStaticRecord(proto::CreateStaticRecordRequest {
+            network: network.to_owned(),
+            name: RECORD.to_owned(),
+            r#type: proto::RecordType::A as i32,
+            rdata: FREE.to_owned(),
+        }),
+        request::Kind::DeleteStaticRecord(proto::DeleteStaticRecordRequest {
+            network: network.to_owned(),
+            name: RECORD.to_owned(),
+            r#type: proto::RecordType::A as i32,
+            rdata: BOUND.to_owned(),
+            expected: Some(position.clone()),
+        }),
+        request::Kind::CreateUpstreamResolver(proto::CreateUpstreamResolverRequest {
+            network: network.to_owned(),
+            address: wire_address("192.168.1.2"),
+        }),
+        request::Kind::DeleteUpstreamResolver(proto::DeleteUpstreamResolverRequest {
+            network: network.to_owned(),
+            address: wire_address(RESOLVER),
+            expected: Some(position),
         }),
     ]
 }

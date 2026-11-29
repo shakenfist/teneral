@@ -20,7 +20,8 @@ use std::net::Ipv4Addr;
 
 use teneral_store::{
     Capability as StoreCapability, Cursor as StoreCursor, EventKind as StoreEventKind,
-    Selector as StoreSelector, SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
+    RecordData as StoreRecordData, RecordType as StoreRecordType, Selector as StoreSelector,
+    SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
 };
 
 /// The store's position, as the wire carries it.
@@ -141,6 +142,9 @@ pub fn resource_kind(kind: StoreEventKind) -> ResourceKind {
         StoreEventKind::AddressRange => ResourceKind::AddressRange,
         StoreEventKind::Binding => ResourceKind::Binding,
         StoreEventKind::Lease => ResourceKind::Lease,
+        StoreEventKind::Zone => ResourceKind::Zone,
+        StoreEventKind::StaticRecord => ResourceKind::StaticRecord,
+        StoreEventKind::UpstreamResolver => ResourceKind::UpstreamResolver,
     }
 }
 
@@ -160,8 +164,65 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
         ResourceKind::AddressRange => Some(StoreEventKind::AddressRange),
         ResourceKind::Binding => Some(StoreEventKind::Binding),
         ResourceKind::Lease => Some(StoreEventKind::Lease),
+        ResourceKind::Zone => Some(StoreEventKind::Zone),
+        ResourceKind::StaticRecord => Some(StoreEventKind::StaticRecord),
+        ResourceKind::UpstreamResolver => Some(StoreEventKind::UpstreamResolver),
         ResourceKind::Unspecified => None,
     }
+}
+
+/// A kind of record, as the wire carries it.
+///
+/// An exhaustive match and not a cast, for the reason a resource kind
+/// is: the store's list is what a constrained column holds and the
+/// wire's is a set of field numbers.
+pub fn record_type(kind: StoreRecordType) -> RecordType {
+    match kind {
+        StoreRecordType::A => RecordType::A,
+    }
+}
+
+/// The record type a wire value names, or `None` for one this build
+/// does not serve.
+///
+/// `None` rather than a default, because a type this build cannot name
+/// is a request to be refused: a record stored under a guessed type
+/// would be an answer an operator configured and no query would ever
+/// reach. The unspecified value lands here too, a field nobody set not
+/// being a type.
+pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
+    match value {
+        RecordType::A => Some(StoreRecordType::A),
+        RecordType::Unspecified => None,
+    }
+}
+
+/// The record a type and a presentation-form payload describe, or
+/// `None` for a payload that type cannot carry.
+///
+/// The one place a record arrives from the wire as two fields and
+/// leaves as one value, which is what makes a type and a payload that
+/// disagree unrepresentable rather than merely refused: the store
+/// holds `RecordData`, so there is no way to write a record whose data
+/// is not of its type. Exhaustive on the type, so a type this build
+/// comes to serve and has no reading for does not compile.
+pub fn record_data_from_wire(kind: StoreRecordType, rdata: &str) -> Option<StoreRecordData> {
+    match kind {
+        StoreRecordType::A => rdata.parse().ok().map(StoreRecordData::A),
+    }
+}
+
+/// The record type the store spells `name`, or `None` for a spelling
+/// this build does not know.
+///
+/// Through the store's own list rather than a second table of strings,
+/// for the reason `selector_kind_named` is: a record reaches this crate
+/// twice over, once typed and once as the JSON an event carries, where
+/// its type is that string.
+pub fn record_type_named(name: &str) -> Option<StoreRecordType> {
+    StoreRecordType::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
 }
 
 /// The selector kind the store spells `name`, or `None` for a spelling

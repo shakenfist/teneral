@@ -77,6 +77,7 @@
 
 pub mod authz;
 pub mod client;
+pub mod counters;
 pub mod error;
 mod operations;
 pub mod proto;
@@ -90,6 +91,7 @@ mod watch;
 pub mod wire;
 
 pub use authz::{Authenticated, named_network, required_capability};
+pub use counters::{DnsCounters, DnsCounts};
 pub use error::{Error, Result};
 pub use server::{Listener, ServerConfig, owning_uid};
 pub use wire::MAX_MESSAGE_BYTES;

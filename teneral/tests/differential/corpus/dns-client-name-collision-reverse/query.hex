@@ -1,0 +1,18 @@
+# Header: id 2884, flags 0x0120 (rd, ad), one question.
+0b 44 01 20 00 01 00 00 00 00 00 01
+
+# Question: 128.0.0.10.in-addr.arpa. IN PTR -- the address of the
+# client that asked for `dupe` first and was dispossessed of it.
+03 31 32 38                                # "128"
+01 30                                      # "0"
+01 30                                      # "0"
+02 31 30                                   # "10"
+07 69 6e 2d 61 64 64 72                    # "in-addr"
+04 61 72 70 61                             # "arpa"
+00                                         # root
+00 0c                                      # type PTR
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 d9 4d 97 b1 de 08 e8 22

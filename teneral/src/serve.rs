@@ -4,13 +4,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use teneral_api::{Listener, ServerConfig};
+use teneral_api::{DnsCounters, Listener, ServerConfig};
 use teneral_store::{BindingStore, Retention, SqliteStore, SystemClock, TokenStore};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::cli::ServeArgs;
 use crate::dhcp;
+use crate::dns;
+use crate::events;
 use crate::sweep;
 
 type Failure = Box<dyn std::error::Error>;
@@ -22,9 +24,34 @@ type Failure = Box<dyn std::error::Error>;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Standard error, one line a message. See `main` for why there is no
-/// logging framework behind it.
+/// logging framework behind it, and [`crate::events`] for how a
+/// library's own events reach the same place.
 pub(crate) fn log(message: &str) {
     eprintln!("teneral: {message}");
+}
+
+/// Refuse a list that names an interface twice.
+///
+/// Two sockets on one port and one interface is a conflict the kernel
+/// reports as a port already in use, which names neither the flag nor
+/// the interface that caused it. Checked over the whole list before
+/// anything is opened, so that the refusal comes before a socket does.
+///
+/// Here rather than in either front-end because both have the list and
+/// both have the conflict, and the flag it names is a parameter: two
+/// copies of this would be two chances for one of them to stop
+/// checking.
+pub(crate) fn named_once(flag: &str, interfaces: &[String]) -> Result<(), Failure> {
+    let mut seen: Vec<&str> = Vec::with_capacity(interfaces.len());
+
+    for ifname in interfaces {
+        if seen.contains(&ifname.as_str()) {
+            return Err(format!("{flag} {ifname} was given more than once").into());
+        }
+        seen.push(ifname);
+    }
+
+    Ok(())
 }
 
 pub fn run(runtime: Runtime, args: &ServeArgs) -> Result<(), Failure> {
@@ -32,6 +59,11 @@ pub fn run(runtime: Runtime, args: &ServeArgs) -> Result<(), Failure> {
     // created, so that a refusal leaves nothing behind.
     let retention = Retention::new(args.history_events, args.history_age)?;
     check_store_path(&args.store)?;
+
+    // Before anything that could report one, so that a library's own
+    // account of a failure is not the one diagnostic this daemon
+    // discards.
+    events::install()?;
 
     let mut config = ServerConfig::new(&args.socket);
     config.max_live_views = to_usize("--max-live-views", args.max_live_views)?;
@@ -61,12 +93,19 @@ pub fn run(runtime: Runtime, args: &ServeArgs) -> Result<(), Failure> {
 /// back rather than dropping it, so that the caller decides when its
 /// writer thread is joined.
 async fn serve(
-    config: ServerConfig,
+    mut config: ServerConfig,
     args: &ServeArgs,
     retention: Retention,
     sweep_every: Duration,
 ) -> Result<Arc<SqliteStore>, Failure> {
     let store_path = args.store.as_path();
+
+    // One set of DNS counters, held by the front-end that moves them
+    // and by the listener that reports them. The front-end is in a
+    // crate that does not depend on the control plane, so this is the
+    // one place the two meet.
+    let dns_counters = Arc::new(DnsCounters::new());
+    config.dns_counters = Arc::clone(&dns_counters);
 
     // The socket before the store. Binding is what finds out that a
     // live daemon already answers on this path, and that has to come
@@ -89,6 +128,11 @@ async fn serve(
     // cannot be served is a refusal to start rather than a daemon that
     // listens on a privileged port and answers nothing.
     let dhcp = dhcp::start(&store, args).await?;
+
+    // And DNS, after the same refusals and for the same reason: an
+    // interface that cannot be served is a refusal to start rather
+    // than a daemon holding port 53 and resolving nothing on it.
+    let dns = dns::start(&store, args, &dns_counters).await?;
 
     // After every refusal above, so that a daemon which is not going
     // to come up has not started a timer holding a handle on the
@@ -127,6 +171,9 @@ async fn serve(
     sweeper.stop().await;
     if let Some(dhcp) = dhcp {
         dhcp.stop().await;
+    }
+    if let Some(dns) = dns {
+        dns.stop().await;
     }
 
     // `serve` has stopped accepting and told every stream, but the

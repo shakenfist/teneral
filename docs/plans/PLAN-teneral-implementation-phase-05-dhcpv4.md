@@ -1460,7 +1460,12 @@ capability set this phase said it would need, with
 `cross_network_answers` at zero afterwards. The lab is left running
 on purpose: a re-measurement is two commands while it is up and
 impossible once it is gone, and the decision below is exactly the
-kind that wants one. Twelve observed rows and thirteen cases came out
+kind that wants one. **That did not work.** Phase 6's survey looked
+for the deployment on 2026-11-29 and found no instance on `sfcbr`
+whose name matches `lbr`, in any namespace, out of sixty-two:
+something reaps them, and nothing said so. The master plan's
+*Future work* carries the lesson, which is that a phase wanting a
+measurement deploys the lab for itself. Twelve observed rows and thirteen cases came out
 of it; the provenance record scopes the two deployments separately,
 because the second ran a later kernel and a later dnsmasq package and
 a row that said otherwise would be claiming more than was measured.

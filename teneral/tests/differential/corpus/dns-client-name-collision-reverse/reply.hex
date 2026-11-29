@@ -1,0 +1,16 @@
+# What dnsmasq 2.91 answered: the dispossessed client's address has no
+# name at all any more.
+#
+# Header: id 2884, flags 0x8583 -- qr, aa, rd, ra and rcode 3,
+# NXDOMAIN. Note that `aa` IS set here where the forward miss in the
+# locally-served domain had it clear: a reverse denial out of the
+# server's own prefix is authoritative. One question, no answer, no
+# authority, one additional.
+0b 44 85 83 00 01 00 00 00 00 00 01
+
+# The question, restated.
+03 31 32 38 01 30 01 30 02 31 30 07 69 6e 2d 61 64 64 72 04 61 72 70 61 00
+00 0c 00 01
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

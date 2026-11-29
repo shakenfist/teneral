@@ -35,16 +35,22 @@
 //
 // # What is deliberately absent
 //
-// Five resources exist, and they are the five the store holds:
-// networks, attachments, address ranges, bindings and leases. There is
-// no message here for a zone, a record or a content blob. Those are
-// real parts of the design and they have no storage, no identity in
-// the store and no event kind, so a message for one would be a guess
-// at an interface somebody else will design -- and an empty message
-// standing in for it would be a guess that a consumer could compile
-// against. An unknown resource kind is refused rather than ignored,
-// which turns a consumer built against a fuller vocabulary into a
-// mismatch it hears about instead of a stream that is silently empty.
+// Eight resources exist, and they are the eight the store holds:
+// networks, attachments, address ranges, bindings, leases, zones,
+// static records and upstream resolvers. Two things the design names
+// have no message here. A projected record -- the forward or reverse
+// name a binding or a lease produces -- has none because it is a view
+// computed per query rather than a row: it has no identity to read, no
+// write to make and no event of its own, its event being the event of
+// the binding or the lease it derives from. A consumer that wants to
+// know when a name changes watches those. A content blob has none
+// because the store does not hold one, so a message for it would be a
+// guess at an interface somebody else will design -- and an empty
+// message standing in for it would be a guess that a consumer could
+// compile against. An unknown resource kind is refused rather than
+// ignored, which turns a consumer built against a fuller vocabulary
+// into a mismatch it hears about instead of a stream that is silently
+// empty.
 //
 // # Spellings
 //
@@ -175,11 +181,18 @@ message ClientIdentity {
 
 // The kinds of resource a watch can ask for and an event can describe.
 //
-// Five, because five is what the store holds. 6 onwards is held for
-// the kinds a later phase adds -- zones, static records, projected
-// records and content blobs -- and until then a request naming an
-// unknown kind is refused rather than quietly dropped from the
-// subscription.
+// Eight, because eight is what the store holds: the five it began
+// with, and the three that are the names a network publishes. 9
+// onwards is held for the kinds a later phase adds, the content blobs
+// being the one foreseen; until then a request naming an unknown kind
+// is refused rather than quietly dropped from the subscription.
+//
+// A projected record is not among them and will not be. Its event is
+// the event of the binding or the lease it derives from -- that is
+// what being a projection means -- so a kind of its own would be a
+// subscription a consumer could ask for and never receive anything
+// on, which is worse than not offering it. A consumer that wants to
+// know when a name changes watches bindings and leases.
 enum ResourceKind {
   RESOURCE_KIND_UNSPECIFIED = 0;
   RESOURCE_KIND_NETWORK = 1;
@@ -187,6 +200,21 @@ enum ResourceKind {
   RESOURCE_KIND_ADDRESS_RANGE = 3;
   RESOURCE_KIND_BINDING = 4;
   RESOURCE_KIND_LEASE = 5;
+  RESOURCE_KIND_ZONE = 6;
+  RESOURCE_KIND_STATIC_RECORD = 7;
+  RESOURCE_KIND_UPSTREAM_RESOLVER = 8;
+}
+
+// The kinds of record a zone can publish.
+//
+// One, because one is what a query can be answered from: a type here
+// that nothing answers would be a record an operator could configure
+// and that no query would ever reach. 2 onwards is held for the types
+// a later phase serves, and a value this daemon does not know is
+// refused rather than stored.
+enum RecordType {
+  RECORD_TYPE_UNSPECIFIED = 0;
+  RECORD_TYPE_A = 1;
 }
 
 // ---------------------------------------------------------------------
@@ -500,7 +528,27 @@ message Network {
   // is the one thing a network configures beyond its name.
   int64 lease_seconds = 4;
 
-  // 5-11: held for the rest of what a network configures beyond its
+  // Whether this network accepts the name a DHCP client asks to be
+  // known by. Never absent: a network nobody has configured carries
+  // the daemon's default, which is false.
+  //
+  // False is the safe end of the switch and the default for a reason
+  // that is not caution. The name arrives in an unauthenticated
+  // packet, so a network that accepts one has accepted a write into
+  // its own name space from whoever is on the link; a consumer that
+  // writes the name it wants into a binding wants that never to
+  // happen, and a home network wants it always, which is why it is a
+  // value on the network rather than a property of the daemon.
+  //
+  // Where it is true a client's name is stored on its lease and is
+  // answered with -- unless a record an operator wrote, a binding, or
+  // another client's lease that got there first holds the same name,
+  // which the daemon settles when a name is read rather than when one
+  // is written. Where it is false a client is still given its
+  // address; it is simply not given a name.
+  bool accept_client_names = 5;
+
+  // 6-11: held for the rest of what a network configures beyond its
   // children -- upstream forwarders, and the zone suffix its names
   // live under.
 }
@@ -609,7 +657,21 @@ message Lease {
   Cursor cursor = 8;
   string written_by = 9;
 
-  // 10-17: held for the IPv6 half -- the address association a v6
+  // The name the client asked to be called, where it asked and its
+  // network accepts client names. One label, with the zone's suffix
+  // appended by whatever publishes it, which is what stops a client
+  // placing itself in another zone. Explicitly optional, as a
+  // binding's name is, and for the same reason.
+  //
+  // It is what the client asked for and not a statement that the
+  // network answers with it: a name a record an operator wrote, a
+  // binding, or another client's lease that got there first already
+  // holds is recorded here and not published. Which name a network
+  // answers with is decided when a name is read, so a holder going
+  // away gives the name to the next claimant with nothing swept.
+  optional string hostname = 10;
+
+  // 11-17: held for the IPv6 half -- the address association a v6
   // client holds rather than a single address -- and for what a relay
   // reported about the client when it acquired.
 }
@@ -629,12 +691,102 @@ message Resource {
     AddressRange address_range = 3;
     Binding binding = 4;
     Lease lease = 5;
+    Zone zone = 6;
+    StaticRecord static_record = 7;
+    UpstreamResolver upstream_resolver = 8;
   }
 
-  // 6-12: held for the resources a later phase designs -- zones,
-  // static and projected records, and content blobs. Nothing stands in
-  // for them here: a message reserved for an interface that has not
-  // been designed is a guess a consumer could compile against.
+  // 9-12: held for the resources a later phase designs, the content
+  // blobs being the one foreseen. Nothing stands in for them here: a
+  // message reserved for an interface that has not been designed is a
+  // guess a consumer could compile against. A projected record is not
+  // among them, for the reason `ResourceKind` gives: it is a view of
+  // one of the states above rather than a state of its own.
+}
+
+// A suffix one network is authoritative for.
+//
+// The same suffix in another network is a different zone and the
+// ordinary case rather than a conflict. That is the second axis of the
+// property this daemon exists to get right: two networks may share an
+// address, and they may equally share a *name*, and an answer out of
+// the wrong network's zone is a working connection to somebody else's
+// machine rather than one that fails.
+message Zone {
+  string network = 1;
+
+  // Written without the root's trailing dot and in lower case, which
+  // is the form a query is compared against: a DNS name is
+  // case-insensitive and a query arrives in whatever case the client
+  // sent it, so the daemon holds one spelling for one zone.
+  string suffix = 2;
+
+  // How long a resolver may cache a record this zone publishes. Zero
+  // is a TTL rather than a sentinel: it is how a record that may stop
+  // being true between one query and the next says so.
+  int64 ttl_seconds = 3;
+
+  Cursor cursor = 4;
+  string written_by = 5;
+
+  // 6-13: held for the SOA fields a secondary would consume. None of
+  // them is here, because nothing consumes them: zone transfer is
+  // refused, so a refresh and a retry would be numbers nobody reads.
+}
+
+// A name an operator wrote into one of a network's zones.
+//
+// The whole of this message except its bookkeeping is the resource's
+// identity -- the network, the name, the type and the data -- because
+// one name legitimately holds several records, so a record without its
+// data in its identity would make the second of two configured
+// answers overwrite the first. The consequence is that a static record
+// has no changeable part and so no update operation.
+message StaticRecord {
+  string network = 1;
+
+  // The whole owner name rather than a label relative to a zone, in
+  // the same canonical form a zone's suffix is held in. Which zone it
+  // belongs to is derived from it rather than stored, so a record
+  // cannot point at a zone that has since been removed.
+  string name = 2;
+
+  RecordType type = 3;
+
+  // The record's data in its presentation form -- for an address
+  // record, the dotted quad. Text rather than the number an address
+  // field carries elsewhere, because this field has to be able to hold
+  // whatever a later record type's data is and because nothing
+  // compares it for order or containment.
+  string rdata = 4;
+
+  Cursor cursor = 5;
+  string written_by = 6;
+
+  // 7-14: held for the record types a later phase serves, whose data
+  // may want structure rather than text.
+}
+
+// Somewhere one network sends the queries it is not authoritative for.
+//
+// A network with none of these forwards nowhere, which is both the
+// safe default and exactly what an authoritative-only deployment
+// wants. There is no switch beside the collection, because the
+// collection already says it and a flag would be a second place for
+// one fact to be wrong.
+message UpstreamResolver {
+  string network = 1;
+
+  // The resolver's address. It is reached on the protocol's own port;
+  // there is no field here saying otherwise, and the deployment that
+  // needs one is the one that will ask for it.
+  fixed32 address = 2;
+
+  Cursor cursor = 3;
+  string written_by = 4;
+
+  // 5-12: held for what a forwarder may come to need per upstream -- a
+  // port, and a preference between resolvers.
 }
 
 // A credential, without its secret.
@@ -763,6 +915,48 @@ message Diagnostics {
   // 8-15: held for the rest of what an operator asks a running daemon
   // -- how much history it is holding, how far it has truncated, and
   // how many connections and streams it is serving.
+
+  // What the DNS front-end has done with the queries that reached it:
+  // answered from a network's own zones, forwarded to that network's
+  // upstream resolvers, or refused because the name is outside its
+  // zones and it forwards nowhere. Counted here rather than exported
+  // by the DNS library, whose metrics feature is off: a counter read
+  // by nothing would be a dependency with no consumer, and the
+  // diagnostics are where an operator already asks a running daemon
+  // anything.
+  //
+  // Each counts what a *serving* daemon has answered, so zero means
+  // nothing has been served rather than nothing has gone wrong -- a
+  // daemon started with no DNS interface reports zero for all four and
+  // is working exactly as asked.
+  uint64 dns_queries_answered_authoritatively = 16;
+  uint64 dns_queries_forwarded = 17;
+  uint64 dns_queries_refused = 18;
+
+  // The number of answers the DNS front-end gave authoritatively for a
+  // name outside the serving network's own name space: the sibling of
+  // `cross_network_answers` above, on the axis names travel on. By
+  // construction it cannot move, a socket belonging to exactly one
+  // network and each network having its own zone handler, and that is
+  // the point -- a counter that is always zero in a correct system is
+  // a better alarm than any dashboard, because one non-zero reading is
+  // unambiguous and needs no baseline to read.
+  //
+  // Counted after the answer rather than instead of it, which is the
+  // one way it differs from its sibling: the store refuses a row from
+  // another network before it is used, while here the library has
+  // already written the reply by the time the daemon reads what it
+  // said. So this counts a detection and not a refusal, and the daemon
+  // logs the name beside it. It is worse here than for an address: an
+  // address that does not work is noticed in minutes, while a name
+  // that resolves to somebody else's host is a working connection to
+  // the wrong machine. If it is ever non-zero, treat it as a defect in
+  // teneral rather than as a misconfiguration.
+  uint64 dns_cross_network_answers = 19;
+
+  // 20-27: held for the counters the other front-ends will want, which
+  // are per protocol rather than shared: a DHCP offer and a DNS answer
+  // have nothing in common to count together.
 }
 
 // ---------------------------------------------------------------------
@@ -803,17 +997,27 @@ message CreateNetworkRequest {
   // it" rather than "make it" and "finish it".
 }
 
-// Change how long a network holds the addresses it gives out.
+// Set what a network configures: how long it holds the addresses it
+// gives out, and whether it accepts the name a client asks for.
 //
-// A whole value rather than a delta, and the position the caller read
+// Whole values rather than deltas, and the position the caller read
 // the network at, because the two callers that would use this both
-// compute the new number from the one they read: without the position
+// compute the new values from the ones they read: without the position
 // the second would write over the first with nothing saying so, and
 // what it costs is every client that renewed in between.
+//
+// Both values in one operation because together they are the whole of
+// what a network configures, and an event carries a resource's whole
+// post-state: an operation per value would be an operation per value a
+// consumer has to apply in the right order to arrive at the state the
+// daemon is in. A caller changing one reads the network and sends back
+// the other as it found it, which is what the expected cursor makes
+// safe.
 message UpdateNetworkRequest {
   string name = 1;
   Cursor expected = 2;
   int64 lease_seconds = 3;
+  bool accept_client_names = 4;
 }
 
 message DeleteNetworkRequest {
@@ -1027,6 +1231,151 @@ message RevokeLeaseRequest {
   Cursor expected = 3;
 }
 
+// Every zone a network publishes.
+message ListZonesRequest {
+  string network = 1;
+}
+
+message GetZoneRequest {
+  string network = 1;
+  string suffix = 2;
+}
+
+// Make a network authoritative for a suffix.
+//
+// The suffix and the network are the zone's identity; the TTL is
+// everything else it configures. The same suffix in another network is
+// a different zone and the ordinary case rather than a conflict, and
+// the suffix this network already publishes is refused rather than
+// overwritten: two configured answers for one suffix is a question the
+// operator has to settle.
+message CreateZoneRequest {
+  string network = 1;
+  string suffix = 2;
+
+  // How long a resolver may cache a record this zone publishes. Zero
+  // is a TTL rather than a sentinel for unset.
+  int64 ttl_seconds = 3;
+}
+
+// Change how long a zone's records may be cached for.
+//
+// The only update any of these three resources has, because the TTL is
+// the only part of a zone that is not its identity. A record and a
+// resolver have no update at all: every non-bookkeeping column of each
+// is in its key, so there is nothing to change and a message to change
+// it with would be a message with no field to carry.
+message UpdateZoneRequest {
+  string network = 1;
+
+  // The suffix cannot be changed, being the zone's identity: a zone
+  // whose suffix moved is a different zone, and a consumer watching
+  // has to be told that one resource went away and another arrived
+  // rather than that one changed shape.
+  string suffix = 2;
+
+  Cursor expected = 3;
+  int64 ttl_seconds = 4;
+}
+
+// Stop a network being authoritative for a suffix.
+//
+// A zone with records still inside it is refused rather than emptied,
+// and the refusal names one of them: a record whose zone has gone
+// stays in the store, answers nothing, and says nothing about why.
+message DeleteZoneRequest {
+  string network = 1;
+  string suffix = 2;
+  Cursor expected = 3;
+}
+
+// Every record an operator wrote into a network's zones.
+message ListStaticRecordsRequest {
+  string network = 1;
+}
+
+// One record, named by the whole of its identity.
+//
+// The type and the data are in the asking because they are in the
+// record: one name legitimately holds several, so "the record for this
+// name" names a set rather than a resource.
+message GetStaticRecordRequest {
+  string network = 1;
+  string name = 2;
+  RecordType type = 3;
+  string rdata = 4;
+}
+
+// Write a record into whichever of a network's zones its name falls
+// inside.
+//
+// Which zone it belongs to is derived from the name rather than named
+// here, so a record cannot point at a zone that has since been
+// removed. A name falling inside none of the network's zones is
+// refused, because a record no query could reach is a configured
+// answer that is silently never given.
+message CreateStaticRecordRequest {
+  string network = 1;
+  string name = 2;
+  RecordType type = 3;
+
+  // The record's data in its presentation form -- for an address
+  // record, the dotted quad. Text rather than the number an address
+  // field carries elsewhere, for the reason `StaticRecord` gives.
+  string rdata = 4;
+}
+
+// Remove one record, which must still be at the position the caller
+// read it.
+//
+// The whole identity is named because the whole identity is what a
+// record is: removing "the record for this name" would be removing
+// several, and which several would depend on what else had been
+// configured since the caller read it.
+message DeleteStaticRecordRequest {
+  string network = 1;
+  string name = 2;
+  RecordType type = 3;
+  string rdata = 4;
+  Cursor expected = 5;
+}
+
+// Every resolver a network forwards to.
+//
+// An empty collection is a complete answer and the configuration that
+// does not forward at all.
+message ListUpstreamResolversRequest {
+  string network = 1;
+}
+
+message GetUpstreamResolverRequest {
+  string network = 1;
+  fixed32 address = 2;
+}
+
+// Have a network forward the queries it is not authoritative for to a
+// resolver.
+//
+// Forwarding is per network and is opt-in by writing one of these:
+// there is no switch beside the collection, because the collection
+// already says it and a flag would be a second place for one fact to
+// be wrong. The resolver is reached on the protocol's own port; there
+// is no field here saying otherwise.
+message CreateUpstreamResolverRequest {
+  string network = 1;
+  fixed32 address = 2;
+}
+
+// Stop a network forwarding to a resolver.
+//
+// Removing the last one is how a network stops forwarding at all, and
+// that is not a special case of anything.
+message DeleteUpstreamResolverRequest {
+  string network = 1;
+  fixed32 address = 2;
+  Cursor expected = 3;
+}
+
 message DigestRequest {
   string network = 1;
 }
@@ -1108,7 +1457,10 @@ message WatchRequest {
 message Request {
   oneof kind {
     // Networks. 6-7 held for the operations a configured network
-    // grows -- setting its forwarders, and reading them back.
+    // grows. Not its forwarders: an upstream resolver is a child
+    // resource with operations of its own below, because two networks
+    // legitimately forward to different places and a collection is
+    // what says so.
     ListNetworksRequest list_networks = 1;
     GetNetworkRequest get_network = 2;
     CreateNetworkRequest create_network = 3;
@@ -1163,10 +1515,43 @@ message Request {
     ListTokensRequest list_tokens = 52;
     MintEpochRequest mint_epoch = 53;
 
-    // The stream. 61 onwards is held for the resources a later phase
-    // designs: zones and records, and the content blobs whose reading
-    // is a capability of its own.
+    // The stream. It is terminal, so it sits on its own rather than
+    // with a resource.
     WatchRequest watch = 60;
+
+    // Zones. 66-67 held for what a zone grows if anything ever
+    // consumes the SOA fields it derives today.
+    ListZonesRequest list_zones = 61;
+    GetZoneRequest get_zone = 62;
+    CreateZoneRequest create_zone = 63;
+    UpdateZoneRequest update_zone = 64;
+    DeleteZoneRequest delete_zone = 65;
+
+    // Static records, which have no update: every non-bookkeeping
+    // column of one is in its key, so a change is a delete and a
+    // create and the store cannot pretend otherwise. 72-74 held for
+    // the record types a later phase serves, whose data may want a
+    // shape of its own rather than text.
+    ListStaticRecordsRequest list_static_records = 68;
+    GetStaticRecordRequest get_static_record = 69;
+    CreateStaticRecordRequest create_static_record = 70;
+    DeleteStaticRecordRequest delete_static_record = 71;
+
+    // Upstream resolvers, which have no update for the same reason.
+    // 79-81 held for what a forwarder may come to need per upstream --
+    // a port, and a preference between resolvers.
+    ListUpstreamResolversRequest list_upstream_resolvers = 75;
+    GetUpstreamResolverRequest get_upstream_resolver = 76;
+    CreateUpstreamResolverRequest create_upstream_resolver = 77;
+    DeleteUpstreamResolverRequest delete_upstream_resolver = 78;
+
+    // 82 onwards is held for the content blobs, whose reading is a
+    // capability of its own. There is nothing here for a projected
+    // record and there never will be: it is a view of a binding or a
+    // lease computed per query, so there is no row to create, nothing
+    // to update and nothing to delete, and an operation that wrote one
+    // would be an operator configuring a fact about a client that the
+    // client's own binding or lease is the source of.
   }
 }
 

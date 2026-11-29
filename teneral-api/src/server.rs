@@ -54,6 +54,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
 use crate::authz::Authenticated;
+use crate::counters::DnsCounters;
 use crate::error::{Error, Result};
 use crate::operations;
 use crate::proto::{self, Hello, HelloResult, Welcome, hello_result};
@@ -122,6 +123,18 @@ pub struct ServerConfig {
     /// of the retained history.
     pub heartbeat: Duration,
 
+    /// What the DNS front-end has answered, which the diagnostics
+    /// report.
+    ///
+    /// Here because the front-end is in a crate that does not depend
+    /// on this one -- a front-end consumes the store and not the
+    /// control plane -- so the daemon creates one of these and hands
+    /// the same value to both halves. A listener given a fresh one, as
+    /// [`ServerConfig::new`] gives it, reports zero for every DNS
+    /// count, which is the honest answer for a daemon serving no DNS.
+    /// See [`crate::counters`].
+    pub dns_counters: Arc<DnsCounters>,
+
     /// How long to wait for an answer when deciding whether something
     /// else is already serving the socket path.
     ///
@@ -142,6 +155,7 @@ impl ServerConfig {
             owning_uid: owning_uid(),
             max_connections: 256,
             max_live_views: 64,
+            dns_counters: Arc::new(DnsCounters::new()),
             heartbeat: Duration::from_secs(15),
             probe_timeout: Duration::from_secs(2),
         }
@@ -166,6 +180,8 @@ struct Serving {
     pump: Arc<Pump>,
     /// How often an open stream is sent a heartbeat.
     heartbeat: Duration,
+    /// What the DNS front-end has answered, for the diagnostics.
+    dns_counters: Arc<DnsCounters>,
     /// Says so when this daemon is shutting down, so that an open
     /// stream can end with a final event rather than with a socket
     /// that goes quiet -- a closed socket being indistinguishable from
@@ -247,6 +263,7 @@ impl Listener {
             views,
             pump,
             heartbeat: self.config.heartbeat,
+            dns_counters: Arc::clone(&self.config.dns_counters),
             stopping: stopped,
         });
         let mut shutdown = std::pin::pin!(shutdown);
@@ -644,6 +661,7 @@ async fn serve_requests(
             tokens: &*serving.tokens,
             caller,
             views: &serving.views,
+            dns: &serving.dns_counters,
         };
 
         // A watch is terminal: the connection becomes a stream of

@@ -95,7 +95,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::history::{self, EventKind};
-use crate::model::Lease;
+use crate::model::{Lease, NameAnswer, NameOrigin};
 use crate::ops::{self, LEASE, Reading, Writing};
 use crate::selector::{ClientIdentity, Selector};
 
@@ -115,11 +115,11 @@ pub(crate) fn is_held(expires_at: i64, now: i64) -> bool {
 /// The columns every read of a lease selects, in one place so that
 /// the row reader below cannot drift from them.
 const COLUMNS: &str = "network, address, holder_kind, holder_value, lease_id, acquired_at, \
-                       expires_at, cursor_seq, written_by";
+                       expires_at, hostname, cursor_seq, written_by";
 
 /// One row of the lease table, as the engine hands it over.
 ///
-/// A struct rather than a tuple of nine: every field is a number or a
+/// A struct rather than a tuple of ten: every field is a number or a
 /// string, so a tuple would let two of them swap places without a
 /// type error, and two of the numbers are an instant and a position.
 struct Row {
@@ -138,6 +138,9 @@ struct Row {
     acquired_at: i64,
     /// When the lease runs out.
     expires_at: i64,
+    /// The name the client asked to be called, if it asked and the
+    /// network took it.
+    hostname: Option<String>,
     /// Where the row's last write sits in the store's order.
     cursor_seq: i64,
     /// Who made that write.
@@ -154,8 +157,9 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         lease_id: row.get(4)?,
         acquired_at: row.get(5)?,
         expires_at: row.get(6)?,
-        cursor_seq: row.get(7)?,
-        written_by: row.get(8)?,
+        hostname: row.get(7)?,
+        cursor_seq: row.get(8)?,
+        written_by: row.get(9)?,
     })
 }
 
@@ -178,6 +182,7 @@ fn into_lease(reading: &Reading<'_>, now: i64, row: Row) -> Result<Lease> {
         lease_id: Cursor::from_row(reading.epoch, row.lease_id)?,
         acquired_at: row.acquired_at,
         expires_at: row.expires_at,
+        hostname: row.hostname,
         expired: !is_held(row.expires_at, now),
         cursor: Cursor::from_row(reading.epoch, row.cursor_seq)?,
         written_by: row.written_by,
@@ -309,6 +314,78 @@ pub(crate) fn leases_held_by(
     Ok(held)
 }
 
+/// The live lease in this network whose client asked to be called
+/// `label`, earliest holding first, or nothing.
+///
+/// The third and last of the three sources a name can come from, and
+/// the only one where a collision is settled by order rather than by
+/// answering with everything: two clients may both have asked for one
+/// name, and the one that got there first keeps it.
+///
+/// "First" is the lease id, which is the position in the store's order
+/// at which the current holder acquired the address. A deliberate
+/// choice over `acquired_at`, which is a clock: two acquisitions in
+/// one second tie, and a clock that stepped backwards would reorder
+/// holdings that have already happened. The store's own order does
+/// neither, and it is the same number a consumer already uses to tell
+/// a renewal from a reassignment. The address breaks a tie the
+/// sequence cannot actually produce, so that the statement has a total
+/// order whatever the rows say.
+///
+/// **This is the project's one deliberate divergence from the measured
+/// behaviour of the reference implementation.** It was measured giving
+/// a contested name to the *latest* claimant, taking it from the
+/// incumbent silently and leaving a reverse lookup of the incumbent's
+/// address to be forwarded to the public internet
+/// (`dns-client-name-collision-dispossesses-the-incumbent`). Against
+/// an unauthenticated protocol on a shared link, what that is is a
+/// name-hijack primitive: any client can take any other client's name
+/// by asking for it. Teneral keeps the incumbent's name, and the
+/// measurement is the argument for the divergence rather than against
+/// it.
+///
+/// Only a *live* lease holds a name. A lapsed one is a row nothing
+/// holds the address under, so answering a query from it would publish
+/// an address that is free -- and it would also keep the name out of
+/// the reach of the next client to ask for it until something swept
+/// the table, which is a dependence on the sweep this store does not
+/// take on anywhere else.
+pub(crate) fn name_holder(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    now: i64,
+    label: &str,
+) -> Result<Option<NameAnswer>> {
+    // The comparison is exact rather than lowered, because a lease's
+    // name is canonical in the column: it goes through the same
+    // grammar on the way in as the label being asked about here.
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT {COLUMNS} FROM lease
+                 WHERE network = ?1 AND hostname = ?2 AND expires_at > ?3
+                 ORDER BY lease_id, address LIMIT 1"
+            ),
+            params![reading.network, label, now],
+            read_row,
+        )
+        .optional()
+        .map_err(ops::storage("reading which lease holds a name"))?;
+
+    let Some(row) = found else {
+        return Ok(None);
+    };
+    let lease = into_lease(reading, now, row)?;
+
+    Ok(Some(NameAnswer {
+        network: lease.network,
+        name: label.to_owned(),
+        origin: NameOrigin::Lease,
+        addresses: vec![lease.address],
+        cursor: lease.cursor,
+    }))
+}
+
 /// The live lease on an address, or nothing if nothing holds it.
 ///
 /// A read of its own rather than [`lease`] with a test applied
@@ -337,6 +414,33 @@ fn live_lease(
         Some(row) => Ok(Some(into_lease(reading, now, row)?)),
         None => Ok(None),
     }
+}
+
+/// The name the client holding `address` asked to be called, if there
+/// is a live lease on it and it asked.
+///
+/// The reverse direction of [`name_holder`], and the lease's half of
+/// the reverse probe: a lease is keyed `(network, address)`, so this is
+/// the one source of a name that a reverse query can reach by its own
+/// primary key.
+///
+/// A candidate rather than an answer. Whether the network *publishes*
+/// the name is decided where every other name question is -- a record
+/// an operator wrote, or a binding's host name, takes a label from a
+/// lease, and the network's switch may not accept a client's name at
+/// all -- so this reports what the client asked for and the precedence
+/// in `ops` decides what comes of it.
+///
+/// Only a live lease, for [`name_holder`]'s reason: a lapsed row is one
+/// nothing holds the address under, so a name read out of it would
+/// publish an address that is free.
+pub(crate) fn name_at_address(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    now: i64,
+    address: Ipv4Addr,
+) -> Result<Option<String>> {
+    Ok(live_lease(conn, reading, now, address)?.and_then(|lease| lease.hostname))
 }
 
 /// Whether a client presenting `identity` is the holder of `lease`.
@@ -391,6 +495,41 @@ fn expiry(now: i64, duration: i64) -> Result<i64> {
     })
 }
 
+/// The name to write on a lease: the one the client asked for, where
+/// its network accepts one.
+///
+/// The switch is applied here, inside the write's own transaction,
+/// rather than by the caller that read it a moment earlier. Two
+/// things come of that. A front-end cannot store a name on a network
+/// that does not take them, however it reads the configuration, so
+/// "a client's name is stored only where its network accepts one" is
+/// a property of the store rather than a convention above it. And an
+/// operator turning the switch off while a packet is in flight
+/// costs that client its name rather than its address: the write is
+/// completed with no name, where refusing it would have been an error
+/// path a packet reaches by arriving at the wrong instant.
+///
+/// The name itself is refused rather than dropped, which is the other
+/// half of the asymmetry: a value that is not a name at all is a
+/// caller's mistake, and a front-end drops such a name before it gets
+/// here (see `client_name`) precisely so that the error path is not
+/// reachable from the wire.
+fn storable_hostname(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    hostname: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(hostname) = ops::canonical_lease_hostname(hostname)? else {
+        return Ok(None);
+    };
+
+    let accepted = ops::network(transaction, writing.epoch, network)?
+        .is_some_and(|network| network.accept_client_names);
+
+    Ok(accepted.then_some(hostname))
+}
+
 // ---------------------------------------------------------------------
 // The event, and the row.
 // ---------------------------------------------------------------------
@@ -420,6 +559,15 @@ struct Writable {
     acquired_at: i64,
     /// When the lease runs out.
     expires_at: i64,
+    /// The name the client asked to be called, canonical, or nothing
+    /// where it asked for none or its network does not accept one.
+    ///
+    /// What the client asked for, and not a statement that the
+    /// network answers with it: which name a network publishes is
+    /// decided when a name is read. So a name another holder already
+    /// has is written here and simply not answered with, and the
+    /// client gets it if the holder ahead of it goes away.
+    hostname: Option<String>,
 }
 
 /// A lease event that has been appended, and so has a position.
@@ -462,7 +610,8 @@ fn event_lease_written(
                      json_object('network', ?1, 'address', ?4, 'holder_kind', ?5,
                                  'holder_value', ?6, 'lease_id', ?7,
                                  'acquired_at', ?8, 'expires_at', ?9,
-                                 'written_by', ?11), ?10, ?11)",
+                                 'hostname', ?10,
+                                 'written_by', ?12), ?11, ?12)",
             params![
                 network,
                 EventKind::Lease.as_str(),
@@ -473,6 +622,7 @@ fn event_lease_written(
                 writable.lease_id,
                 writable.acquired_at,
                 writable.expires_at,
+                writable.hostname.as_deref(),
                 now,
                 writing.actor.as_recorded()
             ],
@@ -521,7 +671,8 @@ fn write_row(
         transaction.execute(
             "UPDATE lease
                 SET holder_kind = ?3, holder_value = ?4, lease_id = ?5,
-                    acquired_at = ?6, expires_at = ?7, cursor_seq = ?8, written_by = ?9
+                    acquired_at = ?6, expires_at = ?7, hostname = ?8, cursor_seq = ?9,
+                    written_by = ?10
               WHERE network = ?1 AND address = ?2",
             params![
                 network,
@@ -531,6 +682,7 @@ fn write_row(
                 appended.lease_id,
                 writable.acquired_at,
                 writable.expires_at,
+                writable.hostname.as_deref(),
                 appended.sequence,
                 writing.actor.as_recorded()
             ],
@@ -539,8 +691,8 @@ fn write_row(
         transaction.execute(
             "INSERT INTO lease
                  (network, address, holder_kind, holder_value, lease_id,
-                  acquired_at, expires_at, cursor_seq, written_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  acquired_at, expires_at, hostname, cursor_seq, written_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 network,
                 u32::from(writable.address),
@@ -549,6 +701,7 @@ fn write_row(
                 appended.lease_id,
                 writable.acquired_at,
                 writable.expires_at,
+                writable.hostname.as_deref(),
                 appended.sequence,
                 writing.actor.as_recorded()
             ],
@@ -582,6 +735,7 @@ fn written(
         lease_id: Cursor::from_row(epoch, appended.lease_id)?,
         acquired_at: writable.acquired_at,
         expires_at: writable.expires_at,
+        hostname: writable.hostname.clone(),
         // A lease just written for a positive duration is held by
         // definition. Saying so from the values rather than from a
         // second reading of the clock keeps a write's answer
@@ -639,6 +793,7 @@ pub(crate) fn acquire_lease(
     identity: &ClientIdentity,
     address: Ipv4Addr,
     duration: i64,
+    hostname: Option<&str>,
 ) -> Result<(Cursor, Lease)> {
     let now = writing.clock.unix_seconds();
     let expires_at = expiry(now, duration)?;
@@ -649,11 +804,14 @@ pub(crate) fn acquire_lease(
         .map_err(ops::storage("starting a transaction to take a lease"))?;
 
     ops::require_network(&transaction, network)?;
+    let hostname = storable_hostname(&transaction, writing, network, hostname)?;
 
     let reading = writing.reading(network);
     let current = lease(&transaction, &reading, now, address)?;
     let replacing = current.is_some();
-    let writable = plan_acquisition(identity, &holder, current, address, now, expires_at)?;
+    let writable = plan_acquisition(
+        identity, &holder, current, address, now, expires_at, hostname,
+    )?;
 
     let appended = event_lease_written(&transaction, writing, network, &writable, now)?;
     write_row(
@@ -697,18 +855,28 @@ fn plan_acquisition(
     address: Ipv4Addr,
     now: i64,
     expires_at: i64,
+    hostname: Option<String>,
 ) -> Result<Writable> {
     match current {
         // Held, by this client: a renewal. The lease id and the
         // instant it was acquired both stay, because the holder has
         // not changed -- which is the whole of what a consumer reads
         // a lease id for.
+        // The name is the one this write carries and not the one the
+        // row holds, including where this write carries none: what a
+        // client asks to be called is a fact about the request in
+        // front of it, so a client that stops sending a name stops
+        // having one. The alternative -- keeping whatever was last
+        // seen -- would leave a name in the zone that no client is
+        // claiming any more, with nothing able to remove it but a
+        // revocation.
         Some(lease) if !lease.expired && holds(identity, &lease) => Ok(Writable {
             address,
             lease_id: Some(stored_id(&lease)?),
             acquired_at: lease.acquired_at,
             holder: lease.holder,
             expires_at,
+            hostname,
         }),
 
         // Held, by somebody else.
@@ -728,6 +896,7 @@ fn plan_acquisition(
             lease_id: None,
             acquired_at: now,
             expires_at,
+            hostname,
         }),
     }
 }
@@ -751,6 +920,7 @@ pub(crate) fn renew_lease(
     address: Ipv4Addr,
     identity: &ClientIdentity,
     duration: i64,
+    hostname: Option<&str>,
 ) -> Result<Cursor> {
     let now = writing.clock.unix_seconds();
     let expires_at = expiry(now, duration)?;
@@ -758,6 +928,8 @@ pub(crate) fn renew_lease(
     let transaction = conn
         .transaction()
         .map_err(ops::storage("starting a transaction to renew a lease"))?;
+
+    let hostname = storable_hostname(&transaction, writing, network, hostname)?;
 
     let reading = writing.reading(network);
     let current =
@@ -774,12 +946,16 @@ pub(crate) fn renew_lease(
         });
     }
 
+    // The name a renewal carries replaces the one on the row, for the
+    // reason `plan_acquisition` gives: it is what the client is
+    // asking to be called now.
     let writable = Writable {
         address,
         lease_id: Some(stored_id(&current)?),
         acquired_at: current.acquired_at,
         holder: current.holder,
         expires_at,
+        hostname,
     };
 
     let appended = event_lease_written(&transaction, writing, network, &writable, now)?;
@@ -1000,6 +1176,7 @@ pub(crate) fn allocate_lease(
     identity: &ClientIdentity,
     requested: Option<Ipv4Addr>,
     duration: i64,
+    hostname: Option<&str>,
 ) -> Result<(Cursor, Lease)> {
     let now = writing.clock.unix_seconds();
     let expires_at = expiry(now, duration)?;
@@ -1010,6 +1187,7 @@ pub(crate) fn allocate_lease(
     ))?;
 
     ops::require_network(&transaction, network)?;
+    let hostname = storable_hostname(&transaction, writing, network, hostname)?;
 
     let reading = writing.reading(network);
     let chosen = choose_address(&transaction, &reading, now, identity, requested)?;
@@ -1022,7 +1200,15 @@ pub(crate) fn allocate_lease(
         Chosen::Held(lease) => {
             let address = lease.address;
             (
-                plan_acquisition(identity, &holder, Some(lease), address, now, expires_at)?,
+                plan_acquisition(
+                    identity,
+                    &holder,
+                    Some(lease),
+                    address,
+                    now,
+                    expires_at,
+                    hostname,
+                )?,
                 true,
             )
         }
@@ -1033,6 +1219,7 @@ pub(crate) fn allocate_lease(
                 lease_id: None,
                 acquired_at: now,
                 expires_at,
+                hostname,
             },
             true,
         ),
@@ -1045,6 +1232,7 @@ pub(crate) fn allocate_lease(
                     lease_id: None,
                     acquired_at: now,
                     expires_at,
+                    hostname,
                 },
                 replacing,
             )

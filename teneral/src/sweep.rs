@@ -460,7 +460,7 @@ mod tests {
                 .expect("a hardware address");
 
             self.store
-                .acquire_lease(&operator(), network, &identity, address, duration)
+                .acquire_lease(&operator(), network, &identity, address, duration, None)
                 .await
                 .expect("a lease");
         }

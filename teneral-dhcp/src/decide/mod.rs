@@ -67,6 +67,7 @@
 //! implementation of one method.
 
 mod decider;
+mod domain;
 mod egress;
 mod error;
 mod identity;
@@ -78,6 +79,7 @@ mod behaviour;
 mod test_support;
 
 pub use decider::{Arrival, Decider};
+pub use domain::{DomainChoice, domain_choice};
 pub use egress::{Egress, Reply};
 pub use error::{Error, Result};
 pub use outcome::{Decided, Note, Outcome, Silence};

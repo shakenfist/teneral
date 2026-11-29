@@ -5,13 +5,12 @@ client on a known interface with the content configured for that
 client. See `ARCHITECTURE.md` for the shape of the system and
 `docs/plans/` for what is being built and in what order.
 
-The Cargo workspace holds four crates: `teneral-store`, the
+The Cargo workspace holds five crates: `teneral-store`, the
 binding store; `teneral-api`, the control plane over it, whose
 schema, server and client are what another repository links;
-`teneral-dhcp`, the DHCPv4 front-end, which depends on the store
-and not on the API; and `teneral`, the daemon and its debugging
-client. No front-end speaks DNS yet, and the repository has no
-remote, so no CI lane has ever run. See `docs/development.md`,
+`teneral-dhcp` and `teneral-dns`, the DHCPv4 and DNS front-ends,
+each of which depends on the store and not on the API; and
+`teneral`, the daemon and its debugging client. See `docs/development.md`,
 `docs/binding-store.md` for the store and `docs/control-api.md` for
 the API.
 
@@ -55,7 +54,16 @@ and each of them has already been decided:
 - **A test that touches lookup or the binding store uses two
   networks holding the same address.** This is the project's
   central correctness property, and one network proves nothing
-  about it.
+  about it. A test that touches names uses two networks publishing
+  the same suffix *and* the same name, which is the same property on
+  the axis names travel on.
+- **A name derived from a binding or a lease is a projection, never
+  a row.** It is computed when a query asks for it, so it has no
+  table, no write operation, no resource kind and no event of its
+  own -- its event is the event of the binding or the lease it comes
+  from. Adding any of those would let an operator state a fact about
+  a client that the client's own binding is the source of, and would
+  offer a consumer a subscription that never delivers anything.
 - **No test binds a listening socket in a test process that also
   starts child processes.** Tests are threads of one process and
   `Command::spawn` forks and execs inside one call, so for the

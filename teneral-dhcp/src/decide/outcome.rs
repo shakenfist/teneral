@@ -212,6 +212,31 @@ pub enum Note {
         /// The address the client says is in use.
         address: Ipv4Addr,
     },
+    /// A client asked to be called something it is not called here.
+    ///
+    /// Two causes and one line, because what an operator does about
+    /// either is to look at the name: the client sent something that
+    /// is not a name at all, or the name is one this network answers
+    /// with from somewhere else -- a record an operator wrote, a
+    /// binding, or another client's lease that got there first. In
+    /// both cases the client keeps its address and loses the name,
+    /// and the acknowledgement does not echo it.
+    ///
+    /// Always logged where the network accepts client names, which is
+    /// a deliberate divergence: the reference implementation was
+    /// measured logging nothing at all about a collision, with DHCP
+    /// and query logging both on, which makes a name quietly changing
+    /// owner invisible to the person running it. Where the network
+    /// does not accept client names there is no line, because that is
+    /// the configuration working rather than a fault.
+    ClientNameNotGiven {
+        /// The network the request was decided in.
+        network: String,
+        /// What the client asked to be called, as it sent it.
+        name: String,
+        /// Why it is not called that here.
+        detail: String,
+    },
     /// A client gave up an address it does not hold in this network.
     AddressNotHeldHere {
         /// The network the interface belongs to.
@@ -260,6 +285,20 @@ impl fmt::Display for Note {
                 formatter,
                 "a client declined {address} in the network {network} as already in use, and the \
                  lease was revoked -- the address may be offered again"
+            ),
+            Note::ClientNameNotGiven {
+                network,
+                name,
+                detail,
+            } => write!(
+                formatter,
+                // The name is rendered with its debug form because it
+                // came out of a packet: a client that asked to be
+                // called a line feed and a terminal escape should cost
+                // an operator a readable log line rather than a
+                // reinterpreted one.
+                "a client in the network {network} asked to be called {name:?} and was not: \
+                 {detail}"
             ),
             Note::AddressNotHeldHere { network, address } => write!(
                 formatter,

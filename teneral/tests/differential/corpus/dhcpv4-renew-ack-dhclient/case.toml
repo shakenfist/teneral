@@ -4,6 +4,11 @@
 
 summary = "A renewal a client sent on its own at T1, and the ACK that answered it."
 
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
 # The docs/provenance.md rows these bytes are the evidence for, by
 # row id. The harness fails this case if the list is empty or if a
 # row id is not in that file.
@@ -41,6 +46,12 @@ interface = "gw-n1"
 server_address = "10.0.0.1"
 prefix_length = 24
 lease_seconds = 120
+# The server was taking client names: dnsmasq accepts them unless
+# --dhcp-ignore-names says otherwise, and this exchange's reply carries
+# one. teneral's default is the other way round, so the case has to say
+# so for the comparison to be against the configuration the capture was
+# taken under.
+accept_client_names = true
 
 [[network.ranges]]
 name = "pool"
@@ -52,7 +63,6 @@ address = "10.0.0.128"
 mac = "fa:16:3e:00:01:0a"
 
 [comparison]
-subject = "dhcpv4"
 status = "compared"
 fields = [
     "op",
@@ -74,6 +84,9 @@ fields = [
     "option-28",
     "option-3",
     "option-6",
+    "option-12",
+    "option-codes",
+    "payload-length",
     "ip-source",
     "ip-destination",
 ]
@@ -81,10 +94,8 @@ agree = []
 diverges = [
     "siaddr",
     "ciaddr",
-    "option-codes",
     "option-58",
     "option-59",
-    "payload-length",
 ]
 asserts = """
 A renewal is a REQUEST a client sends by itself when half its lease has
@@ -102,6 +113,12 @@ directly here rather than being asserted to agree with the destination,
 because a renewal is the one case where the address is the client's
 choice and not the server's.
 
+The renewal carries the client's name again, as a renewal does, and
+both acknowledgements hand it back as option 12: a renewal writes the
+name on the lease exactly as a grant does, so a client that goes on
+asking goes on being called it. The client renewing is the one holding
+the name here, so it is the client the name is echoed to.
+
 Four divergences, and two of them are the interesting ones. dnsmasq
 echoes `ciaddr` into its acknowledgement where teneral sends zero; RFC
 2131's table of fields permits either. And dnsmasq's T1 and T2 on a
@@ -110,8 +127,8 @@ seconds that grew between successive renewals -- 60 and 105 on the
 first grant, 56 and 101 on this renewal, 53 and 98 on the next -- while
 teneral sends exactly the fractions every time. The mechanism behind
 that drift was not established, and establishing it would mean reading
-dnsmasq, which this corpus may not do. The other two are `siaddr` and
-the host name, as in every other case -- and the host name is also the
-whole of why the lengths differ, both replies being at or above the
-300-octet floor RFC 1542 section 2.1 makes a receiver enforce.
+dnsmasq, which this corpus may not do. The other two are `siaddr`,
+which teneral leaves at zero, and `ciaddr` above. Everything else about
+the shape of the reply is now compared rather than declared divergent:
+the same ten option codes in the same order, and the same 316 octets.
 """

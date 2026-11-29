@@ -32,7 +32,10 @@
 //! a newer build wrote, carries an identity of its own, keeps an
 //! event log whose sequence numbers are never issued twice, and holds
 //! networks, the interfaces attached to them, the address ranges they
-//! own and the bindings configured in them. Over those sits the
+//! own, the bindings configured in them, and the names each of them
+//! publishes -- the zones a network is authoritative for, the records
+//! an operator wrote into those zones, and the resolvers it forwards
+//! everything else to. Over those sits the
 //! question the whole store exists to answer -- given what a client
 //! presents, in this network, which binding applies -- together with
 //! the explain operation that asks it with no packet involved, and
@@ -52,6 +55,14 @@
 //! a store restored from a backup is made honestly a different store
 //! and every consumer holding a position in the old one told to start
 //! again.
+//!
+//! One function leaves this crate that is not a question about the
+//! store at all: [`client_name`], the grammar of the name a DHCP
+//! client asks to be called. It is here because the store is where
+//! that name is written and where the precedence between names is
+//! applied, and because a front-end that validated such a name its
+//! own way would be a second grammar -- so the one place that decides
+//! what a client may call itself is the one place that stores it.
 //!
 //! Beside all of that, and not above it, are the credentials. Every
 //! write names the [`Actor`] that made it, and the store stamps that
@@ -98,7 +109,11 @@ pub use cursor::Cursor;
 pub use error::{Error, Result};
 pub use history::{Digest, Event, EventKind, History, Retention, Snapshot};
 pub use identity::{Epoch, StoreIdentity};
-pub use model::{AddressRange, Attachment, Binding, Explanation, Lease, Network};
+pub use model::{
+    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, NameOrigin, Network,
+    RecordData, RecordType, StaticRecord, UpstreamResolver, Zone,
+};
+pub use ops::client_name;
 pub use schema::SCHEMA_VERSION;
 pub use selector::{ClientIdentity, Selector, SelectorKind};
 pub use sqlite::{SnapshotView, SqliteStore};

@@ -3,11 +3,13 @@
 The binding store is the layer everything else in teneral is a
 projection of. It holds the networks the daemon serves, the
 interfaces attached to them, the address ranges they own, the
-answers an operator configured for a client identity, and the
-leases that record who is actually using which address right now.
-Every front-end is a translation between a wire protocol and a
-question asked of this store, and no front-end holds per-network
-state of its own.
+answers an operator configured for a client identity, the leases
+that record who is actually using which address right now, and the
+names each network publishes -- the suffixes it is authoritative
+for, the records an operator wrote into them, and the resolvers it
+forwards everything else to. Every front-end is a translation
+between a wire protocol and a question asked of this store, and no
+front-end holds per-network state of its own.
 
 It is a crate, `teneral-store`, rather than a module of the
 daemon. Its surface is an interface other things link, and one of
@@ -32,6 +34,7 @@ of them it serves.
 - [The five demands](#the-five-demands)
 - [The schema](#the-schema)
 - [Client identity and selector precedence](#client-identity-and-selector-precedence)
+- [Which name a network answers with](#which-name-a-network-answers-with)
 - [The lease lifecycle](#the-lease-lifecycle)
 - [Tokens and write attribution](#tokens-and-write-attribution)
 - [The event log, the cursor and the epoch](#the-event-log-the-cursor-and-the-epoch)
@@ -193,7 +196,7 @@ resume path wasted entirely.
 
 ## The schema
 
-Eleven tables. Every one is `STRICT`, so a value whose type does
+Fourteen tables. Every one is `STRICT`, so a value whose type does
 not match its column is refused rather than stored as given --
 without it a column declared `INTEGER` holds the text `10.0.0.5`
 quite happily, and every comparison against it then answers
@@ -210,6 +213,18 @@ IPv6 is not in this schema at all, and the column is deliberately
 not widened in advance: the migration that adds v6 is where the
 choice between a 16-byte blob and a table of its own gets made,
 with something actually using it.
+
+There is one exception and it is worth knowing which: a static
+record's data is `TEXT`, holding the record's presentation form. The
+reason the rule exists does not apply to it, because the two
+questions that make a dotted quad wrong -- the lowest free address
+in a span, and whether a span contains an address -- are never asked
+of a record's data. What *is* asked is equality, which is why the
+data is part of the record's key, and the column has to be able to
+hold whatever a later record type's data turns out to be. What keeps
+the equality sound is that the text is canonical: an address record's
+data is parsed as an address on the way in and written back as the
+one rendering of it, so `10.0.0.5` cannot become two rows.
 
 Every configured row carries a `cursor_seq`, the sequence number of
 the event the write that produced its state emitted. A reader gets
@@ -232,11 +247,14 @@ fail separately is a write whose attribution is sometimes absent.
 | `address_range` | `(network, name)` | A span of addresses a network may allocate from, named within it. |
 | `binding` | `(network, selector kind, selector value)` | A selector means nothing outside a network, so it is not a resource of its own. |
 | `lease` | `(network, address)` | Within one network an address has at most one holder; a client may hold two addresses. |
+| `zone` | `(network, suffix)` | A suffix one network is authoritative for. Two networks publishing one suffix is the ordinary case, so the suffix alone is not an identity. |
+| `static_record` | `(network, name, type, rdata)` | The whole of a record is its identity, because one name legitimately holds several records. |
+| `upstream_resolver` | `(network, address)` | Somewhere one network forwards to. A network with no rows here does not forward. |
 | `token` | `id` | A credential is store-global: its answer is which networks may be reached, so it is not keyed by one. |
 | `token_network` | `(token, network)` | The networks one token may reach, as names rather than references -- a token may be minted before its network exists. |
 | `token_capability` | `(token, capability)` | Rows rather than columns or bits, so a capability for a resource this schema does not hold yet is an insert. |
 
-**A network is a name and one number.** The name is the caller's,
+**A network is a name, one number and one switch.** The name is the caller's,
 unique in the store, and opaque here: a UUID and the word `guest`
 are equally valid, because a consumer that already has a stable
 identifier for the thing should not have to keep a mapping to a
@@ -249,8 +267,8 @@ pool the same resource with different children rather than two
 modes.
 
 The number is how long, in seconds, an address the network gives
-out is held for, and it is the only thing a network configures
-because it is the only value a protocol answer carries that cannot
+out is held for, and it is the only *value* a network configures
+because it is the only one a protocol answer carries that cannot
 be observed. A front-end takes the address and the mask from the
 interface a request arrived on, afresh for each request and
 remembering neither, which is observation rather than state. How
@@ -261,6 +279,20 @@ as twelve hours, including every network written before the column
 existed, because a network that has not chosen is not a network
 answering a little less -- it is one no client can be answered from
 at all.
+
+The switch is `accept_client_names`: whether this network takes the
+name a DHCP client asks to be known by. It is **off** unless an
+operator turns it on, including for every network written before the
+column existed, and the default is the safety argument rather than
+caution. That name arrives in an unauthenticated packet, so a network
+that accepts one has accepted a write into its own name space from
+whoever is on the link; a deployment that writes the name it wants
+into a binding wants that never to happen, and a home network wants it
+always. One process serves both, so it is a per-network value rather
+than a property of the daemon. It governs both halves: where it is off
+a lease carries no name whatever the client sent, and a name stored
+while it was on stops being answered with, because which name a
+network answers with is decided when a name is read.
 
 **An attachment's primary key is `(namespace, ifname)`, with the
 network an ordinary column**, and that is the most important line
@@ -309,21 +341,134 @@ operation rather than a filter a caller applies to a list of
 everything -- that question being the one the existing consumer
 cannot ask at all today.
 
+A lease also carries a nullable `hostname`: the name its client asked
+to be called, stored where its network accepts client names. It is one
+label and never a whole name -- the zone's suffix is appended by
+whatever publishes it -- and it is what the client *asked for* rather
+than a statement that the network answers with it. See [Which name a
+network answers with](#which-name-a-network-answers-with). It is on the
+lease because the lease is the only row there is: a client is not a
+resource here, and a client that moves to a second address names itself
+again on the way.
+
+**A zone is a suffix and a TTL, and everything else an answer
+carries is derived.** The suffix is the zone's identity inside its
+network and nothing outside one: two networks publishing the same
+suffix is the ordinary case, so there is no row to reach without
+naming a network. That is the second axis of the property this store
+exists to get right. Two networks may share an address, and from the
+moment the store holds names they may share a *name* -- `printer.lan`
+in a home network and `printer.lan` in a tenant network are two
+unrelated machines -- and an answer out of the wrong network's zone
+is worse than a wrong address, because a wrong address is noticed in
+minutes while a name that resolves to somebody else's host is a
+working connection to the wrong machine.
+
+The TTL is how long a resolver may cache a record the zone
+publishes, and it is the only other column because everything else
+is derived: the SOA's names from the suffix, its serial from the
+position of the most recent change affecting the zone, its timers
+from fixed values. Nothing consumes a refresh or a retry here --
+there is no secondary and zone transfer is refused -- so those are
+fields of a record that has to be well formed rather than parameters
+anybody tunes, and a column nobody reads is one that can be wrong
+without anybody noticing. Zero is a legal TTL and not a sentinel for
+"unset": it is the honest answer for a record that may stop being
+true between one query and the next. The upper bound is the wire's,
+because a TTL above 2^31-1 is one every resolver reads as zero.
+
+One network may publish two zones, and one of them may be inside the
+other -- `lan` and `guest.lan` together. A longer suffix is a more
+specific statement about a narrower set of names rather than a
+contradiction, so that is permitted, and the listing comes back
+longest first so that the first zone a name ends in is the most
+specific one by construction. What is refused is the same suffix
+twice in one network.
+
+**A name is held in the form a lookup compares.** A DNS name is
+case-insensitive and a query arrives in whatever case the client sent
+it, while a `TEXT` column is not, so a suffix and a record name are
+lowered on the way in and the root's trailing dot is removed: `LAN.`
+and `lan` are one zone, and two rows for it would be two
+configurations of one thing with nothing saying which a query would
+match. A name the wire format could not carry -- an empty label, a
+label over 63 octets, a name over 255 octets once each label's length
+byte is counted -- is refused where it arrives rather than stored and
+discovered by whatever tried to answer from it. The accepted
+character set is narrower than the wire format's, being letters,
+digits and hyphens with no leading or trailing hyphen: the only
+record type the store holds is a host's address, so a name that
+cannot be a host name would be a record configured for a query that
+never arrives.
+
+The writes refuse such a name and the **reads answer with nothing
+held**, and the asymmetry is deliberate. A query name is chosen by
+whoever sent the packet, so a store that returned an error for one
+would let an unauthenticated byte on the wire reach an error path.
+
+**The whole of a static record is its identity**, which is what the
+API's resource model specifies and is why the record's data is in its
+key: one name legitimately holds several records, and a key without
+the data would make the second of two configured answers overwrite
+the first. The consequence is that there is no way to *change* a
+static record -- a record whose data moved is a different record --
+and nothing is lost by the absence, because removing one row and
+writing another says exactly what a consumer applying the events has
+to be told in any case. The record's type is constrained to the types
+a query can be answered from, today just the address record, for the
+reason a selector kind is constrained: a type nothing answers would
+be a record an operator configured, that the store stored, and that
+no query would ever reach.
+
+A record's name is the whole owner name rather than a label relative
+to a zone, and which zone it belongs to is derived from it rather
+than recorded. Two rules follow, and neither is expressible as a
+constraint on one row, so both are checked in the transaction that
+writes: a record whose name falls inside none of its network's zones
+is refused, and a zone with records still inside it refuses to be
+removed, naming one of them.
+
+**Forwarding is opt-in per network, by configuring resolvers on it.**
+There is no configuration file, so an upstream resolver is store
+state, and it is per network because two networks legitimately want
+different ones -- a home network's uplink resolver and a tenant
+network's nothing at all. A network with no resolvers does not
+forward, and the absence of those rows is the whole of that
+configuration: a flag beside the collection would be a second place
+for one fact to be wrong, and the alternative default -- inheriting
+whatever the host resolves with -- would make every network a
+resolver for whatever the host can reach, configured by nobody. A
+resolver is reached on the protocol's own port and the rows are read
+in address order, neither a port nor a preference being something any
+consumer has asked for.
+
 Every child table references its network with `ON DELETE RESTRICT`.
 A network with interfaces attached, ranges configured, bindings
-written or leases held refuses to be deleted, and the refusal names
-what is in the way: deleting a network and silently detaching its
-interfaces would hand those interfaces to whichever network claimed
-them next. A lease is deliberately not a child of a range, because a
-pool can be resized under a lease that is already held, and
-cascading that into a revocation would take an address away from a
-client still using it.
+written, leases held, zones published, records in them or resolvers
+configured refuses to be deleted, and the refusal names what is in
+the way: deleting a network and silently detaching its interfaces
+would hand those interfaces to whichever network claimed them next,
+and dropping a zone with its network would take a whole name space
+with it with the first symptom being a client resolving nothing. A
+lease is deliberately not a child of a range, because a pool can be
+resized under a lease that is already held, and cascading that into a
+revocation would take an address away from a client still using it.
 
 Every index over a network's own rows leads with the network. An
 index on an address or a holder alone would answer a question
 nothing should be asking -- which networks hold this MAC -- and a
 lookup that can be answered without naming a network is the shape
-that serves one network's answer to another.
+that serves one network's answer to another. The reverse-lookup
+index over the records is where that alternative is most tempting
+and most dangerous: an index on the record's type and data alone
+would answer a reverse query without naming a network at all, and
+because two networks legitimately hold the same address what it
+would answer with is whichever row the engine reached first. That is
+this schema's signature leak arriving as an index rather than as a
+line of code, and every single-network test would pass. The index
+over a binding's address, which the same reverse lookup needs because
+a binding is keyed by its selector and cannot be reached by address
+otherwise, leads with the network for exactly the same reason.
 
 There is exactly one index that does not, and it is worth knowing
 which so that it is not mistaken for an oversight:
@@ -375,6 +520,100 @@ the daemon's except by being told which rule was applied. An
 operator who configured a reservation against a hardware address and
 is told a vendor class matched has found a precedence problem before
 a user does.
+
+## Which name a network answers with
+
+Three things can supply one name, and the store settles between them
+in this order:
+
+1. a **static record** an operator wrote into one of the network's
+   zones;
+2. a **binding's** hostname;
+3. the name a **client** asked for, on the live lease that got there
+   first.
+
+The loser of a collision gets **no name at all** -- no `-2` suffix, no
+truncation -- because a client that silently became `laptop-2` is a
+worse outcome than a client with no name, and because inventing a name
+is inventing a fact about a machine. Between two leases the incumbent
+keeps the name, which is this project's one deliberate divergence from
+the reference implementation's measured behaviour; the argument is in
+[dhcpv4.md](dhcpv4.md) and the row is
+`dns-client-name-collision-dispossesses-the-incumbent`.
+
+**The order is applied where a name is read, and nowhere else.** That
+is the load-bearing part of this design rather than an implementation
+detail. Applied when a name was written, the store would have to refuse
+a lease's name that a binding later claimed, a binding configured after
+a lease had taken the name could not take it back without something
+walking the lease table, and the loser's name would be gone from its
+row -- so a holder going away would not give the name back to anybody.
+Applied on the read, every change of mind takes effect at the next
+query with nothing swept and nothing restarted: a binding written or
+removed, a record written, an incumbent's lease lapsing, the network's
+switch turned off.
+
+Three reads ask it, and they are the same rule asked three ways:
+
+- `client_name_holder(network, label)` answers who holds a one-label
+  client name. The DHCPv4 front-end asks it to decide whether to echo
+  a client's name back in an acknowledgement: a client is told it holds
+  a name only where the answer is its own lease.
+- `published_name(network, name)` answers what the network answers for
+  a whole owner name -- the addresses, and which of the three sources
+  they came from, so that a caller building a reply can give a record
+  derived from a lease a different lifetime from one an operator
+  configured without asking a second question.
+- `published_address(network, address)` answers what a network calls an
+  address, and it is `published_name` asked from the other side rather
+  than a second rule. The three sources are reached by address -- a
+  record by the index over its data, a binding by the index over its
+  address, a lease by its own primary key -- and each name they offer
+  is then put to `published_name` and kept only if the forward answer
+  carries the address back.
+
+  So the precedence is not written twice, and the property that follows
+  is the one a reverse answer most needs: the name a reverse lookup
+  gives out is a name whose own address record is that address, at that
+  instant. A reverse rule of its own could answer with a name the
+  forward rule gives to another machine, which is a wrong answer in the
+  direction people put into access-control lists. It hands back the
+  forward answer, so the origin comes with it and a reverse record
+  derived from a lease takes the same lifetime as the forward one
+  without a second question.
+
+  Where several names answer with one address the precedence decides,
+  and within one source the store's own order does. Where one label is
+  published under more than one of a network's zones -- `lan` and
+  `guest.lan` together -- each of those names is a true forward answer,
+  and the reverse gives the most specific one, which is the order the
+  zone routing itself uses.
+
+Each answers at the position of the view it was taken through, like
+every other read here. A name that is not a name, or one outside every
+zone of the network, is answered with nothing held rather than refused,
+which is the asymmetry the schema section above describes: these are
+the reads a query from the wire reaches.
+
+Three details follow from the shapes involved. A static record is
+matched by its whole owner name, so a record may be deeper in a zone
+than one label; a binding's or a client's name is one label and is
+answered under every zone the network publishes, because choosing one
+of two suffixes would answer differently depending on row order. An
+operator's record holding a label takes it everywhere rather than in
+one zone only -- a name an operator wrote down is not a name a client
+may have next door to it. And a binding whose hostname is not a single
+label is not published at all: a binding's hostname is validated only
+as a name the store could report back, the stricter grammar belonging
+to the zones that publish it, so one with a dot in it is a
+configuration nothing answers from. That is a gap rather than a rule,
+and it is in *Known gaps*.
+
+Only a **live** lease holds a name. A lapsed row is one nothing holds
+the address under, so answering from it would publish an address that
+is free -- and the name would be out of the next client's reach until
+something swept the table, which is a dependence on the sweep this
+store does not take on anywhere else.
 
 ## The lease lifecycle
 
@@ -820,8 +1059,9 @@ when its configuration changes, so a consumer holding a mirror
 compares one value instead of diffing everything and a mismatch means
 "resync" rather than "investigate". Two things to know before relying
 on it. It covers what an operator *configured* -- the network, its
-attachments, its ranges and its bindings -- and deliberately not its
-leases, because a lease changes whenever a client appears and a
+attachments, its ranges, its bindings, its zones, the records in them
+and the resolvers it forwards to -- and deliberately not its leases,
+because a lease changes whenever a client appears and a
 digest including them would answer "has anything happened" rather
 than "do we still agree". And it is opaque: compare two for equality
 and nothing else, and only ever two of the same network's. It is not a
@@ -944,6 +1184,35 @@ decide about rather than discover.
   getting its old address back**, the second step of the selection
   order reading the lapsed lease row that the sweep deletes. Whoever
   chooses the sweep interval is choosing both.
+- **The only record type an operator can configure is an address
+  record.** The resource model's example of a static record that is
+  not a host -- an alias to something off-network -- is therefore not
+  writable yet. The constraint is deliberate rather than an omission:
+  a type the store accepted and nothing answered would be a
+  configured answer silently never given, so a type arrives in the
+  same change as the code that serves it.
+- **An upstream resolver is reached on the protocol's own port, and
+  the resolvers of a network are consulted in address order.** There
+  is no port column and no preference column, because no deployment
+  has asked for either; the day one does, each is a column and a
+  migration.
+- **Nothing refuses a zone whose suffix no interface's addressing
+  would ever produce a query for.** A zone is a suffix an operator
+  wrote, and the store has no view of what a client will ask.
+- **A binding's hostname is not held to the grammar that publishes
+  it.** It is validated as a name the store can report back, and the
+  stricter rule -- one label, letters, digits and hyphens -- is applied
+  where a name is read. So a binding named `printer.lan` is accepted
+  and then answered from nowhere, which is a configured answer silently
+  never given. Holding it to the label grammar on the way in is a
+  migration and a refusal somebody has to decide about, because it
+  would refuse configurations that already exist.
+- **A name changing hands is not an event.** When the lease holding a
+  name lapses, the next claimant's name is answered with at the next
+  read -- which is the behaviour this store wants and is also a name
+  changing owner with nothing announced. A consumer watching the
+  history sees the lease events and has to derive the rest, and a
+  projected record has no event of its own by design.
 
 ## Related documents
 

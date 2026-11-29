@@ -1,0 +1,25 @@
+# The DNS message a BIND `dig` sent, as the capture recorded it. A DNS
+# fixture is the message rather than the frame that carried it: the
+# exchange is ordinary unicast UDP between two addresses that both
+# exist, so there is nothing below the IP layer worth comparing.
+#
+# Header: id 39070, flags 0x0120 (rd, ad), 1 question
+98 9e 01 20 00 01 00 00 00 00 00 01
+
+# Question: printer.n1.lab. IN A
+07 70 72 69 6e 74 65 72                    # "printer"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The additional section's EDNS OPT: root name, type 41, a 1232 octet
+# payload size, and one option -- code 10, a DNS cookie of eight
+# octets, which `dig` sends and neither server here echoes.
+00                                         # root name
+00 29                                      # type OPT
+04 d0                                      # udp payload size 1232
+00 00 00 00                                # extended rcode and flags
+00 0c                                      # 12 octets of options
+00 0a 00 08 88 ab 67 7d 41 58 8f 25        # option 10, COOKIE

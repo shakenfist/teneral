@@ -1,0 +1,102 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "A name outside every zone, asked of a server with no upstream at all: REFUSED."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+provenance = ["dns-no-upstream-answers-refused"]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --no-resolv with no --server at all"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "m7-no-upstream.pcap"
+pcap_sha256 = "dbcf931a6e479055be8c0711494061680930d343d1117fd0a7b80fda266e238a"
+frames = "1 and 2 of 4"
+write_up = "linux-bridge-lab.md, experiment 7 -> No upstream at all"
+request_bytes = 55
+response_bytes = 49
+
+# No resolvers, which is the configuration this case is about: a
+# network with none forwards nowhere, and that is the whole of the
+# switch in teneral as --no-resolv with no --server is in the
+# reference.
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "authority-records",
+    "additional-ttls",
+]
+agree = ["counts-match-sections"]
+diverges = ["flags", "ra", "additional-records", "message-length"]
+asserts = """
+The measurement is that a server with no upstream answers **REFUSED**
+for a name outside its own domain -- not SERVFAIL, which a client
+retries forever, and not an empty NOERROR, which tells a client the
+name does not exist. REFUSED is the true statement: there is a policy
+here and not a failure, and it tells a client to use another resolver.
+
+`rcode` is 5 in both replies and this is the field the case exists for.
+`aa` is clear in both, which is the other half of the honesty: a
+refusal is not an authoritative denial. The question is restated, every
+section but the additional is empty in both, and the additional
+section's extended response code and flags -- which is what an OPT
+record keeps in the slot every other record uses for a lifetime -- are
+zero in both, which is what `additional-ttls` asserts here.
+
+`additional-records` is the divergence worth reading, and it is a gap
+rather than a choice. The captured reply's OPT carries an option of its
+own: code 15, the Extended DNS Error of RFC 8914, with info-code 14,
+"Not Ready". It is the only EDNS option in this corpus and it is a
+genuinely useful thing to send -- it says *why* the refusal happened.
+Teneral's OPT is bare. `hickory-proto` has no extended-error variant,
+and the reply's EDNS is assembled inside hickory's own request handling
+where a zone handler cannot reach it, so this is not something decision
+10 declined; it is something the library cannot currently express. It
+is in the plan's *Future work* with both blockers named, and the
+divergence is declared here so that the day it closes, this case fails
+and somebody moves the field.
+
+`flags` and `ra` diverge together and for once teneral's `ra` is
+arguably the more honest of the two: the capture's server advertises
+recursion while refusing to recurse, having been configured with
+nowhere to send anything. `message-length` is 49 against teneral's 43,
+and the six octets between them are that EDNS option -- not the
+owner-name encoding, there being no answer record here to encode.
+"""

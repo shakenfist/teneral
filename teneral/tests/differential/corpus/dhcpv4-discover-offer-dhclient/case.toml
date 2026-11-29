@@ -4,6 +4,11 @@
 
 summary = "A DISCOVER from ISC dhclient, and the OFFER dnsmasq 2.91 sent back."
 
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
 # The docs/provenance.md rows these bytes are the evidence for, by row
 # id. The harness fails this case if the list is empty or if a row id
 # is not in that file's `Row id` column -- which is the one thing this
@@ -57,7 +62,6 @@ first = "10.0.0.100"
 last = "10.0.0.150"
 
 [comparison]
-subject = "dhcpv4"
 status = "compared"
 fields = [
     "op",

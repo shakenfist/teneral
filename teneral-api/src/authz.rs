@@ -203,6 +203,12 @@ pub fn required_capability(request: &request::Kind) -> StoreCapability {
         | request::Kind::ListLeases(_)
         | request::Kind::GetLease(_)
         | request::Kind::LeasesHeldBy(_)
+        | request::Kind::ListZones(_)
+        | request::Kind::GetZone(_)
+        | request::Kind::ListStaticRecords(_)
+        | request::Kind::GetStaticRecord(_)
+        | request::Kind::ListUpstreamResolvers(_)
+        | request::Kind::GetUpstreamResolver(_)
         | request::Kind::Digest(_)
         | request::Kind::Explain(_) => StoreCapability::Read,
 
@@ -217,7 +223,14 @@ pub fn required_capability(request: &request::Kind) -> StoreCapability {
         | request::Kind::CreateBinding(_)
         | request::Kind::UpdateBinding(_)
         | request::Kind::DeleteBinding(_)
-        | request::Kind::RevokeLease(_) => StoreCapability::Write,
+        | request::Kind::RevokeLease(_)
+        | request::Kind::CreateZone(_)
+        | request::Kind::UpdateZone(_)
+        | request::Kind::DeleteZone(_)
+        | request::Kind::CreateStaticRecord(_)
+        | request::Kind::DeleteStaticRecord(_)
+        | request::Kind::CreateUpstreamResolver(_)
+        | request::Kind::DeleteUpstreamResolver(_) => StoreCapability::Write,
 
         request::Kind::Watch(_) => StoreCapability::Watch,
 
@@ -283,6 +296,22 @@ pub fn named_network(request: &request::Kind) -> Option<&str> {
         request::Kind::GetLease(request) => Some(&request.network),
         request::Kind::LeasesHeldBy(request) => Some(&request.network),
         request::Kind::RevokeLease(request) => Some(&request.network),
+
+        request::Kind::ListZones(request) => Some(&request.network),
+        request::Kind::GetZone(request) => Some(&request.network),
+        request::Kind::CreateZone(request) => Some(&request.network),
+        request::Kind::UpdateZone(request) => Some(&request.network),
+        request::Kind::DeleteZone(request) => Some(&request.network),
+
+        request::Kind::ListStaticRecords(request) => Some(&request.network),
+        request::Kind::GetStaticRecord(request) => Some(&request.network),
+        request::Kind::CreateStaticRecord(request) => Some(&request.network),
+        request::Kind::DeleteStaticRecord(request) => Some(&request.network),
+
+        request::Kind::ListUpstreamResolvers(request) => Some(&request.network),
+        request::Kind::GetUpstreamResolver(request) => Some(&request.network),
+        request::Kind::CreateUpstreamResolver(request) => Some(&request.network),
+        request::Kind::DeleteUpstreamResolver(request) => Some(&request.network),
 
         request::Kind::Digest(request) => Some(&request.network),
 
@@ -367,6 +396,19 @@ mod tests {
             request::Kind::ListTokens(Default::default()),
             request::Kind::MintEpoch(Default::default()),
             request::Kind::Watch(Default::default()),
+            request::Kind::ListZones(Default::default()),
+            request::Kind::GetZone(Default::default()),
+            request::Kind::CreateZone(Default::default()),
+            request::Kind::UpdateZone(Default::default()),
+            request::Kind::DeleteZone(Default::default()),
+            request::Kind::ListStaticRecords(Default::default()),
+            request::Kind::GetStaticRecord(Default::default()),
+            request::Kind::CreateStaticRecord(Default::default()),
+            request::Kind::DeleteStaticRecord(Default::default()),
+            request::Kind::ListUpstreamResolvers(Default::default()),
+            request::Kind::GetUpstreamResolver(Default::default()),
+            request::Kind::CreateUpstreamResolver(Default::default()),
+            request::Kind::DeleteUpstreamResolver(Default::default()),
         ]
     }
 
@@ -390,7 +432,7 @@ mod tests {
         // covering less than they claim to, and nothing else would
         // say so: the compiler insists on the match in this module
         // being exhaustive, and cannot insist on a list in a test.
-        assert_eq!(every_request_kind().len(), 34);
+        assert_eq!(every_request_kind().len(), 47);
     }
 
     #[test]
@@ -420,7 +462,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts, (16, 12, 1, 5));
+        assert_eq!(counts, (22, 19, 1, 5));
     }
 
     #[test]
@@ -442,7 +484,7 @@ mod tests {
         // The nine that name none: the listing of networks, the two
         // questions whose answer is a network, the five operator
         // operations, and the stream.
-        assert_eq!((named, unnamed), (25, 9));
+        assert_eq!((named, unnamed), (38, 9));
     }
 
     /// What an operation does to a lease.
@@ -489,7 +531,20 @@ mod tests {
             | request::Kind::DeleteToken(_)
             | request::Kind::ListTokens(_)
             | request::Kind::MintEpoch(_)
-            | request::Kind::Watch(_) => "nothing to do with a lease",
+            | request::Kind::Watch(_)
+            | request::Kind::ListZones(_)
+            | request::Kind::GetZone(_)
+            | request::Kind::CreateZone(_)
+            | request::Kind::UpdateZone(_)
+            | request::Kind::DeleteZone(_)
+            | request::Kind::ListStaticRecords(_)
+            | request::Kind::GetStaticRecord(_)
+            | request::Kind::CreateStaticRecord(_)
+            | request::Kind::DeleteStaticRecord(_)
+            | request::Kind::ListUpstreamResolvers(_)
+            | request::Kind::GetUpstreamResolver(_)
+            | request::Kind::CreateUpstreamResolver(_)
+            | request::Kind::DeleteUpstreamResolver(_) => "nothing to do with a lease",
         }
     }
 
@@ -513,7 +568,105 @@ mod tests {
             }
         }
 
-        assert_eq!(counts, (3, 1, 30));
+        assert_eq!(counts, (3, 1, 43));
+    }
+
+    /// What an operation does to the names a network publishes.
+    ///
+    /// An exhaustive match with no default arm, over the list above,
+    /// and it is the sibling of [`against_a_lease`]: what it asserts is
+    /// an *absence*. A name a client answers to comes from three
+    /// places, and only two of them are written. An operator writes a
+    /// static record, and an operator writes a binding's hostname. The
+    /// third -- the forward and reverse record a binding or a lease
+    /// produces -- is computed per query from the row it derives from,
+    /// so there is no operation that writes one and no arm here that
+    /// could hold it. An operation added to the schema that did write
+    /// one would have to be classified here before this compiled,
+    /// which is where its author learns that it must not exist.
+    fn against_a_published_name(request: &request::Kind) -> &'static str {
+        match request {
+            request::Kind::ListStaticRecords(_)
+            | request::Kind::GetStaticRecord(_)
+            | request::Kind::ListZones(_)
+            | request::Kind::GetZone(_) => "reads what an operator configured",
+
+            request::Kind::CreateStaticRecord(_)
+            | request::Kind::DeleteStaticRecord(_)
+            | request::Kind::CreateZone(_)
+            | request::Kind::UpdateZone(_)
+            | request::Kind::DeleteZone(_) => "writes what an operator configured",
+
+            // A binding carries a hostname, so these write a name as
+            // well -- and they write it on the resource the name is a
+            // fact about, which is the distinction this classification
+            // exists to hold. A projected record has no such resource
+            // of its own, because it *is* the projection of this one.
+            request::Kind::CreateBinding(_) | request::Kind::UpdateBinding(_) => {
+                "writes a name on to the resource it is a fact about"
+            }
+
+            request::Kind::ListNetworks(_)
+            | request::Kind::GetNetwork(_)
+            | request::Kind::CreateNetwork(_)
+            | request::Kind::UpdateNetwork(_)
+            | request::Kind::DeleteNetwork(_)
+            | request::Kind::ListAttachments(_)
+            | request::Kind::GetAttachment(_)
+            | request::Kind::AttachInterface(_)
+            | request::Kind::DetachInterface(_)
+            | request::Kind::InterfaceOwner(_)
+            | request::Kind::ListAddressRanges(_)
+            | request::Kind::GetAddressRange(_)
+            | request::Kind::CreateAddressRange(_)
+            | request::Kind::UpdateAddressRange(_)
+            | request::Kind::DeleteAddressRange(_)
+            | request::Kind::ListBindings(_)
+            | request::Kind::GetBinding(_)
+            | request::Kind::DeleteBinding(_)
+            | request::Kind::LookupBinding(_)
+            | request::Kind::LookupBindingOnInterface(_)
+            | request::Kind::ListLeases(_)
+            | request::Kind::GetLease(_)
+            | request::Kind::LeasesHeldBy(_)
+            | request::Kind::RevokeLease(_)
+            | request::Kind::ListUpstreamResolvers(_)
+            | request::Kind::GetUpstreamResolver(_)
+            | request::Kind::CreateUpstreamResolver(_)
+            | request::Kind::DeleteUpstreamResolver(_)
+            | request::Kind::Digest(_)
+            | request::Kind::Explain(_)
+            | request::Kind::Diagnostics(_)
+            | request::Kind::MintToken(_)
+            | request::Kind::DeleteToken(_)
+            | request::Kind::ListTokens(_)
+            | request::Kind::MintEpoch(_)
+            | request::Kind::Watch(_) => "nothing that publishes a name",
+        }
+    }
+
+    #[test]
+    fn a_projected_record_cannot_be_written_over_this_wire() {
+        // A projection is a read. A forward or reverse record for a
+        // client is computed from its binding or its lease at query
+        // time, so there is no row for one, no event when it changes
+        // -- its event is the event of the binding or the lease -- and
+        // no operation that creates one. The enforcement is that no
+        // such operation exists, so what is checked here is that none
+        // has appeared: the classification above is exhaustive, and
+        // the counts are what notice a write to a name quietly added
+        // beside the five an operator has.
+        let mut counts = (0, 0, 0, 0);
+        for kind in every_request_kind() {
+            match against_a_published_name(&kind) {
+                "reads what an operator configured" => counts.0 += 1,
+                "writes what an operator configured" => counts.1 += 1,
+                "writes a name on to the resource it is a fact about" => counts.2 += 1,
+                _ => counts.3 += 1,
+            }
+        }
+
+        assert_eq!(counts, (4, 5, 2, 36));
     }
 
     #[test]

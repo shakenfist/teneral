@@ -1,0 +1,103 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "An AAAA for a name that holds only an A: NODATA, not NXDOMAIN."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# The first row is these bytes. The second is why teneral's authority
+# section is not empty: the same server, in its declared authoritative
+# configuration, answers a type the name does not hold with `aa` set
+# and its SOA, and a teneral zone is a declared zone.
+provenance = [
+    "dns-aaaa-for-a-only-is-nodata",
+    "dns-authoritative-zone-miss-carries-the-soa",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --server=10.0.4.1 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "m3-aaaa.pcap"
+pcap_sha256 = "d549abf9b5f70e4b46121d14a93617c3528e522cc8d3b548dfca9a12b1e6de61"
+frames = "1 and 2 of 2"
+write_up = "linux-bridge-lab.md, experiment 7 -> An AAAA for a name that has only an A"
+request_bytes = 55
+response_bytes = 43
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["10.0.4.1"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections"]
+diverges = [
+    "flags",
+    "aa",
+    "ra",
+    "authority-count",
+    "authority-records",
+    "message-length",
+]
+asserts = """
+The measurement this case carries is the one most likely to be got
+wrong by a replacement, and it is asserted here against the bytes
+rather than against a rendering. An AAAA query for a name that holds
+only an A is **NOERROR with an empty answer section** -- NODATA -- and
+not NXDOMAIN. The name still exists, so a client is not told to give up
+on it for every other type at once.
+
+Both halves are compared: `rcode` is NOERROR in both replies and
+`answer-count` is zero in both, which together *are* NODATA. The
+question is restated with its type unchanged, which matters more here
+than elsewhere: a server that answered the A record to an AAAA query
+would pass an answer-count comparison on a different question. The
+additional section is a bare EDNS OPT in both.
+
+The divergences are exactly the ones the preceding NXDOMAIN case has,
+for exactly the same reason and no other: the reference answers this
+with `aa` clear and an empty authority where teneral answers with `aa`
+set and the zone's SOA, which is the shape the same reference takes in
+its declared authoritative configuration. `ra` is its recursion claim
+and teneral's absence of one. `message-length` follows from the SOA:
+43 octets against teneral's 96.
+
+AAAA and `ip6.arpa` are out of this whole project, and this case is
+what makes that an omission with a defined wire behaviour rather than
+an unanswered question: the type is refused as a *type*, in the one way
+that leaves the name usable.
+"""

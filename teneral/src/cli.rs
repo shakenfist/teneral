@@ -119,6 +119,27 @@ pub struct ServeArgs {
     #[arg(long, value_name = "PORT", default_value_t = 67,
           value_parser = clap::value_parser!(u16).range(1..))]
     pub dhcp_port: u16,
+
+    /// An interface to serve DNS on, repeatable. It must already be
+    /// attached to a network -- under the namespace `root`, which is
+    /// where an interface in no namespace of its own is attached --
+    /// and a name no network has claimed is a refusal to start. With
+    /// no interface named, this daemon serves no DNS and binds no
+    /// port. Serving one needs CAP_NET_BIND_SERVICE for the port and
+    /// nothing else: there is no socket below the IP layer here, so
+    /// this is less than serving DHCP needs.
+    #[arg(long, value_name = "IFNAME")]
+    pub dns_interface: Vec<String>,
+
+    /// The port DNS is served on, for UDP and TCP alike. The
+    /// protocol's is 53 and a client cannot be told to use another, so
+    /// this is here for a test that must not take a well-known port
+    /// rather than as a second place to configure a deployment -- and
+    /// not because the daemon may be unable to bind 53, which is what
+    /// CAP_NET_BIND_SERVICE is for.
+    #[arg(long, value_name = "PORT", default_value_t = 53,
+          value_parser = clap::value_parser!(u16).range(1..))]
+    pub dns_port: u16,
 }
 
 /// What every client subcommand shares.
@@ -203,7 +224,8 @@ pub enum ClientCommand {
         name: String,
     },
 
-    /// Change how long a network holds the addresses it gives out.
+    /// Set what a network configures: its lease time, and whether it
+    /// accepts the name a client asks to be called.
     UpdateNetwork {
         #[command(flatten)]
         connection: ClientArgs,
@@ -212,6 +234,14 @@ pub enum ClientCommand {
         /// to the old one.
         #[arg(value_name = "SECONDS")]
         lease_seconds: i64,
+        /// Accept the name a DHCP client asks to be known by, and
+        /// publish it in this network's zones where nothing of higher
+        /// standing holds it. Off unless this flag is given, which is
+        /// also what omitting it means: this operation sets the whole
+        /// of what the network configures, so a caller changing the
+        /// lease time alone passes the flag back as it found it.
+        #[arg(long)]
+        accept_client_names: bool,
         #[command(flatten)]
         position: ExpectedArgs,
     },
@@ -335,6 +365,99 @@ pub enum ClientCommand {
         position: ExpectedArgs,
     },
 
+    /// Make a network authoritative for a suffix, publishing the
+    /// records inside it with one TTL.
+    CreateZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The suffix, without a trailing dot. The same suffix in
+        /// another network is a different zone and the ordinary case.
+        suffix: String,
+        /// How long a resolver may cache a record this zone publishes,
+        /// in seconds. Zero is a TTL and not an unset value: it is the
+        /// honest answer for a record that may stop being true between
+        /// one query and the next.
+        #[arg(value_name = "SECONDS")]
+        ttl_seconds: i64,
+    },
+
+    /// Change how long a zone's records may be cached. It is the only
+    /// part of a zone that is not its identity, so it is the only
+    /// update any of these three resources has.
+    UpdateZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        suffix: String,
+        #[arg(value_name = "SECONDS")]
+        ttl_seconds: i64,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Stop a network being authoritative for a suffix. A zone with
+    /// records still inside it is refused rather than emptied, and the
+    /// refusal names one of them.
+    DeleteZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        suffix: String,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Write a name into whichever of a network's zones it falls
+    /// inside. A name inside none of them is refused, because a record
+    /// no query could reach is an answer that is silently never given.
+    CreateStaticRecord {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The whole owner name, not a label relative to a zone.
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+    },
+
+    /// Remove one record. The whole of its identity is named because
+    /// the whole of a record is its identity: one name legitimately
+    /// holds several, and "the record for this name" would be several.
+    DeleteStaticRecord {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Have a network forward the queries it is not authoritative for
+    /// to a resolver. A network with none of these forwards nowhere,
+    /// which is the whole of the switch.
+    CreateUpstreamResolver {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The resolver's address. It is reached on the protocol's own
+        /// port; there is nothing here that says otherwise.
+        address: String,
+    },
+
+    /// Stop a network forwarding to a resolver. Removing the last one
+    /// is how a network stops forwarding at all.
+    DeleteUpstreamResolver {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        address: String,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
     /// Take a lease away from the client holding it. It is the only
     /// write to a lease there is: a lease is made by the daemon
     /// answering a client, so one cannot be invented here.
@@ -449,6 +572,24 @@ pub struct HostnameArgs {
     pub hostname: Option<String>,
 }
 
+/// What a record says, which is the rest of its identity beside its
+/// name.
+///
+/// The two travel together on every command that names a record,
+/// because a type without its data names a set of records rather than
+/// one: a name legitimately holds several.
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// The record's type. `a`, which is the only one a zone publishes.
+    #[arg(value_name = "TYPE")]
+    pub record_type: String,
+
+    /// The record's data in the form it is written: for an address
+    /// record, the dotted quad.
+    #[arg(value_name = "RDATA")]
+    pub rdata: String,
+}
+
 /// The collections `list` reads.
 ///
 /// Each is a sequence of answers ended by a marker rather than one
@@ -468,6 +609,13 @@ pub enum Collection {
     /// Every lease in a network, the expired ones included; each says
     /// whether it had expired when it was read.
     Leases { network: String },
+    /// Every zone a network publishes, most specific first.
+    Zones { network: String },
+    /// Every record an operator wrote into a network's zones.
+    StaticRecords { network: String },
+    /// Every resolver a network forwards to. None of them is the
+    /// configuration that does not forward.
+    UpstreamResolvers { network: String },
     /// Every token whose scope lies inside the caller's. Never carries
     /// a secret.
     Tokens,
@@ -540,6 +688,17 @@ pub enum Resource {
     },
     /// The lease on an address.
     Lease { network: String, address: String },
+    /// A zone, by the suffix that is its identity in its network.
+    Zone { network: String, suffix: String },
+    /// One record an operator wrote, by the whole of its identity.
+    StaticRecord {
+        network: String,
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+    },
+    /// One resolver a network forwards to.
+    UpstreamResolver { network: String, address: String },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -557,4 +716,7 @@ pub enum KindArg {
     AddressRange,
     Binding,
     Lease,
+    Zone,
+    StaticRecord,
+    UpstreamResolver,
 }

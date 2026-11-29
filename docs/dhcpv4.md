@@ -132,7 +132,8 @@ see below.
 
 An answer to a client that asked for nothing carries nine options in
 this order, which is what the reference implementation was measured
-sending (`dhcp-unasked-option-set`). Each comes from the only honest
+sending (`dhcp-unasked-option-set`), and a tenth where the client's
+network publishes exactly one zone. Each comes from the only honest
 source, and none from configuration the front-end keeps.
 
 | Option | Source |
@@ -146,6 +147,18 @@ source, and none from configuration the front-end keeps.
 | 28 broadcast address | That address and mask. |
 | 3 router | The interface's own address. |
 | 6 name server | The interface's own address. |
+| 15 domain name | The suffix of the one zone the network publishes, where it publishes exactly one. |
+
+Option 15 comes tenth, immediately after option 6, which is where the
+reference implementation was measured putting it
+(`dns-domain-name-option-position`). See [the domain
+name](#the-domain-name) for when it is sent and when it is not.
+
+An acknowledgement carries a further option where the client asked to
+be called something and the name was its to have: option 12, its own
+name back, last of the lot -- eleventh in an answer that also carries a
+domain, which is where the same row measured it. See [the name a
+client asks to be called](#the-name-a-client-asks-to-be-called).
 
 Router and name server default to the server's own address because
 that is what the reference implementation does when nothing else is
@@ -158,7 +171,20 @@ each renewal (`dhcp-renewal-lowers-t1-and-t2`); the mechanism was not
 established, and teneral does not reproduce it.
 
 An INFORM is answered with six: 53, 54, 1, 28, 3 and 6, with no lease
-time and no times (`dhcp-inform-answered-without-a-lease`). A NAK
+time and no times (`dhcp-inform-answered-without-a-lease`) -- and
+option 15 after the sixth where there is one to send
+(`dhcp-inform-answered-with-the-derived-configuration`). RFC 2131
+section 4.3.5 has a server answer an INFORM with the client's
+configuration parameters and does not enumerate which, so the set is
+the server's to choose; the six are what the reference implementation
+was measured sending with no domain configured, and the seventh is
+teneral's own and claims nothing about the reference, which was never
+measured answering an INFORM with a domain set. The argument for it is
+that an INFORM asks for exactly the configuration an answer derives,
+and the suffix is derived the same way as the mask and the router it
+already carries, so telling a client that asked for its configuration
+everything except its domain would be answering one client differently
+from another for no reason either could see. A NAK
 carries the message type and the server identifier and nothing else,
 because a refusal that carried a mask and a router would be describing
 a network the client is being told it is not on.
@@ -187,10 +213,52 @@ requirement, and `dhcp-reply-padded-to-bootp-minimum`, which is what
 the reference implementation was seen to do. They are different claims
 and are kept separate.
 
+### The domain name
+
+A client told it is called `laptop` and nothing else cannot form a
+name anybody can look up. Once a network publishes a zone there is a
+source for the suffix that goes with the label which nobody invented,
+so an answer carries it as option 15.
+
+**Exactly one zone, or no option at all.** A network publishing one
+zone sends that zone's suffix. A network publishing none sends no
+option 15, because there is no suffix to send. A network publishing
+*several* also sends none, and that is a refusal to choose rather than
+an omission: one suffix is all the option can carry, so a server that
+picked one of two would answer differently depending on the order the
+rows came back in -- which is the same ruling an interface holding two
+addresses gets, and for the same reason. Answering inconsistently is
+worse than not answering.
+
+This is deliberately not what [the DNS front-end](dns.md) does with
+several zones. There a label is published under every zone the network
+has, because every one of them can be answered; here only one suffix
+can be sent. The two rules differ because the questions do.
+
+**Which it is, is logged once per network at startup**, on the line
+naming the served interface, rather than once per packet: a line per
+answer about a configuration that is not changing would bury the ones
+that are faults. The zones themselves are read per request like
+everything else an answer carries, so a zone created or removed while
+the daemon runs changes the next answer and not the next restart.
+
+A zone's suffix reaches the wire exactly as the store holds it, which
+is lower case and without a trailing dot. The grammar of a suffix is
+the store's rule; what this front-end refuses is only a suffix longer
+than the option's own length octet can describe, and the refusal costs
+the client the option rather than the answer -- the same ruling an
+undecodable option value gets
+(`dhcp-undecodable-option-value-still-answered`). The store will not
+accept a suffix that long in any case.
+
+A refusal carries no option 15, as it carries no mask and no router: a
+NAK that described a domain would be describing a network the client
+is being told it is not on.
+
 ### What is deferred
 
-A router or name server that is not this machine, a domain name, an
-MTU, and any option outside the nine are not available. Each would be
+A router or name server that is not this machine, an MTU, and any
+option outside the eleven are not available. Each would be
 a row in a table that does not exist, and its shape should be settled
 by the first consumer that names an option it needs. The master plan's
 *Future work* describes the obvious shape: an option code, a network
@@ -207,7 +275,10 @@ teneral update-network lab 3600 --expected EPOCH:SEQUENCE
 ```
 
 The position is the `cursor` of a `get` of the network, and the write is refused if
-the network has moved since. The value must be positive and no more
+the network has moved since. The operation sets the whole of what a
+network configures, so that invocation also turns
+`--accept-client-names` off; a caller changing the lease time alone
+passes the flag back as it found it. The value must be positive and no more
 than 4294967295, since a longer lease is one an operator could set and
 never see take effect. There is no `--lease-time` flag: a daemon-wide
 flag for a per-network value would be configuration outside the API.
@@ -236,6 +307,132 @@ number of clients. A shorter offer term that the REQUEST extends would
 narrow it further; teneral does not do that, because what the
 reference implementation does with an offer no client accepts has not
 been measured here.
+
+## The name a client asks to be called
+
+A DHCPv4 client may send option 12, the name it would like to be known
+by. What teneral does with it is governed by one column on the network,
+`accept_client_names`, which is **off unless an operator turns it on**:
+
+```
+teneral update-network lab 43200 --accept-client-names --expected EPOCH:SEQUENCE
+```
+
+The switch is per network and not a flag on the daemon, and the default
+is the whole of the safety argument rather than caution. The name
+arrives in an unauthenticated packet, so a network that accepts one has
+accepted a write into its own name space from whoever is on the link.
+Two deployments want opposite answers: a home network wants a client's
+own name, because nobody is going to configure a reservation for a
+phone, while a deployment that writes the name it wants into a binding
+should never let a guest choose one. One process serves both, so the
+answer is a value on the network. It is the equivalent of the reference
+implementation's `--dhcp-ignore-names`, inverted: there the names are
+taken unless the flag says otherwise.
+
+The option sets the whole of what a network configures, so a caller
+changing the lease time alone passes the switch back as it found it.
+`update-network` without `--accept-client-names` turns it off.
+
+**Where the switch is off** a client is answered exactly as a client
+that asked for nothing is: it gets its address, its lease carries no
+name, and nothing is logged. A line per packet about a switch that is
+off would bury the faults in a deployment that configures every name
+itself.
+
+**Where it is on** the name is validated, stored on the lease, and
+echoed back in the acknowledgement if it was the client's to have.
+
+### One label, and no dot
+
+A client's name is **one label**: letters, digits and hyphens, no
+leading or trailing hyphen, at most 63 octets, and no dot at all. The
+character rules are the ones every name in the store is held to
+([binding-store.md](binding-store.md)); the label rule is this one's
+own, and the dot is the refusal that matters. A zone's suffix is
+appended by whatever publishes the name, so a client that cannot send a
+dot cannot place itself inside another network's zone, deeper in its
+own, or at a zone's apex.
+
+A name that fails is **refused as a name while the lease is still
+granted**, and the refusal is logged with the value the client sent.
+That is the same ruling the reference implementation was measured
+making about an option whose value will not decode
+(`dhcp-undecodable-option-value-still-answered`), and the one this
+front-end already makes about an attribute the store would not hold as
+a selector value. A name that is not text at all never reaches the rule
+-- the parser drops the option and records the code, which is the
+paragraph on [value failures](#what-the-parser-refuses).
+
+### Which name a network answers with
+
+Three things can supply one name, and they are in precedence order:
+
+1. a static record an operator wrote into one of the network's zones;
+2. a binding's hostname;
+3. the name a client asked for, on the live lease that got there first.
+
+The loser of a collision gets **no name at all** -- no `-2` suffix, no
+truncation -- because a client that silently became `laptop-2` is a
+worse outcome than a client with no name, and because inventing a name
+is inventing a fact about a machine.
+
+The precedence is evaluated where a name is **read** and nowhere else.
+Two things follow, and both are properties an operator can rely on. A
+binding configured after a lease has taken the same name takes the name
+back at once, with no sweep and no restart. And a lease keeps a record
+of what its client asked for even while something else holds the name,
+so the name passes to it when the holder ahead of it goes away -- a
+binding removed, a record deleted, an incumbent's lease lapsing.
+
+### The echo, and the one place teneral diverges on purpose
+
+An acknowledgement echoes option 12 **only where the name was the
+client's to have**: the network accepts client names, the value is a
+name, and the answer to "which name does this network answer with for
+this address" is this client's own lease. An offer never carries it.
+
+Both halves of that are measured. A client's name comes back in the
+ACK and not in the OFFER
+(`dhcp-ack-echoes-the-clients-host-name`), tenth, after the nine
+unasked-for options, and the differential corpus compares teneral's
+bytes against dnsmasq's for exactly that
+(`dhcpv4-request-ack-dhclient`, `dhcpv4-renew-ack-dhclient` and
+`dhcpv4-request-ack-network-two`).
+
+What teneral does **not** reproduce is what happens when two clients on
+one link ask for the same name. The reference implementation was
+measured giving the name to the *latest* claimant: the incumbent's
+lease line lost its name, the forward name moved to the newcomer, a
+reverse lookup of the incumbent's address became NXDOMAIN and was then
+forwarded upstream, **both** clients were acknowledged with option 12
+carrying the name -- so the dispossessed one was told it held a name it
+had just lost -- and nothing was logged about any of it with DHCP and
+query logging both on
+(`dns-client-name-collision-dispossesses-the-incumbent`).
+
+That is a name-hijack primitive on an unauthenticated protocol: any
+client on the link can take any other client's name by asking for it,
+and can then watch the victim's address be looked up on the public
+internet. Teneral keeps the incumbent's name, tells the newcomer
+nothing about a name it does not have, and logs the collision naming
+the network, the value asked for and what holds it. The measurement is
+the argument for the divergence rather than against it, and the
+divergence is asserted in the differential rig rather than left
+undocumented.
+
+A renewal carries the name again, as a renewal does, and is answered
+the same way: the name on a lease is what its client is asking to be
+called *now*, so a client that stops sending one stops having one.
+
+### What a name is not
+
+A client's name is not a lease and not an address. Losing it costs the
+client its name and never its lease, which is why every refusal above
+is a line in the log beside a complete answer. And storing a name is
+not the same as answering with it: the lease records what the client
+asked for, and [binding-store.md](binding-store.md) is where the two
+reads that decide what a network answers with are described.
 
 ## How a packet becomes a selector value
 
@@ -364,7 +561,8 @@ the capabilities are granted in a deployment are not decided here.
 
 At startup the daemon logs one line per served interface, naming the
 network that claimed it, the namespace, the address and prefix it
-derived, the lease time and the port. That line is the whole of where
+derived, the lease time, the domain name its answers will carry -- or
+why they will carry none -- and the port. That line is the whole of where
 an answer's contents come from, made visible, and it is the first
 thing to read when a client got an answer nobody expected.
 

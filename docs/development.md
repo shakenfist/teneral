@@ -4,19 +4,23 @@ How to build, lint and test teneral, what CI runs, and which parts of
 the arrangement live in GitHub's settings rather than in this tree.
 
 The build, the lint suite, the licence gate and the CI lanes are all
-in the tree. What is not in place is the GitHub-side half of the
-arrangement, because this repository has no remote yet; the last two
-sections say what is waiting on that. The
+in the tree, and `shakenfist/teneral` now exists on GitHub, so they
+run. What is still not in place is part of the GitHub-side half of the
+arrangement -- the branch ruleset, the merge queue and the release
+environment -- which the section on what is still waiting describes;
+the exported snapshot under `.github/exported-config/` is the record
+of what is actually configured. The
 [implementation plan](plans/PLAN-teneral-implementation.md) tracks
 the rest.
 
-The workspace has four members. `teneral-store` is the binding
+The workspace has five members. `teneral-store` is the binding
 store; [binding-store.md](binding-store.md) describes what it holds
 and why. `teneral-api` is the control plane over it -- the schema,
 the server and the client -- and [control-api.md](control-api.md)
-describes it. `teneral-dhcp` is the DHCPv4 front-end, depending on
-the store and not on the API, and [dhcpv4.md](dhcpv4.md) describes
-it. `teneral` is the daemon, with client subcommands that reach every
+describes it. `teneral-dhcp` and `teneral-dns` are the DHCPv4 and DNS
+front-ends, each depending on the store and not on the API;
+[dhcpv4.md](dhcpv4.md) and [dns.md](dns.md) describe them. `teneral`
+is the daemon, with client subcommands that reach every
 operation in the schema, and it carries the differential rig. Every
 `make` target below acts on the whole workspace, so none of this is
 per-crate.
@@ -35,6 +39,32 @@ binds port 67 there. The daemon's `--dhcp-port` exists because a test
 must not take a well-known port -- it would collide with the next test
 and with whatever else is on the machine -- and not because it may not.
 Do not read the host's setting of that sysctl as the container's.
+
+The DNS front-end is in the happier position, and the same two facts
+are what bound it. Nothing it does needs a socket below the IP layer,
+so its whole datapath is reachable from the repository's own tests: a
+test binds a UDP socket or a TCP listener on loopback, at a privileged
+port if it wants one, and compares the bytes that come back. What
+`--network none` forbids is reaching anything off the host, so **no
+test may reach a real upstream resolver** -- a forwarder test carries
+its own stub upstream, which it binds itself. The stub binds a
+*distinct loopback address* on port 53 rather than an ephemeral port,
+because an upstream resolver in the store is keyed by network and
+address with no port column, so a resolver is always reached on 53;
+`127.0.0.0/8` is all local, so `127.0.0.2:53` and `127.0.0.3:53` are
+two stubs for two networks. Each stub records the names it was asked,
+so a test that proves a query never left asserts on that rather than
+on the absence of an answer -- otherwise it would pass just as well
+with the stub unreachable.
+
+One property cannot be tested here at all: the reply path of two
+served interfaces holding the same address. The container has one
+interface, so the measurement that two sockets need
+`SO_BINDTODEVICE` to share an address and port, and that the device is
+also what decides the egress, was taken in the lab
+(`sock-same-address-port-needs-bindtodevice`) and cannot be reproduced
+by `make test`. It is the one thing in this front-end that review did
+not catch and the lab found on its first run.
 
 ## Rust is built in Docker, not on the host
 
@@ -76,10 +106,10 @@ reruns the script when the schema changes, so editing the schema and
 running `make build` or `make test` is all that regenerates it; a
 second copy in the tree would be a copy that can disagree with the
 first. After changing the Dockerfile, `make image` rebuilds the
-image. To check that the reference page still lists every operation
-in the schema, and no others, run `scripts/check-api-docs.sh`; like
-`scripts/check-store-trait.sh` it is run by hand rather than from
-pre-commit.
+image. That the reference page lists every operation in the schema,
+and no others, is checked by `scripts/check-api-docs.sh`, which is a
+hook gated on the schema and the page; it can be run by hand over
+copies of either, which is how its own failure is checked.
 
 `unwrap_used` is `deny` in `[workspace.lints.clippy]`, and every
 crate inherits it with `[lints] workspace = true`. A root
@@ -119,6 +149,8 @@ The hooks today:
 | `rust-check` | The workspace, when a `.rs` file changed: `cargo fmt --all --check`, then `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `cargo-deny` | `Cargo.toml`, `Cargo.lock` and `deny.toml`, for licences, bans and sources -- so a change to the policy is checked by the policy. |
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
+| `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
+| `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -145,18 +177,25 @@ gap in it. A line that aligns something inside a literal on purpose
 and trips the check anyway says `aligned-on-purpose` in a comment on
 the same line.
 
-One check is run by hand rather than hooked.
-`scripts/check-store-trait.sh` reads the binding store's traits and
-asserts the two things about their shape that fail silently when they
-are broken: that every method names the network it applies to unless
-the trait's own doc comment enumerates it as store-global, and that
-every mutating method returns the position it was assigned rather than
-nothing. It reads the enumerated exceptions out of the doc comment
-itself, so the list a reader sees and the list the script trusts
-cannot drift apart, and it reports an enumerated name that is no
-longer a method there. It parses Rust with `awk`, which is adequate
-for a trait of declarations and is not a thing to put in front of
-every commit in the repository; run it when the traits change.
+`store-trait` reads the binding store's traits and asserts the two
+things about their shape that fail silently when they are broken: that
+every method names the network it applies to unless the trait's own doc
+comment enumerates it as store-global, and that every mutating method
+returns the position it was assigned rather than nothing. It reads the
+enumerated exceptions out of the doc comment itself, so the list a
+reader sees and the list the script trusts cannot drift apart, and it
+reports an enumerated name that is no longer a method there.
+
+`store-trait` and `api-docs` are the two hooks that parse a file with
+`awk` rather than with the tool that owns it, which is adequate for a
+trait of declarations and for one table on one page and is not a thing
+to put in front of every commit: both are gated on exactly the files
+they read, so a commit that touches neither does not start them. Both
+take their paths as positional arguments in a fixed order, so neither
+is handed the staged file list -- `api-docs` given a page alone would
+read that page as the schema. That is also how each one's own failure
+is checked: point it at a copy with a method's network parameter or a
+table's row removed, and it reports that one name.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a
@@ -208,10 +247,13 @@ and
 [merge-group-cancellation](https://github.com/shakenfist/development/blob/main/docs/audits/merge-group-cancellation.md)
 criteria.
 
-None of these lanes has ever run. There is no remote, so every
-workflow here is unexercised; `actionlint` checks their structure,
-their embedded shell and their runner labels, and nothing checks
-their logic until the first push.
+These lanes do run now: the repository exists, pull requests have been
+opened against `develop` and merged, and `export-repo-config.yml` and
+`prune-reviews.yml` have both pushed changes of their own.
+`release.yml` is the one that is still unexercised, there being no
+tag. `actionlint` checks every workflow's structure, its embedded
+shell and its runner labels, which is all that checks the logic of a
+lane nothing has triggered yet.
 
 ## Dependency updates
 
@@ -241,7 +283,11 @@ consistency audit fails a repository that carries one.
 ## Settings that are not in this tree
 
 These are configured on GitHub. `export-repo-config.yml` snapshots
-them daily, which is how a change to one becomes visible here.
+them daily into `.github/exported-config/`, which is how a change to
+one becomes visible here -- and that snapshot, not this table, is the
+record of what is set today. It currently reports no ruleset at all
+and `delete_branch_on_merge` off, so those two rows below are what is
+wanted rather than what is set.
 
 | Setting | Value | Why |
 |---------|-------|-----|
@@ -255,9 +301,9 @@ Secret scanning and the ruleset are only visibly working once
 something has tripped them, which a pull request does. Separately, a
 scheduled workflow that has never succeeded looks exactly like one
 nobody has needed yet, and the fleet has lost a week to that before,
-so after the repository is created dispatch `export-repo-config.yml`
-by hand once and confirm it passes. The reasoning is
-shakenfist/development's
+so `export-repo-config.yml` is worth dispatching by hand and
+confirming once; it has since pushed a change of its own, which is
+the confirmation. The reasoning is shakenfist/development's
 [scheduled-workflow-health](https://github.com/shakenfist/development/blob/main/docs/audits/scheduled-workflow-health.md)
 criterion, which reports a workflow that has never succeeded on the
 default branch and has failed three times unattended.
@@ -270,7 +316,7 @@ reasoning is in shakenfist/development's
 [merge-queue-config](https://github.com/shakenfist/development/blob/main/docs/audits/merge-queue-config.md)
 criterion.
 
-## Review tracking is adopted in the tree and not on GitHub
+## Review tracking
 
 Human review tracking, from shakenfist/development's
 [`review-tracking`](https://github.com/shakenfist/development/tree/main/templates/review-tracking)
@@ -280,34 +326,31 @@ distinct from which ones a tool has checked. The file half is here:
 `tools/` are byte-for-byte copies of the template, the scope policy
 in `.vscode/review-scope.toml` and the `.gitignore` entry for
 weAudit's per-session day log are this repository's own, and
-`REVIEWS.md` is generated by `./tools/review-tracking.sh regen`. It
-currently reports that none of the in-scope files has been reviewed
-by anybody, which is correct.
+`REVIEWS.md` is generated by `./tools/review-tracking.sh regen`, and
+it reports how many of the in-scope files are currently reviewed.
 
-The other half is configuration on GitHub, and none of it can exist
-while there is no repository: an environment whose deployment-branch
-policy is what keeps the push credential unreadable from any other
-branch, and -- only where the default branch's ruleset requires a
-pull request -- an App, its key in that environment, and a bypass
-for it on the ruleset. Until they exist `prune-reviews.yml` cannot
-run, so no stale mark is pruned and shakenfist/development's own
-reviews of the template files copied from there are not imported;
-`REVIEWS.md` is only as current as the last hand-run of the script.
+The other half is configuration on GitHub: an environment whose
+deployment-branch policy is what keeps the push credential unreadable
+from any other branch, and -- only where the default branch's ruleset
+requires a pull request -- an App, its key in that environment, and a
+bypass for it on the ruleset. `prune-reviews.yml` has run and pushed,
+so stale marks are pruned and shakenfist/development's own reviews of
+the template files copied from there are imported; the ruleset half is
+not needed until a ruleset exists.
 The steps and their exact commands are in shakenfist/development's
 [code-review-tracking](https://github.com/shakenfist/development/blob/main/docs/code-review-tracking.md).
 
-## Waiting on the repository existing
+## Still waiting on GitHub-side configuration
 
-There is no remote, so nothing on the GitHub side of any of this is
-set up, and none of the ten workflows has ever run. Whoever creates
-`shakenfist/teneral` does, as well as the settings above: the
-`review-marks` environment and the rest of the review-tracking
-configuration just described; the merge queue on `develop`; and, for
-releases, a `release` environment with required reviewers deploying
-only from `v*` tags and a tag ruleset restricting who may create
-one. [Releasing](releasing.md) links the fleet's setup document for
-the last two. None of it is an oversight and none of it has been
-worked around.
+The repository exists and its lanes run, but three pieces of the
+arrangement are not set up, and the exported snapshot above is what
+says so: the branch ruleset on `develop` requiring the three gating
+checks; the merge queue that ruleset makes work; and, for releases, a
+`release` environment with required reviewers deploying only from
+`v*` tags and a tag ruleset restricting who may create one.
+[Releasing](releasing.md) links the fleet's setup document for the
+last two. None of it is an oversight and none of it has been worked
+around.
 
 ## The fleet conventions themselves
 

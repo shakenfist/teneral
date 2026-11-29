@@ -1,0 +1,117 @@
+[package]
+name = "teneral-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Teneral's DNS front-end: a network's own names, answered from the binding store"
+
+# Not a crates.io artifact, and the line is load-bearing rather than
+# tidiness. The path dependency on the store below carries no version
+# requirement -- the workspace manifest says why, and says that the
+# supply-chain gate denies a wildcard but allows one on a path
+# belonging to a crate that is not published. Publishing this is a
+# decision somebody can make deliberately by deleting this line and
+# answering the version question with it.
+publish = false
+
+# Inherit the workspace lint table rather than restating it. Without
+# this the workspace `[workspace.lints]` block applies to nothing at
+# all, which fails quietly: the lints look configured and are not.
+# `unwrap_used = "deny"` matters here as much as anywhere, because
+# every name, type and class in a query was chosen by whoever sent the
+# packet.
+[lints]
+workspace = true
+
+[dependencies]
+# The binding store: the source of truth for every answer this crate
+# gives, and the only thing it reads. Its path and the reason it
+# carries no version requirement are in the workspace manifest.
+#
+# What is deliberately *not* here is `teneral-api`. A front-end is a
+# consumer of the store and not of the control plane, so a dependency
+# the other way round would put the layers in a cycle and make the
+# layer diagram a lie. `cargo tree -p teneral-dns` showing no
+# `teneral-api` is what checks it.
+teneral-store = { workspace = true }
+
+# The DNS server: the message codec, the catalog that routes a query
+# name to a zone, and the UDP and TCP plumbing. A zone handler of this
+# crate's own is registered in that catalog, so the records are ours
+# and the wire is theirs.
+#
+# `default-features = false` with one feature enabled, and the list was
+# arrived at empirically rather than copied: starting from no features
+# and adding only what failed to compile.
+#
+# `resolver` is that one, and what needed it is the forwarder. It is
+# what `store::forwarder` is gated behind, so without it
+# `ForwardZoneHandler` does not exist and a network cannot forward what
+# it is not authoritative for. It brings `hickory-resolver`, and with it
+# the resolver's own cache -- which is why this crate builds one
+# forwarder per network and never shares one: a cache keyed by name and
+# shared between two networks would answer a split-horizon name out of
+# whichever network asked first.
+#
+# Nothing else is on, and the absences are the supply-chain argument.
+# Every DoT, DoH and QUIC feature pulls in `rustls` and a crypto
+# provider, and the two DNSSEC features pull in `ring` or `aws-lc-rs`,
+# for transports and a validation story no consumer has asked for. The
+# server takes `hickory-resolver` with `default-features = false` and
+# only `serde`, `system-config` and `tokio`, so none of them arrives
+# that way either: DNSSEC is *absent* at compile time rather than
+# switched off at run time, and `cargo tree --workspace -e normal` is
+# what says so.
+#
+# `metrics`, which the research spike enabled, also stays off: it pulls
+# the `metrics` crate in for counters nothing here reads, and the daemon
+# already answers a diagnostics request over its own API, which is where
+# an operator asks a running daemon anything.
+#
+# Note that `hickory-server` re-exports `hickory-proto` as
+# `hickory_server::proto` and `hickory-net` as `hickory_server::net`,
+# so the record and name types are reached through it rather than
+# through a second dependency that could resolve to a different
+# version. `hickory-proto` is in this tree already in any case:
+# `dhcproto` depends on it for the domain-name options, and this
+# resolves to that same version, so no second copy appears.
+hickory-server = { version = "0.26.4", default-features = false, features = [
+    "resolver",
+] }
+
+# The `#[async_trait]` attribute, which is how `ZoneHandler` is
+# declared: its methods are `async fn` behind boxed futures, so an
+# implementation of it has to be written with the same macro. Not a
+# choice -- it is the shape of the trait being implemented -- and
+# already in this tree beneath the store, whose own two traits are
+# declared the same way.
+async-trait = "0.1.92"
+
+# Structured events, for the one thing worth saying: that the store
+# would not answer a query and a SERVFAIL went out instead. A library
+# writing to stderr would be a library deciding where a daemon's
+# diagnostics go, and this is the mechanism `hickory-server` itself
+# uses, so a subscriber the binary installs sees both halves of a
+# failure rather than one. Already in the tree beneath the server, and
+# with no subscriber installed the event costs an atomic load.
+tracing = { version = "0.1.41", default-features = false }
+
+# The runtime, for the socket types the server is handed. `net` is the
+# only feature taken: which runtime this crate's futures are driven on
+# is the binary's choice, as it is for every other library here, and a
+# library that picked one would be picking for its consumer.
+tokio = { version = "1.54.1", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+# The runtime, to drive the tests and only the tests. `rt` is the
+# single-threaded flavour, `macros` is `#[tokio::test]`, and `time` is
+# the timeout that turns a server which never answers into a failing
+# test rather than a hanging one.
+tokio = { version = "1.54.1", default-features = false, features = [
+    "rt",
+    "macros",
+    "time",
+] }

@@ -15,13 +15,17 @@ mod support;
 
 use prost::Message;
 use support::{
-    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, TempDirectory, address, binding_in,
-    collection_count, every_interface_request, every_scoped_request, lease_in, mac, namespace,
-    presenting, refusal_in, resource_in, wire_address, wire_cursor,
+    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, RECORD, RESOLVER, SUFFIX, TempDirectory,
+    actor, address, binding_in, collection_count, every_interface_request, every_name_read,
+    every_name_write, every_scoped_request, lease_in, mac, namespace, presenting, refusal_in,
+    resource_in, wire_address, wire_cursor,
 };
 use teneral_api::proto::{self, RefusalCode, request, response};
-use teneral_api::{named_network, resource};
-use teneral_store::{BindingStore, Capability, EventKind, Selector, SelectorKind, TokenScope};
+use teneral_api::{named_network, resource, wire};
+use teneral_store::{
+    BindingStore, Capability, EventKind, RecordData, Selector, SelectorKind, TokenScope,
+};
+use tokio::io::AsyncWriteExt;
 
 /// The network an answer says it was about, or a panic: every answer
 /// carries it, so its absence is a failure rather than a case to
@@ -48,6 +52,32 @@ async fn every_read_answers_from_the_network_it_was_asked_about() {
     daemon.two_networks().await;
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
+
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(RESOLVER))
+            .await
+            .expect("an upstream resolver");
+    }
 
     let mut connection = daemon.connect(None).await;
 
@@ -210,6 +240,32 @@ async fn every_collection_streams_its_items_and_ends_with_a_marker() {
     daemon.two_networks().await;
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
+
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(RESOLVER))
+            .await
+            .expect("an upstream resolver");
+    }
 
     let mut connection = daemon.connect(None).await;
 
@@ -396,6 +452,11 @@ async fn every_write_is_confirmed_at_the_position_it_was_assigned_and_names_its_
             name: "gamma".to_owned(),
             expected: Some(created.clone()),
             lease_seconds: 7_200,
+            // Turned on in the same write, because this operation
+            // sets the whole of what a network configures: a test
+            // that left it out would be asserting that the daemon
+            // keeps a value the caller did not send.
+            accept_client_names: true,
         }))
         .await
         .expect("a write is confirmed");
@@ -416,6 +477,7 @@ async fn every_write_is_confirmed_at_the_position_it_was_assigned_and_names_its_
         other => panic!("that answer carried {other:?} rather than a network"),
     };
     assert_eq!(found.lease_seconds, 7_200);
+    assert!(found.accept_client_names);
     assert_eq!(found.cursor, Some(configured.clone()));
 
     let answer = connection
@@ -453,6 +515,32 @@ async fn a_credential_scoped_to_one_network_is_refused_on_the_other_for_every_op
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(RESOLVER))
+            .await
+            .expect("an upstream resolver");
+    }
+
     // Everything except admin, inside one network. The capabilities
     // are deliberately wide: a credential that could not read at all
     // would be refused by a check that asked the wrong question.
@@ -474,7 +562,7 @@ async fn a_credential_scoped_to_one_network_is_refused_on_the_other_for_every_op
     // this checks against.
     assert_eq!(
         requests.len(),
-        25,
+        38,
         "the operations that name a network have changed, and this list has not"
     );
     for kind in &requests {
@@ -1136,6 +1224,32 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(RESOLVER))
+            .await
+            .expect("an upstream resolver");
+    }
+
     // Read through the store rather than over the socket, because what
     // is being compared is the two ways a resource reaches the wire: a
     // typed read and the JSON an event carries. Two spellings of one
@@ -1197,6 +1311,30 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
                     .expect("the lease the snapshot named");
                 resource::of_lease(&found)
             }
+            EventKind::Zone => {
+                let found = view
+                    .zone(ALPHA, SUFFIX)
+                    .await
+                    .expect("a zone")
+                    .expect("the zone the snapshot named");
+                resource::of_zone(&found)
+            }
+            EventKind::StaticRecord => {
+                let found = view
+                    .static_record(ALPHA, RECORD, &RecordData::A(address(BOUND)))
+                    .await
+                    .expect("a static record")
+                    .expect("the record the snapshot named");
+                resource::of_static_record(&found)
+            }
+            EventKind::UpstreamResolver => {
+                let found = view
+                    .upstream_resolver(ALPHA, address(RESOLVER))
+                    .await
+                    .expect("an upstream resolver")
+                    .expect("the resolver the snapshot named");
+                resource::of_upstream_resolver(&found)
+            }
         };
 
         // Byte for byte after encoding, because that is what a
@@ -1246,6 +1384,16 @@ async fn the_diagnostics_say_what_the_daemon_is_and_the_counter_is_zero() {
             // reading and writing.
             assert_eq!(diagnostics.cross_network_answers, 0);
 
+            // The DNS counters, which count what a serving daemon has
+            // answered. This daemon serves no DNS, so all four being
+            // zero is what is expected here -- including the one that
+            // is the names' sibling of the counter above and should be
+            // zero whatever is served.
+            assert_eq!(diagnostics.dns_queries_answered_authoritatively, 0);
+            assert_eq!(diagnostics.dns_queries_forwarded, 0);
+            assert_eq!(diagnostics.dns_queries_refused, 0);
+            assert_eq!(diagnostics.dns_cross_network_answers, 0);
+
             // Nobody has replaced this store's epoch, and the
             // recorded word for that is a fact rather than an absence.
             assert!(!diagnostics.epoch_minted_by.is_empty());
@@ -1262,6 +1410,190 @@ async fn the_diagnostics_say_what_the_daemon_is_and_the_counter_is_zero() {
     drop(connection);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn a_name_operation_is_refused_to_a_credential_without_the_capability_it_needs() {
+    let directory = TempDirectory::new("name-capabilities");
+    let daemon = Daemon::owned(&directory).await;
+    daemon.two_networks().await;
+
+    // Two credentials, each holding everything except the one
+    // capability the operations under test need. That is the case
+    // worth testing: a credential with nothing at all would be refused
+    // even by a check that asked for the wrong capability, and these
+    // are reads and writes of a *name*, which is configuration like
+    // any other rather than a permission of its own.
+    let reader = daemon
+        .mint(
+            "no-writes",
+            TokenScope::Networks(vec![ALPHA.to_owned()]),
+            &[Capability::Read, Capability::Watch, Capability::Admin],
+        )
+        .await;
+    let writer = daemon
+        .mint(
+            "no-reads",
+            TokenScope::Networks(vec![ALPHA.to_owned()]),
+            &[Capability::Write, Capability::Watch, Capability::Admin],
+        )
+        .await;
+
+    for (secret, requests, required) in [
+        (
+            &reader.secret,
+            every_name_write(ALPHA),
+            proto::Capability::Write,
+        ),
+        (
+            &writer.secret,
+            every_name_read(ALPHA),
+            proto::Capability::Read,
+        ),
+    ] {
+        // Each list is checked against the one function that decides
+        // which capability an operation needs, so a list that drifted
+        // from the schema would fail here rather than quietly cover
+        // less than it claims.
+        assert!(
+            !requests.is_empty(),
+            "a list of the operations under test is empty"
+        );
+
+        let mut connection = daemon.connect(Some(secret)).await;
+
+        for kind in requests {
+            let answer = connection
+                .request(kind.clone())
+                .await
+                .expect("a request is answered");
+            let refusal = refusal_in(&answer);
+
+            assert_eq!(
+                refusal.code,
+                RefusalCode::MissingCapability as i32,
+                "an operation was not refused for the capability it needs: {kind:?}"
+            );
+            assert_eq!(
+                refusal.required_capability,
+                Some(required as i32),
+                "a refusal named the wrong capability for {kind:?}"
+            );
+            assert_eq!(answer.network, None, "a refusal named a network");
+        }
+
+        drop(connection);
+    }
+
+    // And each credential is served the half it does hold, so what the
+    // loops above proved is a capability and not a broken connection:
+    // the writer configures a zone and the reader then sees it.
+    let mut connection = daemon.connect(Some(&writer.secret)).await;
+    let answer = connection
+        .request(request::Kind::CreateZone(proto::CreateZoneRequest {
+            network: ALPHA.to_owned(),
+            suffix: SUFFIX.to_owned(),
+            ttl_seconds: 600,
+        }))
+        .await
+        .expect("a request is answered");
+    assert!(
+        matches!(
+            answer.answer,
+            Some(response::Answer::Confirmation(proto::Confirmation {}))
+        ),
+        "a write this credential holds the capability for answered with {:?}",
+        answer.answer
+    );
+    drop(connection);
+
+    let mut connection = daemon.connect(Some(&reader.secret)).await;
+    let answers = connection
+        .request_collection(request::Kind::ListZones(proto::ListZonesRequest {
+            network: ALPHA.to_owned(),
+        }))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(collection_count(&answers), 1);
+
+    drop(connection);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_operation_that_would_write_a_projected_record_is_refused_as_unknown() {
+    let directory = TempDirectory::new("projected-record");
+    let daemon = Daemon::owned(&directory).await;
+    daemon.two_networks().await;
+
+    // A projected record -- the forward or reverse name a binding or a
+    // lease produces -- is computed per query from the row it derives
+    // from. There is no row for one, so there is no operation that
+    // writes one, and the schema holds the numbers 82 onwards for the
+    // content blobs instead.
+    //
+    // So this is what a consumer built against a vocabulary this
+    // daemon does not have gets: the request is written by hand,
+    // carrying field 82 where such an operation would sit, because
+    // there is no generated type for an operation that does not exist.
+    // The field is unknown to the decoder and skipped, which leaves a
+    // request with no operation set, and that is refused as an unknown
+    // operation rather than ignored. A handler that created a record
+    // would have had to add the field first, and a reviewer should
+    // reject one that did.
+    assert!(
+        !SCHEMA.contains("ProjectedRecord"),
+        "the schema carries a message for a projected record, which nothing writes"
+    );
+
+    let connection = daemon.connect(None).await;
+    let (mut stream, _) = connection.into_parts();
+
+    // Field 82, length-delimited: the tag is (82 << 3) | 2, as two
+    // varint octets, and then an empty body. The frame's own length
+    // prefix comes first, this wire being length-delimited.
+    let frame = [0x03, 0x92, 0x05, 0x00];
+    stream
+        .write_all(&frame)
+        .await
+        .expect("a request is written");
+
+    let response: proto::Response = wire::read_message(&mut stream)
+        .await
+        .expect("a request is answered");
+
+    match response.answer {
+        Some(response::Answer::Refusal(refusal)) => assert_eq!(
+            refusal.code,
+            RefusalCode::UnknownOperation as i32,
+            "an operation this daemon does not serve was answered with {refusal:?}"
+        ),
+        other => panic!("an unknown operation was answered with {other:?}"),
+    }
+
+    // The connection survives it, which is what makes the refusal an
+    // answer rather than a failure: a consumer that sent one carries
+    // on and is told what this daemon does serve.
+    let request = proto::Request {
+        kind: Some(request::Kind::ListZones(proto::ListZonesRequest {
+            network: ALPHA.to_owned(),
+        })),
+    };
+    wire::write_message(&mut stream, &request)
+        .await
+        .expect("a request is written");
+
+    let response: proto::Response = wire::read_message(&mut stream)
+        .await
+        .expect("a request is answered");
+    assert_eq!(network_of(&response), ALPHA);
+
+    drop(stream);
+    daemon.stop().await;
+}
+
+/// The schema, read at compile time, so that a claim about what it
+/// does not carry is made against the only copy of it.
+const SCHEMA: &str = include_str!("../proto/teneral.v1.proto");
 
 #[tokio::test]
 async fn the_operator_mints_credentials_and_an_epoch_over_this_wire() {

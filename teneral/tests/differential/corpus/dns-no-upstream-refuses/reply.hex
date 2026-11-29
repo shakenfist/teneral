@@ -1,0 +1,23 @@
+# What dnsmasq 2.91 answered: REFUSED, and not SERVFAIL or an empty
+# NOERROR.
+#
+# Header: id 59850, flags 0x8185 -- qr, rd, ra and rcode 5, REFUSED,
+# with `aa` clear. One question, no answer, no authority, one
+# additional.
+e9 ca 81 85 00 01 00 00 00 00 00 01
+
+# The question, restated.
+03 77 77 77 06 64 65 62 69 61 6e 03 6f 72 67 00
+00 01 00 01
+
+# The EDNS OPT -- and this one carries an option of its own, which is
+# the only one in this corpus that does: code 15, the Extended DNS
+# Error of RFC 8914, two octets of data holding 14, "Not Ready".
+00                                         # root name
+00 29                                      # type OPT
+04 d0                                      # udp payload size 1232
+00 00 00 00                                # extended rcode and flags
+00 06                                      # six octets of options
+00 0f                                      # option 15, Extended DNS Error
+00 02                                      # two octets
+00 0e                                      # info-code 14, "Not Ready"

@@ -1,0 +1,147 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "A name the server holds, answered authoritatively, as dnsmasq 2.91 answered it."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# The docs/provenance.md rows these bytes are the evidence for. The
+# harness fails this case if the list is empty or if a row id is not in
+# that file's `Row id` column.
+#
+# The second row is cited because this case's configuration leans on
+# it: the reference's locally-served domain has no TTL of its own, and
+# 600 is the lifetime it was measured publishing a *declared*
+# authoritative zone's records at. A teneral zone is a declared zone,
+# so that is the number the zone here carries, and the TTL divergence
+# below is between the two configurations as much as between the two
+# implementations.
+provenance = [
+    "dns-local-name-authoritative",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --server=10.0.4.1 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "m1-local-name.pcap"
+pcap_sha256 = "facc2971cb7b882db2dee33140e7e1fe4194d560bd23b9b0c233ef6544230666"
+frames = "1 and 2 of 6"
+write_up = "linux-bridge-lab.md, experiment 7 -> A local name, answered authoritatively"
+request_bytes = 55
+response_bytes = 59
+
+# The configuration the capture was taken against. A DNS answer is
+# entirely a function of this: which names the server holds, at which
+# addresses, and for how long.
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+
+# The upstream the capture's server was given. It is part of the
+# configuration because `ra` is in the flags word: a capture taken
+# against a server with an upstream is a capture of a recursive
+# server, and a case that left it out would be comparing against a
+# configuration the capture was not taken under.
+resolvers = ["10.0.4.1"]
+
+# The one name the server was configured to hold, which `--host-record`
+# wrote there and an operator writes here.
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["flags", "ra", "answer-ttls", "message-length"]
+asserts = """
+The measurement this case carries is that a name the server holds is
+answered *authoritatively*, out of its own data, with the question
+restated and exactly one answer naming the address an operator
+configured. Every one of those is asserted against the captured bytes:
+the identifier echoed, the opcode, NOERROR, `qr`, `aa` and the echoed
+`rd`, all four counts, and the answer record itself -- owner name,
+class, type and address -- which is `printer.n1.lab. IN A 10.0.0.31` in
+both replies. The additional section matches too, both replies carrying
+a bare EDNS OPT advertising 1232 octets and neither echoing the cookie
+`dig` sent.
+
+Four fields diverge. Three are decisions taken on purpose and the
+first is not: it is a defect this corpus records rather than hides.
+
+`ra`, and so the flags word that holds it, is the one worth reading
+first. The reference is a recursive server and sets `ra` on
+everything, including an answer it is authoritative for. Teneral sets
+it only on an answer its forwarder produced, and that is **wrong**,
+not a refinement. RFC 1035 section 4.1.1 defines the bit as denoting
+"whether recursive query support is available in the name server" --
+a property of the server, not of the answer in hand. This network has
+an upstream configured, so recursion *is* available here, and
+clearing the bit tells the client something untrue. A stub resolver
+entitled to believe it could stop asking this server for any name
+outside the zone.
+
+It is recorded as divergent rather than fixed because the bit is not
+teneral's to set: the response header is built inside the library's
+own request handling, from which handler answered, and a zone handler
+returns a lookup result and never sees it. Correcting it means
+wrapping the response handler, which is the same obstacle that keeps
+an extended error off the refusal in the sibling case. Both are in
+the implementation plan's future work, and this field must stay in
+the divergent list -- not the agreed one -- so that the day the bit
+becomes settable, the case fails and says so.
+
+`answer-ttls` is the lifetime split. The reference answers a locally-served
+name with TTL 0 because `--local-ttl` was unset, and answers a declared
+authoritative zone's records with 600 -- it has one TTL per
+configuration rather than one per record origin. Teneral has both: a
+record an operator wrote changes only when an operator changes it, so
+it carries the zone's lifetime, and a name projected from a lease
+carries 0 because a lease can be revoked between one query and the
+next. This record is operator-written, so it is 600 against the
+capture's 0. The case does *not* claim the reference supports that
+split; nothing measured distinguishes a projected record from a
+configured one there.
+
+`message-length` is the encoding and is not a defect in either
+implementation. The captured reply writes the answer's owner name as a
+two-octet pointer to the question's copy of it and is 59 octets;
+hickory writes the fourteen octets of name out in full and is 73.
+Message compression is optional in RFC 1035 section 4.1.4 and a
+conforming receiver has to accept either form, so the length is
+declared divergent and the *name* is compared instead -- which is what
+`answer-records` and the `answer-names-the-question` agreement do, and
+is the assertion actually worth making.
+"""

@@ -483,6 +483,7 @@ fn help_names_every_flag_with_its_default() {
         ("--heartbeat-seconds", "15"),
         ("--sweep-interval", "86400"),
         ("--dhcp-port", "67"),
+        ("--dns-port", "53"),
     ];
     for (flag, default) in flags {
         assert!(help.contains(flag), "{flag} missing from:\n{help}");
@@ -492,13 +493,12 @@ fn help_names_every_flag_with_its_default() {
         );
     }
 
-    // The one flag with no default, which is what makes serving DHCP
-    // something an operator asks for rather than something a row in
-    // the store turns on.
-    assert!(
-        help.contains("--dhcp-interface"),
-        "--dhcp-interface missing from:\n{help}"
-    );
+    // The two flags with no default, which are what make serving a
+    // protocol something an operator asks for rather than something a
+    // row in the store turns on.
+    for flag in ["--dhcp-interface", "--dns-interface"] {
+        assert!(help.contains(flag), "{flag} missing from:\n{help}");
+    }
 
     // Every subcommand is named, and a client's help says where its
     // secret comes from.
@@ -617,4 +617,218 @@ fn refuses_an_interface_named_twice_before_it_opens_anything() {
         assert!(said.contains(wanted), "{wanted:?} missing from:\n{said}");
     }
     assert!(!directory.socket().exists());
+}
+
+/// A daemon asked to serve DNS on an interface no network has claimed
+/// does not come up, for the reason the DHCP half does not: it would
+/// hold port 53 on that link and resolve nothing on it, while every
+/// client on the link waited out its timeouts against a server that
+/// was listening.
+#[test]
+fn refuses_to_serve_dns_on_an_interface_no_network_has_claimed() {
+    let directory = Directory::new("dnsunclaimed");
+    let mut daemon = Daemon::spawn_with(
+        &directory,
+        "daemon",
+        &directory.store(),
+        &directory.socket(),
+        &["--dns-interface", "teneral0"],
+    );
+
+    let status = daemon.exit();
+
+    assert!(!status.success(), "{}", daemon.stderr());
+    let said = daemon.stderr();
+    for wanted in ["teneral0", "no network has claimed", "root", "serve DNS"] {
+        assert!(said.contains(wanted), "{wanted:?} missing from:\n{said}");
+    }
+    // It refused rather than half-started: the control socket it had
+    // already bound is gone again.
+    assert!(!directory.socket().exists());
+}
+
+/// The port this test's daemon serves DNS on.
+///
+/// Not 53, because a test must not take a well-known port -- which is
+/// what `--dns-port` is for, rather than for a daemon that cannot bind
+/// one. Named here so that the one test that binds it is the one place
+/// to look if it is ever in use.
+const DNS_PORT: u16 = 15353;
+
+/// Two networks publishing the same suffix and holding the same name
+/// at different addresses, with one interface served: the answer comes
+/// from the network that claimed that interface and from no other.
+///
+/// This is the one half of the DNS wiring a test here can reach, and
+/// it reaches more than the DHCP equivalent does: the sockets need no
+/// privilege beyond the port, and loopback is an interface the build
+/// container has. What it cannot do is serve *two* interfaces, there
+/// being one, so the second network's zone is here as the answer that
+/// must not come back.
+///
+/// Nothing in this process binds a listening socket: the daemon binds
+/// the UDP socket and the TCP listener, and the query below is a
+/// connection out. See [`stale_socket`] for why that distinction
+/// matters in a suite that spawns children.
+#[test]
+fn serves_dns_for_the_network_that_claimed_the_interface() {
+    let directory = Directory::new("dnsserve");
+    let socket = directory.socket();
+    let socket_text = socket.to_str().expect("a utf-8 path");
+
+    // Configured through the client an operator would use, against a
+    // daemon serving no DNS yet: the zones have to exist before the
+    // catalog is built, which is what the restart below is for.
+    let mut configuring = Daemon::start(&directory);
+    for (network, address) in [("alpha", "10.0.0.11"), ("beta", "10.0.0.12")] {
+        for arguments in [
+            vec!["create-network", "--socket", socket_text, network],
+            vec![
+                "create-zone",
+                "--socket",
+                socket_text,
+                network,
+                "lan",
+                "600",
+            ],
+            vec![
+                "create-static-record",
+                "--socket",
+                socket_text,
+                network,
+                "printer.lan",
+                "a",
+                address,
+            ],
+        ] {
+            let (status, _, err) = run(&arguments);
+            assert!(status.success(), "{arguments:?}: {err}");
+        }
+    }
+    // Loopback, which is the one interface the build container has,
+    // claimed by alpha alone.
+    let (status, _, err) = run(&[
+        "attach-interface",
+        "--socket",
+        socket_text,
+        "alpha",
+        "root",
+        "lo",
+    ]);
+    assert!(status.success(), "{err}");
+    assert!(
+        configuring.terminate().success(),
+        "{}",
+        configuring.stderr()
+    );
+
+    let port = DNS_PORT.to_string();
+    let mut daemon = Daemon::spawn_with(
+        &directory,
+        "dns",
+        &directory.store(),
+        &socket,
+        &["--dns-interface", "lo", "--dns-port", &port],
+    );
+    daemon.wait_until_serving();
+    wait_until_answering(&socket);
+
+    // The startup line, which is the whole of where an answer comes
+    // from made visible.
+    let said = daemon.stderr();
+    for wanted in [
+        "serving DNS on lo",
+        "namespace root",
+        "network alpha",
+        "address 127.0.0.1/8",
+        "zones [lan]",
+        "0 upstream resolvers",
+        "client names refused",
+        "udp and tcp on port 15353",
+    ] {
+        assert!(said.contains(wanted), "{wanted:?} missing from:\n{said}");
+    }
+
+    // One query, over TCP, which is the transport this commit adds and
+    // the first listening TCP socket in this tree.
+    let reply = query_over_tcp(DNS_PORT, "printer.lan");
+
+    // The `aa` bit, read out of the flags word rather than taken from
+    // a library's rendering of it.
+    assert_eq!(reply[2] & 0x04, 0x04, "the answer is authoritative");
+    assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 1, "one answer");
+    assert!(
+        reply.ends_with(&[10, 0, 0, 11]),
+        "alpha's address, not beta's: {reply:?}"
+    );
+    assert!(
+        !reply.windows(4).any(|window| window == [10, 0, 0, 12]),
+        "beta's address is nowhere in alpha's answer: {reply:?}"
+    );
+
+    // And the counters moved, read from the running daemon through the
+    // same client. The wrong-network counter cannot move in a correct
+    // system, which is what makes one non-zero reading unambiguous.
+    let (status, out, err) = run(&["diagnostics", "--socket", socket_text]);
+    assert!(status.success(), "{err}");
+    assert!(
+        out.contains("dns_queries_answered_authoritatively: 1"),
+        "{out}"
+    );
+    assert!(out.contains("dns_queries_forwarded: 0"), "{out}");
+    assert!(out.contains("dns_cross_network_answers: 0"), "{out}");
+
+    assert!(daemon.terminate().success(), "{}", daemon.stderr());
+}
+
+/// Ask `port` for `name`'s address over TCP, and give back the reply
+/// message without its length prefix.
+///
+/// Built by hand rather than with a resolver crate: the daemon's
+/// dependencies are not this suite's to grow, and a query is a header,
+/// a name and four octets.
+fn query_over_tcp(port: u16, name: &str) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut message = vec![
+        // A fixed identifier, asserted on the way back.
+        0x4e, 0x2a, // Recursion desired, which a client sets and this
+        // daemon answers either way.
+        0x01, 0x00, // One question, and nothing else.
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label in name.split('.') {
+        message.push(u8::try_from(label.len()).expect("a label of fewer than 256 octets"));
+        message.extend_from_slice(label.as_bytes());
+    }
+    // The root label, then A and IN.
+    message.extend_from_slice(&[0, 0, 1, 0, 1]);
+
+    let mut framed = u16::try_from(message.len())
+        .expect("a query shorter than a TCP frame")
+        .to_be_bytes()
+        .to_vec();
+    framed.extend_from_slice(&message);
+
+    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .expect("the daemon's TCP listener");
+    stream
+        .set_read_timeout(Some(BOUND))
+        .expect("a bound on the read");
+    stream.write_all(&framed).expect("the query to be written");
+
+    let mut length = [0_u8; 2];
+    stream
+        .read_exact(&mut length)
+        .expect("the reply's length prefix");
+    let mut reply = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut reply).expect("the reply itself");
+
+    assert_eq!(
+        &reply[..2],
+        &[0x4e, 0x2a],
+        "the reply carries the query's own identifier"
+    );
+
+    reply
 }
