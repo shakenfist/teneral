@@ -112,6 +112,13 @@ pub use upstream::{SingleLabelZoneHandler, forwarder_for};
 /// end up declaring a different version of it.
 pub use hickory_server;
 
+/// The attribute `hickory_server`'s traits are declared with,
+/// re-exported for the same reason the library itself is: a consumer
+/// implementing one of them -- a request handler that counts what the
+/// catalog answered, say -- has to write it with the same macro, and
+/// that is the shape of the trait rather than a choice.
+pub use async_trait;
+
 #[cfg(test)]
 mod behaviour;
 #[cfg(test)]

@@ -2,8 +2,8 @@
 
 **This describes the intended shape of the system. The binding
 store at the middle of it, the control plane over it, and two
-front-ends -- DHCPv4, on a socket per interface, and DNS, which the
-daemon does not yet open a socket for -- are built; the remaining
+front-ends -- DHCPv4 on a socket per interface, and DNS on a UDP
+socket and a TCP listener per interface -- are built; the remaining
 front-ends and the namespace datapath are not yet.** The plan
 that builds the rest, and the research spikes that gate it, are in
 [docs/plans/PLAN-teneral-implementation.md](docs/plans/PLAN-teneral-implementation.md).
@@ -84,10 +84,21 @@ forward address queries for a network's own names -- a record an
 operator wrote, a binding's host name, and the name a client asked to
 be called -- with an authoritative NXDOMAIN for a name inside a zone
 that nothing holds and an empty answer with the zone's SOA for a type
-a held name does not carry. It forwards nothing yet, serves no PTR,
-and the daemon does not yet open a socket for it; it depends on the
-store and not on the control plane. TFTP and the metadata service are
-not built.
+a held name does not carry. It forwards what no zone of the network
+covers to that network's own upstream resolvers, refuses the rest
+where a network has none, and answers PTR for the arrival interface's
+own prefix without ever forwarding one. It depends on the store and
+not on the control plane. TFTP and the metadata service are not built.
+
+The daemon opens that front-end's sockets: one UDP socket and one TCP
+listener per interface an operator named, bound to that interface's
+own address and handed to the server already bound, which is the seam
+the namespace datapath needs -- a socket created inside a namespace
+and given to a runtime outside it. Serving DNS alone needs
+`CAP_NET_BIND_SERVICE` and nothing else, which is strictly less than
+the DHCPv4 front-end needs, there being no socket below the IP layer
+here. The DNS counters on the diagnostics are the daemon's, because
+the front-end does not depend on the control plane that reports them.
 
 **The datapaths** are how a request reaches a front-end. There is
 one design, with a variation: a socket per interface, created
@@ -123,8 +134,10 @@ diagnostics, and the operator's own operations -- tokens and minting
 an epoch. It does not serve content blobs, which the store does not
 hold, nor the forward and reverse records a binding or a lease
 projects, which are computed per query and so have nothing to write
-and no event of their own. It listens on no TCP port. The `teneral`
-binary is a thin daemon around it.
+and no event of their own. Its own listener is a Unix socket and it
+listens on no TCP port -- the daemon does, where it was asked to serve
+DNS, and that listener belongs to the front-end rather than to this
+layer. The `teneral` binary is a thin daemon around it.
 See [docs/control-api.md](docs/control-api.md).
 
 No front-end serves a browser from this repository. This repository

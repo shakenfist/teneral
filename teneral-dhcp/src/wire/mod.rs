@@ -77,7 +77,7 @@ mod malformed;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use answer::{Answer, AnswerKind, ClientName, LeaseSeconds, ServerFacts};
+pub use answer::{Answer, AnswerKind, ClientName, DomainName, LeaseSeconds, ServerFacts};
 pub use error::{Error, Result};
 pub use request::{OptionNotUnderstood, Request, RequestKind, parse};
 

@@ -65,6 +65,7 @@ resolver = "3"
 [workspace.dependencies]
 teneral-api = { path = "teneral-api" }
 teneral-dhcp = { path = "teneral-dhcp" }
+teneral-dns = { path = "teneral-dns" }
 teneral-store = { path = "teneral-store" }
 
 [workspace.lints.clippy]

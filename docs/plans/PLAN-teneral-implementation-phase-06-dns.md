@@ -1591,3 +1591,76 @@ a build at schema 9 wrote them, which stopped being
 as a build at 11 does, and its assertions say that this migration
 rewrites no event state -- which is the thing that test exists to
 check.
+
+**2026-11-30, AEDT. Step 6g: the daemon serves DNS, and the first
+TCP listener in this tree is open.** `--dns-interface` and
+`--dns-port`, one `Server` per served network because a catalog is
+per network and `Server::new` takes exactly one handler, UDP and TCP
+both bound by our own code on the interface's own address and handed
+over already bound. 499 tests pass, up from 466.
+
+The interface-to-network judgement follows phase 5's shape rather
+than reinventing it: `claimed_by()` returns `Claim::By(&str)` or
+`Claim::Unclaimed`, and the approved network name exists only inside
+the first variant, so a caller cannot build a catalog or a startup
+line from a name the judgement did not approve. No boolean anywhere.
+The startup line is asserted element by element out of a real
+daemon's stderr, and the same test puts one query over TCP and reads
+the `aa` bit out of the flags word.
+
+The socket hand-off was chosen for the phase that comes after this
+one, and the step said so: a namespace datapath changes only
+`bind_udp` and `bind_tcp`, because a bare `bind` is a per-thread
+syscall that `setns` can wrap, where an async bind inside the runtime
+could not be.
+
+All four diagnostics counters move, and the step checked them by
+mutation rather than by reading them once -- dropping an increment
+failed the test, and forcing the wrong-network predicate false made
+the daemon report a cross-network answer. One honesty point came out
+of that and is now in the schema and on the reference page: the DNS
+wrong-network counter records a **detection** and not a refusal,
+because hickory has already written the reply by the time it is
+counted. That is weaker than the DHCP counter it is named after, and
+tolerable only because decision 4's structure is the actual
+prevention -- a catalog per network, picked by the socket -- with the
+counter as the belt-and-braces reading that should never move.
+
+The subscriber is sixty hand-written lines rather than
+`tracing-subscriber`, on the grounds that a formatting, filtering and
+span stack is a dependency `cargo deny` could not be given a reason
+for when the whole requirement is one line on a failure. Accepted,
+and the comment says it is deliberately minimal.
+
+**This session added a provenance row the step should have.** Option
+15 in an OFFER or an ACK is covered by the measured
+`dns-domain-name-option-position`, but option 15 in an answer to an
+INFORM is a *seventh* option where
+`dhcp-inform-answered-without-a-lease` measured six, and it shipped
+with the documentation calling it "teneral's own reading rather than a
+measured one" and no row at all. `AGENTS.md` is explicit that a wire
+behaviour with no row is not shipped, and that includes an ordering
+that merely seems incidental. The row is now
+`dhcp-inform-answered-with-the-derived-configuration`, cited to RFC
+2131 section 4.3.5 -- which has a server answer an INFORM with the
+client's configuration parameters and does not enumerate which, so
+the set is the server's to choose -- and it states plainly that the
+seventh option claims nothing about the reference, which was never
+measured answering an INFORM with a domain configured. The
+preamble's count of RFC-cited rows went from five to six with it.
+
+One gap is real and is in *Future work*: a DNS socket that dies does
+not stop the daemon, where a DHCP socket that dies does. A daemon
+whose DNS server is dead keeps handing out leases naming itself as
+the resolver, which is the configuration this phase exists to make
+honest, broken again and quietly. hickory reports a dead socket only
+to whoever awaits the server, so the fix is a task and a cancellation
+handle per network -- which the namespace phase needs anyway. The
+diagnostics counters are the field signal until then.
+
+For 6i: `docs/api-design.md:985` says "no TCP port in the daemon"
+inside a preserved quotation of the 2026-11-25 transport
+recommendation. It is accurate about the control plane's own
+listener and it is a historical record, so item 32's grep should
+leave it alone rather than rewrite a quotation to match a later
+fact.

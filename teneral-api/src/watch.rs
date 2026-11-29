@@ -1499,11 +1499,13 @@ mod tests {
         let store = directory.store().await;
         let views = Views::new(4);
         let caller = Authenticated::OwningPeer(0);
+        let counters = crate::counters::DnsCounters::new();
         let context = Context {
             store: &*store,
             tokens: &*store,
             caller: &caller,
             views: &views,
+            dns: &counters,
         };
 
         let (mut client, mut server) = UnixStream::pair().expect("a socket pair for a test");

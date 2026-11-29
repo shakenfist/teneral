@@ -1348,6 +1348,21 @@ chosen to defer to here, so that we do not forget them.
   to carry a framework is a packaging decision and belongs with the
   rest of the deployment, so the packaging phase should make it.
 
+* **A DNS socket that dies does not stop the daemon, where a DHCP
+  one does.** A DHCP socket failing is fatal and says so. A DNS
+  socket failing is reported only when the daemon stops, through the
+  error from the graceful shutdown, so a daemon whose DNS server has
+  died keeps running and keeps handing out leases that name it as the
+  resolver -- which is the configuration this phase existed to make
+  honest, broken again and silently. hickory reports a dead socket
+  only to whoever awaits the server, so detecting it needs a task and
+  a cancellation handle per served network, which is more than the
+  phase that introduced the socket should bolt on at the end. What
+  partly covers it meanwhile is the diagnostics: a daemon that has
+  stopped answering stops moving `dns_queries_answered_
+  authoritatively`, so the counter is the field signal until the
+  watch exists. Worth fixing in the phase that adds the namespace
+  datapath, which has to hold a handle per network anyway.
 * **A refusal carries no Extended DNS Error, so it is not
   diagnosable.** A network with no upstream resolver answers REFUSED
   for a name outside its zones, which is what the reference

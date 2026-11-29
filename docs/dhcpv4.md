@@ -132,7 +132,8 @@ see below.
 
 An answer to a client that asked for nothing carries nine options in
 this order, which is what the reference implementation was measured
-sending (`dhcp-unasked-option-set`). Each comes from the only honest
+sending (`dhcp-unasked-option-set`), and a tenth where the client's
+network publishes exactly one zone. Each comes from the only honest
 source, and none from configuration the front-end keeps.
 
 | Option | Source |
@@ -146,11 +147,18 @@ source, and none from configuration the front-end keeps.
 | 28 broadcast address | That address and mask. |
 | 3 router | The interface's own address. |
 | 6 name server | The interface's own address. |
+| 15 domain name | The suffix of the one zone the network publishes, where it publishes exactly one. |
 
-An acknowledgement carries a tenth where the client asked to be called
-something and the name was its to have: option 12, its own name back,
-after the nine. See [the name a client asks to be
-called](#the-name-a-client-asks-to-be-called).
+Option 15 comes tenth, immediately after option 6, which is where the
+reference implementation was measured putting it
+(`dns-domain-name-option-position`). See [the domain
+name](#the-domain-name) for when it is sent and when it is not.
+
+An acknowledgement carries a further option where the client asked to
+be called something and the name was its to have: option 12, its own
+name back, last of the lot -- eleventh in an answer that also carries a
+domain, which is where the same row measured it. See [the name a
+client asks to be called](#the-name-a-client-asks-to-be-called).
 
 Router and name server default to the server's own address because
 that is what the reference implementation does when nothing else is
@@ -163,7 +171,20 @@ each renewal (`dhcp-renewal-lowers-t1-and-t2`); the mechanism was not
 established, and teneral does not reproduce it.
 
 An INFORM is answered with six: 53, 54, 1, 28, 3 and 6, with no lease
-time and no times (`dhcp-inform-answered-without-a-lease`). A NAK
+time and no times (`dhcp-inform-answered-without-a-lease`) -- and
+option 15 after the sixth where there is one to send
+(`dhcp-inform-answered-with-the-derived-configuration`). RFC 2131
+section 4.3.5 has a server answer an INFORM with the client's
+configuration parameters and does not enumerate which, so the set is
+the server's to choose; the six are what the reference implementation
+was measured sending with no domain configured, and the seventh is
+teneral's own and claims nothing about the reference, which was never
+measured answering an INFORM with a domain set. The argument for it is
+that an INFORM asks for exactly the configuration an answer derives,
+and the suffix is derived the same way as the mask and the router it
+already carries, so telling a client that asked for its configuration
+everything except its domain would be answering one client differently
+from another for no reason either could see. A NAK
 carries the message type and the server identifier and nothing else,
 because a refusal that carried a mask and a router would be describing
 a network the client is being told it is not on.
@@ -192,10 +213,52 @@ requirement, and `dhcp-reply-padded-to-bootp-minimum`, which is what
 the reference implementation was seen to do. They are different claims
 and are kept separate.
 
+### The domain name
+
+A client told it is called `laptop` and nothing else cannot form a
+name anybody can look up. Once a network publishes a zone there is a
+source for the suffix that goes with the label which nobody invented,
+so an answer carries it as option 15.
+
+**Exactly one zone, or no option at all.** A network publishing one
+zone sends that zone's suffix. A network publishing none sends no
+option 15, because there is no suffix to send. A network publishing
+*several* also sends none, and that is a refusal to choose rather than
+an omission: one suffix is all the option can carry, so a server that
+picked one of two would answer differently depending on the order the
+rows came back in -- which is the same ruling an interface holding two
+addresses gets, and for the same reason. Answering inconsistently is
+worse than not answering.
+
+This is deliberately not what the DNS front-end does with several
+zones. There a label is published under every zone the network has,
+because every one of them can be answered; here only one suffix can be
+sent. The two rules differ because the questions do.
+
+**Which it is, is logged once per network at startup**, on the line
+naming the served interface, rather than once per packet: a line per
+answer about a configuration that is not changing would bury the ones
+that are faults. The zones themselves are read per request like
+everything else an answer carries, so a zone created or removed while
+the daemon runs changes the next answer and not the next restart.
+
+A zone's suffix reaches the wire exactly as the store holds it, which
+is lower case and without a trailing dot. The grammar of a suffix is
+the store's rule; what this front-end refuses is only a suffix longer
+than the option's own length octet can describe, and the refusal costs
+the client the option rather than the answer -- the same ruling an
+undecodable option value gets
+(`dhcp-undecodable-option-value-still-answered`). The store will not
+accept a suffix that long in any case.
+
+A refusal carries no option 15, as it carries no mask and no router: a
+NAK that described a domain would be describing a network the client
+is being told it is not on.
+
 ### What is deferred
 
-A router or name server that is not this machine, a domain name, an
-MTU, and any option outside the nine and option 12 are not available. Each would be
+A router or name server that is not this machine, an MTU, and any
+option outside the eleven are not available. Each would be
 a row in a table that does not exist, and its shape should be settled
 by the first consumer that names an option it needs. The master plan's
 *Future work* describes the obvious shape: an option code, a network
@@ -498,7 +561,8 @@ the capabilities are granted in a deployment are not decided here.
 
 At startup the daemon logs one line per served interface, naming the
 network that claimed it, the namespace, the address and prefix it
-derived, the lease time and the port. That line is the whole of where
+derived, the lease time, the domain name its answers will carry -- or
+why they will carry none -- and the port. That line is the whole of where
 an answer's contents come from, made visible, and it is the first
 thing to read when a client got an answer nobody expected.
 

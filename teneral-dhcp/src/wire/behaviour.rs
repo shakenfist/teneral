@@ -17,12 +17,19 @@ use crate::wire::test_support::{
     SERVER_ADDRESS, TRANSACTION, option, option_codes, option_value, options,
 };
 use crate::wire::{
-    Answer, AnswerKind, ClientName, Error, LeaseSeconds, Request, RequestKind, ServerFacts, parse,
+    Answer, AnswerKind, ClientName, DomainName, Error, LeaseSeconds, Request, RequestKind,
+    ServerFacts, parse,
 };
 
 /// The nine options a client that asked for nothing was observed to
 /// receive, in the order it received them.
 const MEASURED_ORDER: [u8; 9] = [53, 54, 51, 58, 59, 1, 28, 3, 6];
+
+/// The suffix of the one zone the network these tests answer for
+/// publishes, as option 15 carries it.
+fn domain() -> DomainName {
+    DomainName::new("n1.lab").expect("a suffix that fits in the option")
+}
 
 /// The interface a request arrived on, as every test here sees it.
 fn server() -> ServerFacts {
@@ -134,14 +141,15 @@ fn a_hardware_address_is_read_to_the_length_the_client_declared() {
 
 #[test]
 fn an_offer_carries_the_nine_options_in_the_order_they_were_measured() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
 }
 
 #[test]
 fn an_acknowledgement_carries_the_same_nine_as_an_offer() {
-    let frame = Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame =
+        Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None, None).encode();
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
     assert_eq!(
@@ -149,6 +157,112 @@ fn an_acknowledgement_carries_the_same_nine_as_an_offer() {
         Some(vec![5]),
         "an acknowledgement is message type 5"
     );
+}
+
+#[test]
+fn an_offer_carries_the_domain_name_tenth_immediately_after_the_nameserver() {
+    // The position is measured and not chosen: option 15 comes tenth,
+    // immediately after option 6, which makes the measured nine ten
+    // where a domain exists (`dns-domain-name-option-position`). The
+    // order is read out of the encoded bytes rather than from the
+    // builder's inputs, because the bytes are what a client reads.
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        Some(domain()),
+    )
+    .encode();
+
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.push(15);
+    assert_eq!(option_codes(&frame), expected);
+    assert_eq!(option_value(&frame, 15), Some(b"n1.lab".to_vec()));
+
+    // The list above is read by walking the option records in the
+    // order the bytes carry them, so option 15 following option 6 in
+    // it *is* the adjacency: there is no record between them.
+    assert_eq!(
+        expected.windows(2).find(|pair| pair[0] == 6),
+        Some([6, 15].as_slice())
+    );
+}
+
+#[test]
+fn an_acknowledgement_carries_the_domain_tenth_and_the_clients_name_eleventh() {
+    // Both, in the order the reference implementation was measured
+    // emitting them: option 15 after option 6, and option 12 after
+    // option 15 (`dns-domain-name-option-position`). An answer that
+    // put the client's own name before the domain would be eleven
+    // options in a different order from the one that was measured.
+    let name = ClientName::new("kettle").expect("a label");
+    let frame = Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        Some(domain()),
+        Some(name),
+    )
+    .encode();
+
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.push(15);
+    expected.push(12);
+    assert_eq!(option_codes(&frame), expected);
+    assert_eq!(option_value(&frame, 15), Some(b"n1.lab".to_vec()));
+    assert_eq!(option_value(&frame, 12), Some(b"kettle".to_vec()));
+}
+
+#[test]
+fn a_network_with_no_single_zone_carries_no_domain_name_at_all() {
+    // Nothing where the network publishes no zone, and nothing where
+    // it publishes several -- which this layer sees as the same thing,
+    // the judgement that one suffix is all an answer can carry being
+    // made above it. What matters here is that the absence is the
+    // measured nine rather than an empty option 15, which a client
+    // would read as a domain of no length.
+    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+
+    assert_eq!(option_codes(&offer), MEASURED_ORDER.to_vec());
+    assert_eq!(option_value(&offer, 15), None);
+}
+
+#[test]
+fn an_answer_to_an_inform_carries_the_domain_after_the_nameserver_too() {
+    // Teneral's own reading rather than a measured one: an INFORM asks
+    // for exactly the configuration an answer derives, and the suffix
+    // is derived the same way as the mask and the router it already
+    // carries. The position is the measured one.
+    let frame = Answer::inform(&inform(), server(), Some(domain())).encode();
+
+    assert_eq!(option_codes(&frame), vec![53, 54, 1, 28, 3, 6, 15]);
+    assert_eq!(option_value(&frame, 15), Some(b"n1.lab".to_vec()));
+}
+
+#[test]
+fn a_refusal_carries_no_domain_name_however_the_network_is_configured() {
+    // A refusal takes no suffix at all, which is the constructor
+    // saying what the bytes say: an answer that described a domain
+    // while refusing the client an address would be describing a
+    // network the client is being told it is not on.
+    let frame = Answer::refuse(&discover(), server()).encode();
+
+    assert_eq!(option_codes(&frame), vec![53, 54]);
+    assert_eq!(option_value(&frame, 15), None);
+}
+
+#[test]
+fn a_suffix_the_options_length_octet_could_not_describe_is_not_sent() {
+    // The width of the field, which is this layer's to refuse: what a
+    // zone may be called is the store's rule, and this is the bound a
+    // length octet can carry. Nothing rather than an error, because a
+    // suffix that will not fit costs the client the option and not the
+    // answer.
+    assert_eq!(DomainName::new(""), None);
+    assert!(DomainName::new(&"a".repeat(255)).is_some());
+    assert_eq!(DomainName::new(&"a".repeat(256)), None);
 }
 
 /// The octets RFC 1542 section 2.1 requires a BOOTP message to fill.
@@ -204,7 +318,7 @@ fn the_minimum_is_a_floor_and_never_a_ceiling() {
     // the property that makes an overrun safe: the message is as long
     // as its own content or the minimum, whichever is more, and every
     // option record survives.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
     let content = terminator(&frame) + 1;
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
@@ -222,7 +336,7 @@ fn the_minimum_is_a_floor_and_never_a_ceiling() {
 
 #[test]
 fn the_padding_is_zero_octets_after_the_end_option_and_not_before_it() {
-    let frame = Answer::inform(&inform(), server()).encode();
+    let frame = Answer::inform(&inform(), server(), None).encode();
     let at = terminator(&frame);
 
     assert_eq!(frame.len(), BOOTP_MINIMUM);
@@ -266,7 +380,7 @@ fn an_answer_to_an_inform_carries_the_configuration_and_no_lease() {
     datagram.options = options(&[option(53, &[INFORM])]);
     let request = parse(&datagram.bytes()).expect("an INFORM parses");
 
-    let frame = Answer::inform(&request, server()).encode();
+    let frame = Answer::inform(&request, server(), None).encode();
 
     assert_eq!(option_codes(&frame), vec![53, 54, 1, 28, 3, 6]);
     assert_eq!(
@@ -278,7 +392,7 @@ fn an_answer_to_an_inform_carries_the_configuration_and_no_lease() {
 
 #[test]
 fn the_renewal_and_rebinding_times_are_half_and_seven_eighths_of_the_lease() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
 
     assert_eq!(
         option_value(&frame, 51),
@@ -313,7 +427,7 @@ fn the_derived_times_are_computed_rather_than_truncated_to_a_divisible_lease() {
 fn the_server_identifier_the_router_and_the_nameserver_are_all_the_arrival_interface() {
     // Measured: a client that asked for nothing received the server's
     // own address as its router and its nameserver.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
     let own = SERVER_ADDRESS.octets().to_vec();
 
     assert_eq!(option_value(&frame, 54), Some(own.clone()));
@@ -346,7 +460,7 @@ fn the_mask_and_the_broadcast_address_come_from_the_prefix() {
             "the broadcast address of a /{prefix_length}"
         );
 
-        let frame = Answer::offer(&discover(), facts, OFFERED_ADDRESS, lease()).encode();
+        let frame = Answer::offer(&discover(), facts, OFFERED_ADDRESS, lease(), None).encode();
         assert_eq!(option_value(&frame, 1), Some(netmask.to_vec()));
         assert_eq!(option_value(&frame, 28), Some(broadcast.to_vec()));
     }
@@ -359,7 +473,7 @@ fn an_answer_echoes_the_transaction_and_the_client_it_answers() {
     datagram.relay_address = Ipv4Addr::new(10, 0, 0, 254);
     let request = parse(&datagram.bytes()).expect("a DISCOVER parses");
 
-    let answer = Answer::offer(&request, server(), OFFERED_ADDRESS, lease());
+    let answer = Answer::offer(&request, server(), OFFERED_ADDRESS, lease(), None);
     let frame = answer.encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
@@ -379,7 +493,7 @@ fn an_answer_echoes_the_transaction_and_the_client_it_answers() {
 
 #[test]
 fn a_cleared_broadcast_flag_is_carried_back_cleared() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
     assert!(!decoded.flags().broadcast());
@@ -390,7 +504,7 @@ fn an_offer_this_crate_built_decodes_as_the_message_it_describes() {
     // The encoder here is this project's own, so a decoder written
     // elsewhere reading it back is the only cross-check available
     // short of the lab.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
     assert_eq!(decoded.opcode(), dhcproto::v4::Opcode::BootReply);
@@ -427,7 +541,7 @@ fn an_answer_keeps_chaddr_inside_its_field_whatever_the_length_was() {
         datagram.chaddr = (1..=hlen).collect();
         let request = parse(&datagram.bytes()).expect("a DISCOVER parses");
 
-        let frame = Answer::offer(&request, server(), OFFERED_ADDRESS, lease()).encode();
+        let frame = Answer::offer(&request, server(), OFFERED_ADDRESS, lease(), None).encode();
 
         assert_eq!(
             option_codes(&frame),
@@ -530,6 +644,7 @@ fn an_acknowledgement_echoes_a_clients_name_tenth_and_an_offer_echoes_none() {
         server(),
         OFFERED_ADDRESS,
         lease(),
+        None,
         Some(name.clone()),
     )
     .encode();
@@ -553,14 +668,15 @@ fn an_acknowledgement_echoes_a_clients_name_tenth_and_an_offer_echoes_none() {
 
     // An offer carries none, however the client asked, which is the
     // other half of the measured row.
-    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
     assert_eq!(option_codes(&offer), MEASURED_ORDER.to_vec());
     assert_eq!(option_value(&offer, 12), None);
 
     // And an acknowledgement with no name is the nine, which is what
     // a client that asked for nothing -- or asked and did not get it
     // -- receives.
-    let plain = Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let plain =
+        Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None, None).encode();
     assert_eq!(option_codes(&plain), MEASURED_ORDER.to_vec());
     assert_eq!(option_value(&plain, 12), None);
 }

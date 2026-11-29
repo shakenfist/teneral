@@ -34,6 +34,14 @@ teneral-api = { workspace = true }
 # judgement about what a client is told is made inside it.
 teneral-dhcp = { workspace = true }
 
+# The DNS front-end: the zone handlers, the forwarder and the catalog
+# that routes a query name to one of them. The daemon binds a UDP and a
+# TCP socket per interface an operator named and hands both to the
+# server this crate re-exports, with a catalog built for the network
+# that claimed the interface; every judgement about what a name
+# resolves to is made inside it.
+teneral-dns = { workspace = true }
+
 # The store the daemon opens. The daemon names it directly, rather
 # than reaching it through the control plane, because opening it with
 # the operator's retention is the one thing that happens before any
@@ -81,6 +89,16 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 #                      the store is dropped rather than being
 #                      cancelled with the runtime.
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "signal", "macros", "time", "sync"] }
+
+# The far end of the DNS front-end's structured events, which are
+# `tracing` events because that is what `hickory-server` itself uses --
+# so one subscriber sees both halves of a failure. `std` is the feature
+# that brings `set_global_default`, which is the whole of what the
+# daemon does with this crate: `events.rs` installs a subscriber that
+# writes one line per event to standard error, deliberately minimal
+# because choosing a logging framework belongs with packaging the
+# daemon rather than with making an event visible.
+tracing = { version = "0.1.41", default-features = false, features = ["std"] }
 
 # Only the differential rig reads these. `toml` is the format cargo
 # itself reads, which is the reason a case's metadata is written in

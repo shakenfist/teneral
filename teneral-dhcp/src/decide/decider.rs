@@ -68,11 +68,14 @@ use teneral_store::{
 };
 
 use crate::decide::ACTOR;
+use crate::decide::domain::domain_choice;
 use crate::decide::egress::{Egress, Reply};
 use crate::decide::error::{Error, Result};
 use crate::decide::identity;
 use crate::decide::outcome::{Decided, Note, Outcome, Silence};
-use crate::wire::{Answer, ClientName, LeaseSeconds, Request, RequestKind, ServerFacts};
+use crate::wire::{
+    Answer, ClientName, DomainName, LeaseSeconds, Request, RequestKind, ServerFacts,
+};
 
 /// How many relays the log suppression remembers.
 ///
@@ -105,13 +108,16 @@ pub struct Arrival<'a> {
     pub server: ServerFacts,
 }
 
-/// An address a network is about to give a client, for how long, and
-/// what the client asked to be called.
+/// An address a network is about to give a client, for how long, what
+/// the client asked to be called and what domain it is in.
 ///
 /// The first two travel together because neither is an answer without
 /// the other: a lease written for one duration and announced with
 /// another is the silently wrong answer this project exists to
-/// prevent.
+/// prevent. The other two are here because they are the rest of what
+/// an answer about this address carries, and passing them beside it
+/// made a function of eight parameters whose grouping a reader had to
+/// reconstruct.
 struct Grant {
     /// The address to write the lease against and to answer with.
     address: Ipv4Addr,
@@ -126,6 +132,9 @@ struct Grant {
     /// to be told only where this network answers with it for the
     /// address being granted.
     name: Option<String>,
+    /// The suffix of the one zone this network publishes, where it
+    /// publishes exactly one, which is option 15.
+    domain: Option<DomainName>,
 }
 
 /// The front-end's decisions, over one store.
@@ -257,7 +266,19 @@ impl<E: Egress> Decider<E> {
             // No lease, no lease time and no address: the client has
             // one already and asked for the rest of the configuration.
             RequestKind::Inform => {
-                self.send(arrival, request, &Answer::inform(request, arrival.server))?
+                let view = self.store.read().await?;
+                // Read per request like every other option, and
+                // decided by `domain_choice`, which carries the
+                // suffix rather than a yes so that nothing can send
+                // one it did not approve.
+                let domain = domain_choice(&view.zones(network).await?).domain();
+                drop(view);
+
+                self.send(
+                    arrival,
+                    request,
+                    &Answer::inform(request, arrival.server, domain),
+                )?
             }
         };
 
@@ -277,6 +298,7 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
+        let domain = domain_choice(&view.zones(network).await?).domain();
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
@@ -351,7 +373,7 @@ impl<E: Egress> Decider<E> {
         self.send(
             arrival,
             request,
-            &Answer::offer(request, arrival.server, offered, lease),
+            &Answer::offer(request, arrival.server, offered, lease, domain),
         )
     }
 
@@ -388,6 +410,7 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
+        let domain = domain_choice(&view.zones(network).await?).domain();
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
@@ -429,6 +452,7 @@ impl<E: Egress> Decider<E> {
                 address: wanted,
                 lease,
                 name: asked_to_be_called(request, network, accepts_names, notes),
+                domain,
             },
             notes,
         )
@@ -456,6 +480,7 @@ impl<E: Egress> Decider<E> {
             address,
             lease,
             name,
+            domain,
         } = grant;
 
         match self
@@ -478,7 +503,7 @@ impl<E: Egress> Decider<E> {
                 self.send(
                     arrival,
                     request,
-                    &Answer::acknowledge(request, arrival.server, address, lease, echoed),
+                    &Answer::acknowledge(request, arrival.server, address, lease, domain, echoed),
                 )
             }
             // Another client holds it in this network. The client is
@@ -534,6 +559,7 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
+        let domain = domain_choice(&view.zones(network).await?).domain();
         drop(view);
 
         let asked = asked_to_be_called(request, network, accepts_names, notes);
@@ -564,7 +590,7 @@ impl<E: Egress> Decider<E> {
                 self.send(
                     arrival,
                     request,
-                    &Answer::acknowledge(request, arrival.server, address, lease, echoed),
+                    &Answer::acknowledge(request, arrival.server, address, lease, domain, echoed),
                 )
             }
             // The two refusals an identity can decide: no live lease,
@@ -600,6 +626,7 @@ impl<E: Egress> Decider<E> {
                                 address,
                                 lease,
                                 name: asked,
+                                domain,
                             },
                             notes,
                         )

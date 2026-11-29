@@ -119,6 +119,27 @@ pub struct ServeArgs {
     #[arg(long, value_name = "PORT", default_value_t = 67,
           value_parser = clap::value_parser!(u16).range(1..))]
     pub dhcp_port: u16,
+
+    /// An interface to serve DNS on, repeatable. It must already be
+    /// attached to a network -- under the namespace `root`, which is
+    /// where an interface in no namespace of its own is attached --
+    /// and a name no network has claimed is a refusal to start. With
+    /// no interface named, this daemon serves no DNS and binds no
+    /// port. Serving one needs CAP_NET_BIND_SERVICE for the port and
+    /// nothing else: there is no socket below the IP layer here, so
+    /// this is less than serving DHCP needs.
+    #[arg(long, value_name = "IFNAME")]
+    pub dns_interface: Vec<String>,
+
+    /// The port DNS is served on, for UDP and TCP alike. The
+    /// protocol's is 53 and a client cannot be told to use another, so
+    /// this is here for a test that must not take a well-known port
+    /// rather than as a second place to configure a deployment -- and
+    /// not because the daemon may be unable to bind 53, which is what
+    /// CAP_NET_BIND_SERVICE is for.
+    #[arg(long, value_name = "PORT", default_value_t = 53,
+          value_parser = clap::value_parser!(u16).range(1..))]
+    pub dns_port: u16,
 }
 
 /// What every client subcommand shares.

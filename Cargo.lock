@@ -1398,9 +1398,11 @@ dependencies = [
  "serde",
  "teneral-api",
  "teneral-dhcp",
+ "teneral-dns",
  "teneral-store",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ use teneral_store::{BindingStore, SelectorKind};
 use crate::decide::outcome::{Note, Outcome, Silence};
 use crate::decide::test_support::{
     ALPHA, ALPHA_IF, BETA, BETA_IF, DEFAULT_LEASE, Lab, POOL_FIRST, SERVER_ADDRESS, UNNAMESPACED,
+    operator,
 };
 use crate::wire::test_support::{Datagram, option, options};
 use crate::wire::{AnswerKind, Request, parse};
@@ -1752,13 +1753,7 @@ async fn a_name_an_operator_configured_is_not_handed_to_a_client_that_asks_for_i
         let selector = teneral_store::Selector::new(SelectorKind::Mac, "aa:bb:cc:dd:ee:ff")
             .expect("a selector an operator could type");
         lab.store
-            .create_binding(
-                &crate::decide::test_support::operator(),
-                network,
-                &selector,
-                reserved,
-                Some(WANTED_NAME),
-            )
+            .create_binding(&operator(), network, &selector, reserved, Some(WANTED_NAME))
             .await
             .expect("a binding carrying the name");
     }
@@ -1799,4 +1794,191 @@ async fn a_name_an_operator_configured_is_not_handed_to_a_client_that_asks_for_i
             other => panic!("expected one note about the name, got {other:?}"),
         }
     }
+}
+
+/// Option 15, the domain name.
+const DOMAIN_NAME: u8 = 15;
+
+#[tokio::test]
+async fn each_network_answers_with_the_suffix_of_its_own_one_zone() {
+    // Two networks publishing a zone each, with the same addresses and
+    // the same interface address: the only thing that can tell the two
+    // suffixes apart is the interface the request arrived on, which is
+    // the whole property. A judgement that read the zones without
+    // naming the network would answer alpha's clients with beta's
+    // domain, and a client told the wrong domain forms names in
+    // somebody else's zone.
+    let lab = Lab::new("domain-option").await;
+
+    for (network, suffix) in [(ALPHA, "alpha.lan"), (BETA, "beta.lan")] {
+        lab.store
+            .create_zone(&operator(), network, suffix, 600)
+            .await
+            .expect("a zone");
+    }
+
+    for (ifname, suffix) in [(ALPHA_IF, "alpha.lan"), (BETA_IF, "beta.lan")] {
+        lab.sent().clear();
+        lab.decider
+            .answer(&Lab::arrival(ifname), &discover())
+            .await
+            .expect("an offer");
+
+        let offer = lab.sent().only();
+        let mut expected = MEASURED_ORDER.to_vec();
+        expected.push(DOMAIN_NAME);
+        assert_eq!(
+            offer.option_codes(),
+            expected,
+            "option 15 comes tenth, after option 6"
+        );
+        assert_eq!(
+            offer.option(DOMAIN_NAME),
+            Some(suffix.as_bytes().to_vec()),
+            "{ifname} answered with its own network's suffix"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_network_with_no_zone_answers_with_the_measured_nine() {
+    // The state every network is in until an operator creates a zone,
+    // which is also the state the whole of this front-end shipped in
+    // before there were zones: the option set is unchanged, so a
+    // deployment that has not configured DNS sees no difference on the
+    // wire at all.
+    let lab = Lab::new("domain-none").await;
+
+    for ifname in [ALPHA_IF, BETA_IF] {
+        lab.sent().clear();
+        lab.decider
+            .answer(&Lab::arrival(ifname), &discover())
+            .await
+            .expect("an offer");
+
+        let offer = lab.sent().only();
+        assert_eq!(offer.option_codes(), MEASURED_ORDER.to_vec());
+        assert_eq!(offer.option(DOMAIN_NAME), None);
+    }
+}
+
+#[tokio::test]
+async fn a_network_with_two_zones_sends_no_domain_name_rather_than_one_of_them() {
+    // A refusal to choose rather than a choice: one suffix is all an
+    // answer can carry, so picking one of two would make what a client
+    // is told depend on the order the rows came back in. The other
+    // network keeps its single zone's suffix in the same run, which is
+    // what says the refusal is about the network and not about the
+    // code path.
+    let lab = Lab::new("domain-several").await;
+
+    for suffix in ["lan", "guest.lan"] {
+        lab.store
+            .create_zone(&operator(), ALPHA, suffix, 600)
+            .await
+            .expect("a zone");
+    }
+    lab.store
+        .create_zone(&operator(), BETA, "beta.lan", 600)
+        .await
+        .expect("beta's one zone");
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+    let offer = lab.sent().only();
+    assert_eq!(offer.option_codes(), MEASURED_ORDER.to_vec());
+    assert_eq!(offer.option(DOMAIN_NAME), None);
+    lab.sent().clear();
+
+    lab.decider
+        .answer(&Lab::arrival(BETA_IF), &discover())
+        .await
+        .expect("an offer");
+    assert_eq!(
+        lab.sent().only().option(DOMAIN_NAME),
+        Some(b"beta.lan".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn an_acknowledgement_and_an_inform_carry_the_domain_too() {
+    // Every answer that describes a configuration, rather than only an
+    // offer: a client that accepted an offer and a client that asked
+    // for configuration alone are told the same thing about their
+    // domain, and an acknowledgement that dropped it would leave a
+    // client with a domain for the life of the offer and none
+    // afterwards.
+    let lab = Lab::new("domain-ack").await;
+    lab.store
+        .create_zone(&operator(), ALPHA, "alpha.lan", 600)
+        .await
+        .expect("a zone");
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+    let offered = lab.sent().only().offered_address();
+    lab.sent().clear();
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &selecting(SERVER_ADDRESS, offered))
+        .await
+        .expect("an acknowledgement");
+    let acknowledged = lab.sent().only();
+    assert_eq!(acknowledged.message_type(), ACK_TYPE);
+    assert_eq!(
+        acknowledged.option(DOMAIN_NAME),
+        Some(b"alpha.lan".to_vec())
+    );
+    lab.sent().clear();
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &renewing(offered))
+        .await
+        .expect("a renewal");
+    assert_eq!(
+        lab.sent().only().option(DOMAIN_NAME),
+        Some(b"alpha.lan".to_vec())
+    );
+    lab.sent().clear();
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &informing(offered))
+        .await
+        .expect("an answer to an inform");
+    let informed = lab.sent().only();
+    assert_eq!(
+        informed.option_codes(),
+        vec![53, 54, 1, 28, 3, 6, DOMAIN_NAME],
+        "six options and the domain, with no lease time"
+    );
+    assert_eq!(informed.option(DOMAIN_NAME), Some(b"alpha.lan".to_vec()));
+}
+
+#[tokio::test]
+async fn a_refusal_carries_no_domain_name() {
+    // A refusal describes no configuration at all, so it describes no
+    // domain either: a NAK naming a domain would be telling a client
+    // about a network it is being refused on.
+    let lab = Lab::new("domain-nak").await;
+    lab.store
+        .create_zone(&operator(), ALPHA, "alpha.lan", 600)
+        .await
+        .expect("a zone");
+
+    lab.decider
+        .answer(
+            &Lab::arrival(ALPHA_IF),
+            &selecting(SERVER_ADDRESS, Ipv4Addr::new(10, 0, 0, 200)),
+        )
+        .await
+        .expect("a refusal");
+
+    let refusal = lab.sent().only();
+    assert_eq!(refusal.message_type(), NAK_TYPE);
+    assert_eq!(refusal.option_codes(), vec![53, 54]);
+    assert_eq!(refusal.option(DOMAIN_NAME), None);
 }

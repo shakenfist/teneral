@@ -49,6 +49,7 @@ use teneral_store::{
 
 use crate::PROTOCOL_VERSION;
 use crate::authz::Authenticated;
+use crate::counters::DnsCounters;
 use crate::proto::{self, Response, request, response};
 use crate::refusal::{self, Refused};
 use crate::resource;
@@ -95,6 +96,13 @@ pub(crate) struct Context<'a> {
     /// once, which every read here goes through and the diagnostics
     /// report.
     pub views: &'a Views,
+    /// What the DNS front-end has answered, which the diagnostics
+    /// report and nothing in this crate writes.
+    ///
+    /// The front-end is in a crate that does not depend on this one,
+    /// so the daemon creates these and hands the same value to both
+    /// halves; see [`crate::counters`].
+    pub dns: &'a DnsCounters,
 }
 
 impl Context<'_> {
@@ -1223,6 +1231,7 @@ async fn explain(context: &Context<'_>, request: &proto::ExplainRequest) -> Answ
 /// What the daemon says about itself.
 async fn diagnostics(context: &Context<'_>) -> Answered {
     let identity = context.store.identity().await.map_err(refuse)?;
+    let dns = context.dns.read();
 
     Ok(vec![answered(
         &context.position(),
@@ -1236,17 +1245,18 @@ async fn diagnostics(context: &Context<'_>) -> Answered {
             max_live_views: counted(context.views.bound()),
             cross_network_answers: context.store.cross_network_answers(),
 
-            // The DNS counters, which count what a serving daemon has
-            // answered. Nothing moves them yet: there is no DNS
-            // front-end to answer a query, so zero here means nothing
-            // has been served rather than nothing has gone wrong. The
-            // fields are on the wire ahead of the front-end on
-            // purpose, because the alarm they carry is the reason the
-            // library's own metrics feature is not in this tree.
-            dns_queries_answered_authoritatively: 0,
-            dns_queries_forwarded: 0,
-            dns_queries_refused: 0,
-            dns_cross_network_answers: 0,
+            // The DNS counters, read in one call so that a reading
+            // cannot report three of the four. Each counts what a
+            // serving daemon has answered, so zero means nothing has
+            // been served rather than nothing has gone wrong -- a
+            // daemon started with no DNS interface reports zero for
+            // all four. The last is the exception and the alarm: an
+            // answer for a name outside the serving network's own name
+            // space cannot happen in a correct system.
+            dns_queries_answered_authoritatively: dns.answered_authoritatively,
+            dns_queries_forwarded: dns.forwarded,
+            dns_queries_refused: dns.refused,
+            dns_cross_network_answers: dns.from_another_network,
         }),
     )])
 }

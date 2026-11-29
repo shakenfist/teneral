@@ -20,21 +20,33 @@
 //! why [`ServerFacts`] is a parameter of every answer rather than
 //! something this layer holds.
 //!
-//! An acknowledgement carries a tenth option where the client asked
+//! An answer that describes a configuration carries a tenth option
+//! where the network publishes exactly one zone: option 15, that
+//! zone's suffix, immediately after option 6. That position is
+//! measured rather than chosen, and so is the fact that it makes the
+//! nine ten (`dns-domain-name-option-position`). A network publishing
+//! none has no suffix to send, and one publishing several would be
+//! answering out of whichever row came back first -- so both carry no
+//! option 15, which is a refusal to choose rather than a choice. The
+//! decision itself is not made here; this layer is handed the name or
+//! nothing.
+//!
+//! An acknowledgement carries a further option where the client asked
 //! to be called something and the network let it have the name:
-//! option 12, its own name back, after the nine. That is where and
+//! option 12, its own name back, last of the lot. That is where and
 //! when the reference implementation was measured putting it -- in
 //! the acknowledgement and not in the offer
-//! (`dhcp-ack-echoes-the-clients-host-name`) -- and the one
-//! difference is which clients get it. It is echoed only where the
+//! (`dhcp-ack-echoes-the-clients-host-name`), and after option 15
+//! where both are present (`dns-domain-name-option-position`) -- and
+//! the one difference is which clients get it. It is echoed only where the
 //! name was the client's to have, because telling a client it holds a
 //! name that an operator's record or another client's lease holds is
 //! telling it something untrue.
 //!
 //! # What is deliberately not here
 //!
-//! A router or a nameserver that is not this machine, a domain name,
-//! an MTU, or any option outside the nine. Each of those is a row in
+//! A router or a nameserver that is not this machine, an MTU, or any
+//! option outside the eleven. Each of those is a row in
 //! a table that does not exist yet, and the shape of that table
 //! should be settled by the first consumer that names an option it
 //! needs rather than by guessing. Nothing in the encoder below is
@@ -67,6 +79,8 @@ const OPTION_BROADCAST_ADDRESS: u8 = 28;
 const OPTION_ROUTER: u8 = 3;
 /// Option 6, the nameserver.
 const OPTION_DOMAIN_NAME_SERVER: u8 = 6;
+/// Option 15, the domain name a client appends to its own.
+const OPTION_DOMAIN_NAME: u8 = 15;
 /// Option 12, the client's own host name, echoed back.
 const OPTION_HOST_NAME: u8 = 12;
 
@@ -85,9 +99,17 @@ const ADDRESS_BITS: u8 = 32;
 
 /// The options area of the largest answer this layer builds: nine
 /// options, one of them a single octet and the rest four, then a
-/// client's name at its longest, and the terminator. Used to size the
-/// buffer once rather than to bound anything.
-const LARGEST_OPTIONS_BYTES: usize = 3 + 8 * 6 + (2 + LONGEST_CLIENT_NAME) + 1;
+/// domain name and a client's name at their longest, and the
+/// terminator. Used to size the buffer once rather than to bound
+/// anything.
+const LARGEST_OPTIONS_BYTES: usize =
+    3 + 8 * 6 + (2 + LONGEST_DOMAIN_NAME) + (2 + LONGEST_CLIENT_NAME) + 1;
+
+/// The most octets a domain name may occupy in an answer, which is
+/// what the option's own length byte can describe. The store holds a
+/// suffix shorter than this, a name on the wire being at most 253
+/// octets, so nothing configurable reaches it.
+const LONGEST_DOMAIN_NAME: usize = 255;
 
 /// The octets a BOOTP message is padded out to.
 ///
@@ -307,6 +329,55 @@ impl ClientName {
     }
 }
 
+/// The domain name an answer tells a client to append to its own, as
+/// option 15 carries it.
+///
+/// A type rather than a string for the reason [`ClientName`] is one:
+/// the value crosses a field whose length is a single octet, and the
+/// narrowing belongs where the width of the field is known rather than
+/// at whichever call site happened to be holding the text.
+///
+/// What is checked here is only that width. The *grammar* is not this
+/// layer's: a zone's suffix is validated by the store when an operator
+/// writes it, which is the one place in this project that decides what
+/// a zone may be called, and a second copy of that rule here is the
+/// thing most likely to drift.
+///
+/// Nothing rather than a refusal, for the same reason as a client's
+/// name: a suffix that will not fit is a suffix the client is not told
+/// about, and not a reason to leave it without an address. The store
+/// holds a suffix no longer than a name may be on the wire, so this is
+/// a bound nothing configurable reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainName {
+    /// The suffix itself, without a trailing dot.
+    name: String,
+    /// Its length as the option's length byte carries it, computed
+    /// once here so that nothing below does arithmetic on a runtime
+    /// length while building a datagram.
+    length: u8,
+}
+
+impl DomainName {
+    /// The suffix, if it is one an answer can carry.
+    pub fn new(name: &str) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        let length = u8::try_from(name.len()).ok()?;
+
+        Some(DomainName {
+            name: name.to_owned(),
+            length,
+        })
+    }
+
+    /// The suffix as it is sent.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
 /// An answer, and the parameters the bytes are built from.
 ///
 /// Built through the constructors below rather than by setting
@@ -327,19 +398,29 @@ pub struct Answer {
     client_address: Ipv4Addr,
     server: ServerFacts,
     lease: Option<LeaseSeconds>,
+    domain: Option<DomainName>,
     client_name: Option<ClientName>,
 }
 
 impl Answer {
     /// An OFFER: an address a client may have, and the configuration
     /// that comes with it.
+    /// `domain` is the suffix of the one zone the client's network
+    /// publishes, or nothing where it publishes none or several. A
+    /// parameter of every answer that describes a configuration rather
+    /// than something this layer could look up, because which zones a
+    /// network has is store state and this layer holds none.
     pub fn offer(
         request: &Request,
         server: ServerFacts,
         address: Ipv4Addr,
         lease: LeaseSeconds,
+        domain: Option<DomainName>,
     ) -> Self {
-        Answer::echoing(AnswerKind::Offer, request, server, address, Some(lease))
+        Answer {
+            domain,
+            ..Answer::echoing(AnswerKind::Offer, request, server, address, Some(lease))
+        }
     }
 
     /// An ACK: the client has the address, for this long, and is
@@ -358,9 +439,11 @@ impl Answer {
         server: ServerFacts,
         address: Ipv4Addr,
         lease: LeaseSeconds,
+        domain: Option<DomainName>,
         name: Option<ClientName>,
     ) -> Self {
         Answer {
+            domain,
             client_name: name,
             ..Answer::echoing(
                 AnswerKind::Acknowledgement,
@@ -378,14 +461,25 @@ impl Answer {
     /// there is nothing to lease and `yiaddr` stays unspecified. A
     /// lease time here would be a lease on an address this server
     /// never gave out and may not even hold a record of.
-    pub fn inform(request: &Request, server: ServerFacts) -> Self {
-        Answer::echoing(
-            AnswerKind::Acknowledgement,
-            request,
-            server,
-            Ipv4Addr::UNSPECIFIED,
-            None,
-        )
+    /// It carries option 15 like the other two, which is teneral's
+    /// own reading rather than a measured one: an INFORM asks for
+    /// exactly the configuration an answer derives, and the suffix is
+    /// derived the same way as the mask and the router that answer
+    /// already carries. Telling a client that asked for its
+    /// configuration everything except its domain would be answering
+    /// one client differently from another for no reason either could
+    /// see.
+    pub fn inform(request: &Request, server: ServerFacts, domain: Option<DomainName>) -> Self {
+        Answer {
+            domain,
+            ..Answer::echoing(
+                AnswerKind::Acknowledgement,
+                request,
+                server,
+                Ipv4Addr::UNSPECIFIED,
+                None,
+            )
+        }
     }
 
     /// A NAK: whatever the client asked for, it may not have it here.
@@ -425,10 +519,12 @@ impl Answer {
             client_address,
             server,
             lease,
-            // Set by the one constructor that may carry a name. An
-            // offer carries none, which is where the reference
-            // implementation was measured putting it too, and a
-            // refusal describes no configuration at all.
+            // Both set by the constructors that may carry one. A
+            // refusal describes no configuration at all, so it carries
+            // neither; and only an acknowledgement ever carries a
+            // client's name, which is where the reference
+            // implementation was measured putting it too.
+            domain: None,
             client_name: None,
         }
     }
@@ -515,8 +611,9 @@ impl Answer {
         frame.extend_from_slice(&MAGIC_COOKIE);
 
         // The options, in the order they were measured in. Nine for an
-        // answer that carries a lease, ten where it echoes a client's
-        // name, six for an answer to an INFORM and two for a refusal.
+        // answer that carries a lease, one more for each of a domain
+        // and a client's name, six for an answer to an INFORM and two
+        // for a refusal.
         push_byte(&mut frame, OPTION_MESSAGE_TYPE, self.kind.code());
         push_address(&mut frame, OPTION_SERVER_IDENTIFIER, self.server.address());
         if let Some(lease) = self.lease {
@@ -533,12 +630,27 @@ impl Answer {
             );
             push_address(&mut frame, OPTION_ROUTER, self.server.address());
             push_address(&mut frame, OPTION_DOMAIN_NAME_SERVER, self.server.address());
+            // Tenth, immediately after option 6, which is where the
+            // reference implementation was measured putting it. Inside
+            // the refusal's guard because a refusal describes no
+            // configuration, and after the nameserver rather than at
+            // the end because the position is measured and not ours to
+            // choose.
+            if let Some(domain) = &self.domain {
+                push_text(
+                    &mut frame,
+                    OPTION_DOMAIN_NAME,
+                    domain.as_str(),
+                    domain.length,
+                );
+            }
         }
-        // Tenth, after the nine, which is where the reference
-        // implementation was measured putting it. Only an
-        // acknowledgement ever has one to put there.
+        // Last of the lot, which is where the reference implementation
+        // was measured putting it -- eleventh in an answer that also
+        // carries a domain. Only an acknowledgement ever has one to
+        // put there.
         if let Some(name) = &self.client_name {
-            push_name(&mut frame, OPTION_HOST_NAME, name);
+            push_text(&mut frame, OPTION_HOST_NAME, name.as_str(), name.length);
         }
         frame.push(OPTION_END);
 
@@ -604,15 +716,16 @@ fn push_seconds(frame: &mut Vec<u8>, code: u8, value: u32) {
     frame.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Append an option whose value is a client's name.
+/// Append an option whose value is text of a length its own type
+/// already measured.
 ///
-/// The one option here whose length is not a literal, and the length
-/// written is the one [`ClientName`] computed when it was built rather
-/// than a conversion done here. That is the whole reason that type
-/// exists: this function cannot be handed a name whose length an octet
-/// will not describe, so there is no arithmetic to get wrong and
-/// nothing to saturate while a datagram is being assembled.
-fn push_name(frame: &mut Vec<u8>, code: u8, name: &ClientName) {
-    frame.extend_from_slice(&[code, name.length]);
-    frame.extend_from_slice(name.as_str().as_bytes());
+/// The two options here whose length is not a literal, and the length
+/// written is the one [`ClientName`] or [`DomainName`] computed when it
+/// was built rather than a conversion done here. That is the whole
+/// reason those types exist: this function cannot be handed text whose
+/// length an octet will not describe, so there is no arithmetic to get
+/// wrong and nothing to saturate while a datagram is being assembled.
+fn push_text(frame: &mut Vec<u8>, code: u8, text: &str, length: u8) {
+    frame.extend_from_slice(&[code, length]);
+    frame.extend_from_slice(text.as_bytes());
 }

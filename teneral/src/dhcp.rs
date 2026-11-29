@@ -31,7 +31,8 @@
 //!
 //! One line per served interface, naming the network that claimed it,
 //! the namespace it is attached under, the address and prefix derived
-//! from it, and the lease time it will hand out. That is the whole of
+//! from it, the lease time it will hand out and the domain name its
+//! answers will carry -- or why they will carry none. That is the whole of
 //! where an answer's contents come from, made visible, and it is the
 //! first thing to read when a client got an answer nobody expected.
 //!
@@ -48,14 +49,14 @@ use std::sync::Arc;
 use teneral_dhcp::datapath::{
     self, Interfaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
 };
-use teneral_dhcp::decide::{Arrival, Decider};
+use teneral_dhcp::decide::{Arrival, Decider, domain_choice};
 use teneral_dhcp::wire;
 use teneral_store::{BindingStore, SqliteStore};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::cli::ServeArgs;
-use crate::serve::log;
+use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -122,7 +123,7 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
         return Ok(None);
     }
 
-    named_once(&args.dhcp_interface)?;
+    named_once("--dhcp-interface", &args.dhcp_interface)?;
 
     let (stop, _) = watch::channel(false);
     let failed = Arc::new(watch::channel(false).0);
@@ -145,25 +146,6 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
         failed,
         tasks,
     }))
-}
-
-/// Refuse a list that names an interface twice.
-///
-/// Two sockets on one port and one interface is a conflict the kernel
-/// reports as a port already in use, which names neither the flag nor
-/// the interface that caused it. Checked over the whole list before
-/// anything is opened, so that the refusal comes before a socket does.
-fn named_once(interfaces: &[String]) -> Result<(), Failure> {
-    let mut seen: Vec<&str> = Vec::with_capacity(interfaces.len());
-
-    for ifname in interfaces {
-        if seen.contains(&ifname.as_str()) {
-            return Err(format!("--dhcp-interface {ifname} was given more than once").into());
-        }
-        seen.push(ifname);
-    }
-
-    Ok(())
 }
 
 /// Check one interface, open its sockets, and say what it will answer
@@ -203,6 +185,18 @@ async fn open(
                 attachment.network
             )
         })?;
+    // The domain name option, decided here only to be said in the
+    // line below: the answer itself reads the zones again per request,
+    // as it reads everything else per request. Once per network at
+    // startup rather than once per packet, because a line per answer
+    // about a configuration that is not changing would bury the ones
+    // that are faults.
+    let domain = domain_choice(&view.zones(&attachment.network).await.map_err(|error| {
+        format!(
+            "reading the zones of the network {}: {error}",
+            attachment.network
+        )
+    })?);
     drop(view);
 
     // The interface before the sockets, so that an interface nothing
@@ -216,7 +210,7 @@ async fn open(
 
     log(&format!(
         "serving DHCPv4 on {ifname} in the namespace {namespace}: network {}, address {}/{}, \
-         lease {} seconds, port {port}",
+         lease {} seconds, {domain}, port {port}",
         attachment.network,
         facts.address(),
         facts.prefix_length(),

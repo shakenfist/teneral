@@ -10,8 +10,7 @@ binding store; `teneral-api`, the control plane over it, whose
 schema, server and client are what another repository links;
 `teneral-dhcp` and `teneral-dns`, the DHCPv4 and DNS front-ends,
 each of which depends on the store and not on the API; and
-`teneral`, the daemon and its debugging client. The daemon does not
-yet open a DNS socket. See `docs/development.md`,
+`teneral`, the daemon and its debugging client. See `docs/development.md`,
 `docs/binding-store.md` for the store and `docs/control-api.md` for
 the API.
 

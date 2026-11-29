@@ -933,14 +933,21 @@ message Diagnostics {
   uint64 dns_queries_forwarded = 17;
   uint64 dns_queries_refused = 18;
 
-  // The number of answers the DNS front-end refused for having come
-  // from the wrong network: the sibling of `cross_network_answers`
-  // above, on the axis names travel on. By construction it cannot
-  // move, a socket belonging to exactly one network and each network
-  // having its own zone handler, and that is the point -- a counter
-  // that is always zero in a correct system is a better alarm than any
-  // dashboard, because one non-zero reading is unambiguous and needs
-  // no baseline to read. It is worse here than for an address: an
+  // The number of answers the DNS front-end gave authoritatively for a
+  // name outside the serving network's own name space: the sibling of
+  // `cross_network_answers` above, on the axis names travel on. By
+  // construction it cannot move, a socket belonging to exactly one
+  // network and each network having its own zone handler, and that is
+  // the point -- a counter that is always zero in a correct system is
+  // a better alarm than any dashboard, because one non-zero reading is
+  // unambiguous and needs no baseline to read.
+  //
+  // Counted after the answer rather than instead of it, which is the
+  // one way it differs from its sibling: the store refuses a row from
+  // another network before it is used, while here the library has
+  // already written the reply by the time the daemon reads what it
+  // said. So this counts a detection and not a refusal, and the daemon
+  // logs the name beside it. It is worse here than for an address: an
   // address that does not work is noticed in minutes, while a name
   // that resolves to somebody else's host is a working connection to
   // the wrong machine. If it is ever non-zero, treat it as a defect in

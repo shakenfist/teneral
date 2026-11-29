@@ -9,6 +9,8 @@
 mod cli;
 mod client;
 mod dhcp;
+mod dns;
+mod events;
 mod serve;
 mod sweep;
 
@@ -23,7 +25,9 @@ fn main() -> ExitCode {
     // captures standard error into the journal, which supplies the
     // timestamps and the filtering, and choosing a framework belongs
     // with how the daemon is packaged rather than with whether it can
-    // be run.
+    // be run. The daemon installs a subscriber that puts the
+    // libraries' own events on the same stream, minimally and for the
+    // same reason; see `events`.
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

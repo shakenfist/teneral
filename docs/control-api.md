@@ -905,13 +905,25 @@ served rather than nothing has gone wrong -- a daemon started with no
 DNS interface reports zero for all four and is working exactly as asked.
 
 `dns_cross_network_answers` is `cross_network_answers` on the names'
-axis: answers the DNS front-end refused for having come from the wrong
-network. It is the same alarm shape and the same instruction -- if it is
-ever non-zero, treat it as a defect in teneral rather than as a
-misconfiguration -- and the cost of the failure it watches for is higher.
-A wrong address is noticed in minutes because it does not work; a name
-that resolves to somebody else's host is a working connection to the
-wrong machine.
+axis: answers the DNS front-end gave authoritatively for a name outside
+the serving network's own name space. It is the same alarm shape and the
+same instruction -- if it is ever non-zero, treat it as a defect in
+teneral rather than as a misconfiguration -- and the cost of the failure
+it watches for is higher. A wrong address is noticed in minutes because
+it does not work; a name that resolves to somebody else's host is a
+working connection to the wrong machine.
+
+It differs from its sibling in one way worth knowing before it is read.
+The store refuses a row from another network *before* it is used, so
+that counter counts refusals; here the DNS library has already written
+the reply by the time the daemon reads what it said, so this one counts
+a detection and the daemon logs the name beside it. What it compares is
+the query name against the suffixes the serving network publishes and
+the reverse name space, so it catches a catalog paired with the wrong
+socket. What it cannot catch is two networks publishing the *same*
+suffix and the answer coming out of the wrong one of those, which would
+need a second store read per query to check against -- the counter
+watches the mistake that is available to make.
 
 `max_live_views` is the bound this daemon enforces on the views it opened. A view
 is a read transaction on a thread of its own for as long as it is held, so the
