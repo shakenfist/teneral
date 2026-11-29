@@ -222,11 +222,21 @@ repository's `renovate-fleet` preset, which holds the shared policy:
 the schedules, the `minimumReleaseAge`, automerge off, the pre-commit
 manager and digest pins for third-party actions. [The Renovate
 audit](https://github.com/shakenfist/development/blob/main/docs/audits/renovate.md)
-describes the runner, its cadence and the preset. `renovate.json`
-carries nothing beyond the preset. Do not add a per-repository
-Renovate workflow back: two Renovate instances over one repository
-race on branch creation, and the consistency audit fails a repository
-that carries one.
+describes the runner, its cadence and the preset.
+
+`Cargo.lock` refreshes need a Rust toolchain, which the deleted
+workflow installed for itself. The fleet runner installs one on every
+run, for the several Rust repositories it covers, so nothing here has
+to; a `rust-toolchain.toml` in the tree still wins over it.
+
+`renovate.json` carries nothing beyond the preset today. A rule that
+is genuinely specific to this repository -- a `customManagers` entry
+for the toolchain tag in the `Makefile`, which Renovate cannot
+otherwise see, is the one this tree will want -- belongs beside the
+`extends`; anything the fleet shares belongs in the preset upstream. What must
+not come back is a per-repository Renovate workflow: two Renovate
+instances over one repository race on branch creation, and the
+consistency audit fails a repository that carries one.
 
 ## Settings that are not in this tree
 
@@ -241,12 +251,13 @@ them daily, which is how a change to one becomes visible here.
 | Secret scanning and push protection | On | |
 | Branch ruleset on `develop` | Required reviews and required status checks | The checks to require are `Can see status`, `Can enqueue` and `Can merge`, which is what makes the merge queue work. |
 
-Two of those -- secret scanning and the ruleset -- are only visibly
-working once something has run. A scheduled workflow that has never
-succeeded looks exactly like one nobody has needed yet, and the fleet
-has lost a week to that before, so after the repository is created
-dispatch `export-repo-config.yml` by hand once and confirm it passes.
-The reasoning is shakenfist/development's
+Secret scanning and the ruleset are only visibly working once
+something has tripped them, which a pull request does. Separately, a
+scheduled workflow that has never succeeded looks exactly like one
+nobody has needed yet, and the fleet has lost a week to that before,
+so after the repository is created dispatch `export-repo-config.yml`
+by hand once and confirm it passes. The reasoning is
+shakenfist/development's
 [scheduled-workflow-health](https://github.com/shakenfist/development/blob/main/docs/audits/scheduled-workflow-health.md)
 criterion, which reports a workflow that has never succeeded on the
 default branch and has failed three times unattended.
