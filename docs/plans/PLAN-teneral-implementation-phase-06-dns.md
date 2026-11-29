@@ -419,6 +419,21 @@ The SOA is derived: MNAME is the zone's own suffix, RNAME is
 measures what the reference implementation emits and 6b takes that
 answer where it is informative; where it is not, the fallback above
 is what ships, with an RFC-cited row rather than an observed one.
+
+**Measured, and the fallback was right.** 6a found the reference's
+declared authoritative zone emitting exactly this shape -- MNAME the
+zone apex itself rather than a host inside it, RNAME `hostmaster.`
+prepended to the apex -- so the derivation above is observed
+behaviour rather than this plan's invention
+(`dns-authoritative-zone-soa-fields`). The timers come with it:
+refresh 1200, retry 180, expire 1209600, minimum 600, at a record
+TTL of 600. 6b ships those five numbers rather than choosing its
+own, because a measured value and an invented value cost the same
+and only one of them has a row. Note also what the same step found
+about the *other* configuration: a domain the reference merely
+serves locally has no apex SOA at all
+(`dns-local-domain-has-no-apex-soa`), which is why decision 11 had
+to be split.
 Nothing secondary exists to consume a refresh or a retry, so these
 are the fields of a record that must be well-formed rather than
 parameters anybody tunes. A zone that one day needs them gains
@@ -470,6 +485,41 @@ not do today. It is echoed only where the name was accepted,
 because echoing a name that was refused tells the client something
 untrue.
 
+**6a measured the reference doing the opposite, and the rule
+stands anyway.** This is the phase's one outright contradiction, so
+it is stated plainly. The reference implementation gives the name to
+the *latest* claimant: the incumbent's lease line loses its name to
+the absent-value `*`, the forward name moves to the newcomer's
+address, a reverse lookup of the incumbent's address becomes
+NXDOMAIN and is then forwarded upstream, **both** clients are
+acknowledged with option 12 carrying the name -- so the dispossessed
+one is told it holds a name it has just lost -- and nothing is logged
+about any of it, with DHCP and query logging both on
+(`dns-client-name-collision-dispossesses-the-incumbent`).
+
+Teneral will not do that, and the measurement is the argument for
+the divergence rather than against it. What was measured is a name-
+hijack primitive: any client on the link can take any other client's
+DNS name by asking for it, silently, and can then watch the victim's
+address be reverse-looked-up on the public internet. Against a
+project whose premises are that the input is hostile and
+unauthenticated and that a wrong answer is silent, reproducing it
+would be reproducing the defect. `docs/differential-rig.md` already
+has the mechanism for this: a deliberate divergence is asserted
+rather than deleted. So 6c keeps the incumbent's name, and 6h
+carries a case that asserts the difference against the measured
+bytes, citing that row. The echo follows: teneral echoes option 12
+only where the name was accepted, where the reference echoes it to
+both.
+
+One further divergence from the same step, smaller and in the same
+direction. A name the reference has in its DHCP hosts file with an
+address beside it is **absent from the zone until a lease exists for
+it** (`dns-dhcp-host-name-absent-without-a-lease`). Teneral's
+equivalent of that file is a binding, and a binding's hostname is in
+the zone whether or not the client has ever appeared -- which is most
+of what makes a reservation worth configuring. Asserted, not copied.
+
 The counter-argument, which should be heard: this puts an
 attacker-controlled write into the authoritative name space in the
 same phase that introduces the name space, alongside this phase's
@@ -506,6 +556,13 @@ differential case. If 6a cannot measure it, option 15 is not
 shipped and the deferral is written up; the phase does not guess at
 an ordering.
 
+**Measured, so it ships.** Option 15 comes **tenth, immediately
+after option 6**, read from the replies' own options in wire order
+-- a 300-octet OFFER carrying ten -- and in an ACK that also echoes
+the client's host name it is eleventh, with option 12 following it
+(`dns-domain-name-option-position`). So the order is settled and 6g
+has a position rather than a guess.
+
 ### 9. The serial is the zone's cursor, because the store already has an order
 
 A SOA needs a serial. The store has a total order over every change
@@ -534,11 +591,14 @@ failure where there is a policy, and a client retrying a SERVFAIL
 will retry forever. REFUSED tells a client to use another
 resolver, which is the true statement.
 
-6a measures what the reference implementation does with
-`--no-resolv` and no `server=`, and if it is something else, the
-row records both and `docs/dns.md` states the divergence --
-`docs/differential-rig.md` already requires a deliberate
-divergence to be asserted rather than deleted (`:330`).
+6a measured it, and REFUSED is what the reference does too, with
+nothing on the uplink and its own names still answered
+authoritatively in the same configuration
+(`dns-no-upstream-answers-refused`). It also carries something this
+decision had not thought of: an EDNS Extended DNS Error of 14, "Not
+Ready", which turns a refusal into a diagnosable one. 6f emits EDE
+14 beside the REFUSED if hickory exposes it cheaply, and records
+that it did not if it does not -- worth having, not worth a fight.
 
 ### 11. A type the zone does not hold is NODATA, not NXDOMAIN
 
@@ -555,6 +615,32 @@ the reason it was worth running: a name *inside* the local zone
 that does not exist came back as an authoritative NXDOMAIN rather
 than being leaked to the forwarder. Both halves get a test, and
 both get rows.
+
+**6a confirmed the NODATA and split the authority section off it.**
+NODATA is measured against the bytes: a forty-three octet reply,
+flags word `0x8180` with the `aa` bit clear, counts `0/0/1` whose
+one additional is the query's own EDNS OPT, and nothing forwarded
+(`dns-aaaa-for-a-only-is-nodata`). But "with the SOA in the
+authority section" is not what the reference does when it is merely
+serving a domain locally: there the authority section is empty, `aa`
+is clear, and a miss is an unauthoritative and uncacheable NXDOMAIN
+(`dns-local-miss-is-unauthoritative-nxdomain`). The SOA and the `aa`
+bit appear only in its *declared* authoritative configuration, where
+both a miss and a wrong type carry them
+(`dns-authoritative-zone-miss-carries-the-soa`).
+
+Teneral follows the authoritative shape, and that is a choice rather
+than a copy. A teneral zone is a resource an operator created, with
+a suffix and a TTL; the daemon is authoritative for it by
+construction, and there is no configuration in which it is merely
+forwarding-with-exceptions. Answering without `aa`, or without the
+SOA that tells a resolver how long the denial is good for, would be
+disclaiming an authority it actually has -- and it is what phase 1d
+measured hickory doing anyway. So the two rows are cited for
+different things: the NODATA row for the status and the counts, the
+authoritative-zone row for the `aa` bit and the authority section.
+`docs/dns.md` says that the merely-local configuration behaves
+differently, so that nobody later reads the difference as a bug.
 
 ### 12. The rig gains a protocol, and the generic half is what proves the split
 
@@ -590,10 +676,28 @@ projected from a *binding* is operator-written and changes only
 when an operator changes it, so it carries the zone's TTL, as a
 static record does.
 
-6a measures what the reference implementation does here -- a
-`--local-ttl` default of zero is expected and should be confirmed
-rather than assumed -- and the row says which of the two claims it
-supports.
+**6a measured the zero and found no support for the split.** A name
+the reference serves locally is answered with TTL 0, with
+`--local-ttl` unset, which is the default
+(`dns-local-name-authoritative`); a PTR for the same address is TTL
+0 too (`dns-reverse-from-a-lease-and-a-record`). So the first half of
+this decision is observed behaviour. The second half is not: the
+reference uses one TTL for a whole configuration rather than one per
+record origin -- 0 for a locally-served domain and 600 for a
+declared authoritative zone -- so a *static* name there is TTL 0 as
+well, and nothing was measured that distinguishes a projected record
+from a configured one.
+
+That is absence of evidence rather than evidence against, and the
+reason is structural: the reference has no API, so it has no
+revocation, so it has no reason to care which of its records can
+stop being true between one query and the next. Teneral does. The
+split therefore stands as **teneral's own policy** and is documented
+as such in `docs/dns.md` -- the same treatment `docs/api-design.md`
+gives the parts of the selector precedence that no RFC specifies.
+The lease half carries the measured row; the binding half carries
+no observed row and must not pretend to, because a row that claimed
+it would be claiming a measurement nobody took.
 
 ### 14. The store read per query is measured, not asserted
 
@@ -656,6 +760,32 @@ with nothing, add only what fails to compile, and record the final
 list with what each feature was needed for. `make deny` over the
 result is what proves no GPL or AGPL crate arrived, and the crate
 count is recorded the way phase 5 recorded `dhcproto`'s.
+
+### 17. A reverse query for our own prefix never leaves, held or not
+
+6a found a leak in the default, and it is worth its own decision
+because the rule it implies is stronger than either configuration
+the reference offers.
+
+By default the reference forwards a reverse query for an address
+**inside its own served prefix** when it holds no record for it:
+one datagram out, an NXDOMAIN back
+(`dns-reverse-for-an-unheld-own-address-is-forwarded`). That tells
+whoever the upstream is which of one's own addresses are unused, one
+query at a time. Its `bogus-priv` behaviour does stop it, by
+suppressing RFC1918 reverse queries wholesale including the server's
+own prefix (`dns-private-reverse-forwarded-unless-refused`) -- which
+works only because an address it *does* hold data for is answered
+from that data first.
+
+Teneral does not need the wholesale rule to get the safe outcome,
+because it knows the prefix from the arrival interface. So: a PTR
+for an address inside that prefix is answered from the store and
+never forwarded, whether or not anything holds it -- an unheld one
+is an authoritative NXDOMAIN, which is the same shape decision 11
+gives a forward miss. `bogus-priv` then covers only what is left:
+RFC1918, CGNAT and link-local space *outside* the prefix. Two rules
+instead of one, and neither of them leaks the addressing plan.
 
 ## Step plan
 
@@ -808,7 +938,9 @@ than ticking it.
     NXDOMAIN it is pinning.
 16. A single-label query is not forwarded and answers NXDOMAIN; a
     reverse query for RFC1918 space outside the network's prefix
-    is not forwarded and answers NXDOMAIN; and in each case the
+    is not forwarded and answers NXDOMAIN; a reverse query for an
+    address *inside* the network's own prefix that nothing holds is
+    not forwarded either, per decision 17; and in each case the
     stub upstream records having been asked nothing.
 17. A network with no upstream resolvers answers REFUSED for a
     name outside its zones, and the row records whether that
@@ -817,7 +949,10 @@ than ticking it.
 18. A record projected from a lease carries TTL 0 and one
     projected from a binding carries the zone's TTL, asserted
     against the reply bytes rather than against the builder's
-    inputs.
+    inputs. The lease half cites `dns-local-name-authoritative`;
+    the binding half cites no observed row, and `docs/dns.md`
+    states it as teneral's own policy with the revocation argument,
+    because no measurement distinguishes the two.
 19. A zone's SOA serial equals the cursor sequence of the most
     recent change affecting it, and changes when a record in it
     changes.
@@ -832,7 +967,11 @@ than ticking it.
     that decision 7's precedence lives on the read path.
 22. Two clients in one network sending the same name: the
     incumbent keeps it and the other has no name at all -- not a
-    suffixed one.
+    suffixed one -- and only the incumbent's ACK echoes option 12.
+    This is a measured divergence from the reference, which gives
+    the name to the newcomer and echoes it to both, so the rig
+    carries a case asserting the difference and citing
+    `dns-client-name-collision-dispossesses-the-incumbent`.
 23. The daemon refuses to start when `--dns-interface` names an
     interface no network has claimed, and the refusal names it.
 24. The daemon's startup line names, per served interface, the
@@ -871,10 +1010,16 @@ than ticking it.
 32. No document says DNS is unbuilt or that the daemon listens on
     no TCP port: `grep -rn 'not built\|no TCP port' ARCHITECTURE.md
     docs/` returns only accurate sentences.
-33. The master plan's phase 6 row and every *Future work* entry
+33. Every deliberate divergence from the reference this phase
+    ships is asserted somewhere rather than deleted -- the name
+    collision, the echo to one client rather than both, a binding's
+    name being in the zone with no lease, and the authoritative
+    shape of a local miss -- each with the row it diverges from
+    named, which is what `docs/differential-rig.md` requires.
+34. The master plan's phase 6 row and every *Future work* entry
     this phase closes or rewrites are updated, and each new
     deferral is written in full rather than named.
-34. Nothing this phase started is still running: no teneral
+35. Nothing this phase started is still running: no teneral
     process on this host, no container, no `cargo` on the host,
     and the lab torn down and confirmed gone.
 
@@ -944,3 +1089,89 @@ because the exporter is phase 7's choice and a feature nothing
 reads is a dependency with no consumer. That reverses a phase 1
 recommendation, which is why it is here rather than only in the
 decision.
+
+## Execution notes
+
+**2026-11-29, AEDT. The back brief was answered, and all four
+points went the way the plan proposed.** The lab may be deployed.
+TCP on port 53 stays in, so `ARCHITECTURE.md`'s claim that the
+daemon listens on no TCP port becomes false in 6g and is corrected
+in 6i. Hickory's `metrics` feature stays off and the DNS counters go
+on the `Diagnostics` message, which is decision 15 and reverses a
+phase 1d recommendation. And this session may push the branch and
+open the pull request once the definition of done passes, which is
+why 6i does not stop to ask. The one point that was settled before
+the phase was committed -- whether step 6c should be a phase of its
+own -- was answered on 2026-11-29 in favour of keeping it here.
+
+**2026-11-29, AEDT. Step 6a: the reference implementation's DNS
+side is measured, for the first time in this project.** Deployment
+`lbrlab-dns-1795946093`, from `playbooks/linux-bridge-lab-debian-13.yml`,
+on dnsmasq 2.91-1+deb13u2 and kernel `6.12.118+deb13-amd64`. All ten
+measurements were taken and none came back unmeasured; nineteen
+`dns-` rows are in `docs/provenance.md` and experiment 7 is in the
+lab repository's `docs/linux-bridge-lab.md`, with twenty-seven
+packet captures retained outside both repositories beside their
+digests. Five of the uplink captures are byte-identical empty files,
+which is not a defect but the measurement: it is how "nothing left
+the box" was recorded for five of the ten. The lab is left running
+for 6h.
+
+Three decisions met evidence that did not match them, which is what
+taking the measurements first was for.
+
+Decision 7 was **contradicted outright**: the reference gives a
+contested name to the latest claimant, dispossesses the incumbent
+silently, echoes option 12 to both clients and logs nothing. The
+decision stands and is now argued from the measurement rather than
+in the abstract -- what was measured is a name-hijack primitive, and
+a reverse lookup of the victim's address then goes to the public
+internet. 6h asserts the divergence rather than deleting it.
+
+Decision 11 was **half contradicted**. NODATA is confirmed against
+the bytes. "With the SOA in the authority section" is not what the
+reference does for a domain it merely serves locally -- empty
+authority, `aa` clear, an uncacheable NXDOMAIN -- and appears only in
+its declared authoritative configuration. Teneral follows the
+authoritative shape because a teneral zone is a declared zone, and
+the decision now cites two rows for two different claims.
+
+Decision 13 is **unsupported rather than wrong**. The reference uses
+one TTL per configuration and not one per record origin, so its
+static names are TTL 0 too and nothing measured distinguishes a
+projected record from a configured one. The split stands as
+teneral's own policy, documented as such, because the reference has
+no API and therefore no revocation to protect against.
+
+Three decisions were confirmed, two of them exactly: decision 6's
+SOA derivation, which turns out to be observed behaviour rather than
+this plan's invention, and whose five timers 6b now ships rather
+than choosing its own; and decision 10's REFUSED, which also carries
+an EDNS Extended DNS Error of 14 the decision had not thought of.
+Decision 8's option 15 is measured at tenth, immediately after
+option 6, so it ships with a position rather than a guess. And one
+finding was large enough to become decision 17: by default the
+reference forwards a reverse query for an address inside its own
+prefix that it holds no record for, which leaks the addressing plan
+upstream one address at a time.
+
+Two deviations in getting there. The playbook needed
+`PYTHONPATH` pointed at the `client-python` checkout, because
+`shakenfist_client` now lives only in a pipx venv that
+`/usr/bin/python3` cannot see; the first run failed with
+`No module named 'shakenfist_client'`. And `bind9-dnsutils` and
+`strace` are not in the lab role's package list, so both were
+installed by hand and the write-up records the versions used --
+`strace` has been a hand-install since experiment 4 in phase 1. The
+role's package list is fixed in the lab repository as part of this
+step rather than left for the next deployment to rediscover.
+
+The management session's review changed two provenance rows and
+nothing else. `dns-reverse-from-a-lease-and-a-record` claimed that
+an unheld address in the server's own prefix is NXDOMAIN without
+saying that the measurement was taken with `--bogus-priv` set, which
+is what kept it local -- read on its own, which is how a row is read
+when a test cites it, it contradicted the row immediately after it.
+And `dns-local-name-authoritative` gave TTL 0 without saying that
+`--local-ttl` was unset, which matters because decision 13 turns on
+that number. Both now name their configuration.
