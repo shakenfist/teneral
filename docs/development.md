@@ -180,7 +180,6 @@ queued forever.
 | `release.yml` | Tags matching `v*` | The release gate and build. See [releasing](releasing.md). |
 | `prune-reviews.yml` | Pushes, and daily | Retires review marks whose file has changed since it was read, and imports shakenfist/development's reviews of the template files copied from there. Needs GitHub-side configuration that does not exist yet; see below. |
 | `secret-scan.yml` | Pull requests, pushes to `develop`, and `workflow_dispatch` | `gitleaks` over the branch and the history behind it. Separate from `ci.yml` because it needs the push trigger, and because it must read the prose a path filter would skip. |
-| `renovate.yml` | Hourly | Dependency updates, from the policy in `renovate.json`. |
 | `export-repo-config.yml` | Daily | Exports this repository's GitHub settings and opens a pull request when they have changed, so the settings below are reviewable in version control. |
 | `pr-re-review.yml` | Comment `@shakenfist-bot please re-review` | Another pass of the automated reviewer on a pull request. |
 | `pr-retest.yml` | Comment `@shakenfist-bot please retest` | Re-dispatches the test workflow without a new commit. |
@@ -214,6 +213,21 @@ workflow here is unexercised; `actionlint` checks their structure,
 their embedded shell and their runner labels, and nothing checks
 their logic until the first push.
 
+## Dependency updates
+
+Renovate does not run from a workflow in this repository. It runs
+centrally, from `shakenfist/development`'s fleet runner, over every
+repository in the organisation, and `renovate.json` extends that
+repository's `renovate-fleet` preset, which holds the shared policy:
+the schedules, the `minimumReleaseAge`, automerge off, the pre-commit
+manager and digest pins for third-party actions. [The Renovate
+audit](https://github.com/shakenfist/development/blob/main/docs/audits/renovate.md)
+describes the runner, its cadence and the preset. `renovate.json`
+carries nothing beyond the preset. Do not add a per-repository
+Renovate workflow back: two Renovate instances over one repository
+race on branch creation, and the consistency audit fails a repository
+that carries one.
+
 ## Settings that are not in this tree
 
 These are configured on GitHub. `export-repo-config.yml` snapshots
@@ -223,18 +237,16 @@ them daily, which is how a change to one becomes visible here.
 |---------|-------|-----|
 | Default branch | `develop` | The fleet convention for an active project. |
 | `RETEST_WORKFLOW` repository variable | `ci.yml` | `pr-retest.yml` is copied verbatim from the fleet template and defaults to a `functional-tests.yml` this repository does not have. Without the variable, a retest request fails and says so on the pull request. |
-| `RENOVATE_TOKEN` secret | An organisation token | `renovate.yml` pushes branches with it. |
 | Delete branch on merge | On | |
 | Secret scanning and push protection | On | |
 | Branch ruleset on `develop` | Required reviews and required status checks | The checks to require are `Can see status`, `Can enqueue` and `Can merge`, which is what makes the merge queue work. |
 
-Three of those -- the Renovate token, secret scanning, and the ruleset
--- are only visibly working once something has run. A scheduled
-workflow that has never succeeded looks exactly like one nobody has
-needed yet, and the fleet has lost a week to that before, so after the
-repository is created dispatch `renovate.yml` and
-`export-repo-config.yml` by hand once each and confirm they pass. The
-reasoning is shakenfist/development's
+Two of those -- secret scanning and the ruleset -- are only visibly
+working once something has run. A scheduled workflow that has never
+succeeded looks exactly like one nobody has needed yet, and the fleet
+has lost a week to that before, so after the repository is created
+dispatch `export-repo-config.yml` by hand once and confirm it passes.
+The reasoning is shakenfist/development's
 [scheduled-workflow-health](https://github.com/shakenfist/development/blob/main/docs/audits/scheduled-workflow-health.md)
 criterion, which reports a workflow that has never succeeded on the
 default branch and has failed three times unattended.
