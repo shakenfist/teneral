@@ -1348,6 +1348,24 @@ chosen to defer to here, so that we do not forget them.
   to carry a framework is a packaging decision and belongs with the
   rest of the deployment, so the packaging phase should make it.
 
+* **The recursion-available bit is clear on an authoritative answer,
+  and that is wrong.** RFC 1035 section 4.1.1 defines `ra` as denoting
+  whether recursive query support is available *in the name server*,
+  which is a property of the server rather than of the answer being
+  returned. Teneral sets it only on an answer its forwarder produced,
+  so a network that has upstream resolvers configured -- one that
+  really will recurse -- still clears the bit on every answer out of
+  its own zone. The reference implementation sets it on everything, as
+  the differential corpus records. A stub resolver that believes the
+  bit could stop asking teneral for any name outside the zone, which
+  is the interop risk. The bit is not teneral's to set today: hickory
+  builds the response header inside its own request handling from
+  which handler answered, and a zone handler returns a lookup result
+  and never sees the header -- the same obstacle that keeps an
+  Extended DNS Error off a refusal. Fixing either means wrapping the
+  server's response handler, which is one piece of work that would
+  close both. The corpus keeps `ra` in its divergent list so that the
+  day it becomes settable, the case fails and says so.
 * **A DNS socket that dies does not stop the daemon, where a DHCP
   one does.** A DHCP socket failing is fatal and says so. A DNS
   socket failing is reported only when the daemon stops, through the

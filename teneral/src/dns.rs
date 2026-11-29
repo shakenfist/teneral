@@ -30,6 +30,20 @@
 //! then a change to [`bind_udp`] and [`bind_tcp`] and to nothing else.
 //! Nothing below this module ever creates a socket.
 //!
+//! Each socket is bound to its interface by name as well as by
+//! address, and the lab is what established that it has to be. Two
+//! networks may legitimately be numbered identically -- the case this
+//! whole project exists for -- so two served interfaces in one
+//! namespace may both hold `10.0.0.1`, and two sockets on one address
+//! and port are a conflict unless each names a different interface.
+//! Without that the second interface's bind fails with `EADDRINUSE`
+//! and the daemon refuses to start, which is what step 6h measured in
+//! the lab before this existed. Naming the interface fixes the egress
+//! too: with two equally specific routes for one prefix, a reply sent
+//! from an unbound socket leaves by whichever route the kernel reached
+//! first, which for one of the two networks is the wrong link
+//! entirely. See [`bind_udp`].
+//!
 //! # What is refused, and when
 //!
 //! An interface named on the command line that no network has claimed
@@ -66,6 +80,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 use teneral_api::DnsCounters;
 use teneral_dhcp::datapath::{self, Interfaces};
@@ -238,8 +254,10 @@ async fn serve_on(
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
     let address = SocketAddr::from((facts.address(), port));
-    let udp = bind_udp(address).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let tcp = bind_tcp(address).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let udp =
+        bind_udp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let tcp =
+        bind_tcp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
     let mut server = Server::new(handler);
     server.register_socket(udp);
@@ -266,6 +284,15 @@ async fn serve_on(
     })
 }
 
+/// How many connections may be waiting to be accepted at once.
+///
+/// The runtime accepts as fast as it is polled and a query over TCP is
+/// a rare thing here, so this is a cushion against a burst rather than
+/// a tuning parameter. It exists at all because naming the interface
+/// means binding and listening by hand, where the standard library's
+/// `TcpListener::bind` would have chosen a backlog itself.
+const TCP_BACKLOG: i32 = 128;
+
 /// The UDP socket a served interface answers on.
 ///
 /// Bound to the interface's own address rather than to the wildcard,
@@ -273,15 +300,30 @@ async fn serve_on(
 /// a wildcard socket would answer a query that arrived on any
 /// interface from this interface's catalog.
 ///
-/// Created with the standard library and then handed to the runtime,
-/// which is the seam a namespace needs: entering a network namespace
-/// is a per-thread operation around a bare `bind`, and an `async`
-/// bind inside the runtime has no thread a caller can enter one on.
-fn bind_udp(address: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = std::net::UdpSocket::bind(address)?;
+/// And bound to the interface *by name*, which the module comment
+/// explains and the lab measured: two served interfaces may hold the
+/// same address, and two sockets on one address and port are a
+/// conflict only where they name the same interface or no interface at
+/// all. It decides the egress as well, which matters for exactly the
+/// same configuration -- two equally specific routes for one prefix,
+/// where an unbound socket's reply leaves by whichever the kernel
+/// reached first.
+///
+/// Created here and then handed to the runtime, which is the seam a
+/// namespace needs: entering a network namespace is a per-thread
+/// operation around a bare `bind`, and an `async` bind inside the
+/// runtime has no thread a caller can enter one on. The standard
+/// library cannot express this order -- its `bind` creates and binds
+/// in one call, where an interface has to be named on a socket that
+/// exists and is not yet bound -- which is the whole of why `socket2`
+/// is a dependency of this binary.
+fn bind_udp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.bind_device(Some(ifname.as_bytes()))?;
+    socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;
 
-    tokio::net::UdpSocket::from_std(socket)
+    tokio::net::UdpSocket::from_std(socket.into())
 }
 
 /// The TCP listener a served interface answers on.
@@ -289,13 +331,16 @@ fn bind_udp(address: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
 /// The first listening TCP socket in this tree, and it is here because
 /// a resolver without TCP fails on an answer that does not fit a
 /// datagram -- in the field rather than in a test. Bound to the
-/// interface's own address for the reason [`bind_udp`] is, and created
-/// the same way for the same reason.
-fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let listener = std::net::TcpListener::bind(address)?;
-    listener.set_nonblocking(true)?;
+/// interface's own address and to its name for the reasons
+/// [`bind_udp`] is, and created the same way for the same reason.
+fn bind_tcp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.bind_device(Some(ifname.as_bytes()))?;
+    socket.bind(&address.into())?;
+    socket.listen(TCP_BACKLOG)?;
+    socket.set_nonblocking(true)?;
 
-    tokio::net::TcpListener::from_std(listener)
+    tokio::net::TcpListener::from_std(socket.into())
 }
 
 /// Which network a query arriving on a served interface may be

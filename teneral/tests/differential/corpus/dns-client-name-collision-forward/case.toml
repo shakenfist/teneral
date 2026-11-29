@@ -1,0 +1,130 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "Two clients asking to be called one name: the reference gives it to the newcomer and teneral keeps it with the incumbent."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# The collision row is the measurement, and this case exists to assert
+# the divergence from it rather than to document it. The second row is
+# the mechanism the collision happens through: a name a client asks for
+# is in the zone with the server's domain appended.
+provenance = [
+    "dns-client-name-collision-dispossesses-the-incumbent",
+    "dns-client-name-appears-in-the-zone",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --dhcp-range=tag:gw-n1,10.0.0.100,10.0.0.150,12h --server=10.0.4.1 --log-queries --log-dhcp"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11; the two leases were taken by busybox udhcpc 1.37.0 in c1a and c1b, each with -x hostname:dupe"
+link_type = "EN10MB"
+pcap = "m10-name-collision.pcap"
+pcap_sha256 = "435a08463a54cc56bd12492253e82dc01e2b2a695bf637220be8a4b99ea26b65"
+frames = "15 and 16 of 20"
+write_up = "linux-bridge-lab.md, experiment 7 -> A client's own name in the zone, and two clients asking for one name"
+request_bytes = 52
+response_bytes = 56
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+accept_client_names = true
+resolvers = ["10.0.4.1"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.ranges]]
+name = "pool"
+first = "10.0.0.100"
+last = "10.0.0.150"
+
+# The order of these two is the experiment. The client in c1a asked for
+# `dupe` first and was given 10.0.0.128; the client in c1b asked for it
+# second and was given 10.0.0.129. Written the other way round this
+# would be a different measurement, so the harness writes them in the
+# order the case lists them and the store decides what that means.
+[[network.leases]]
+address = "10.0.0.128"
+mac = "fa:16:3e:00:01:0a"
+hostname = "dupe"
+
+[[network.leases]]
+address = "10.0.0.129"
+mac = "fa:16:3e:00:01:0b"
+hostname = "dupe"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-ttls",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["flags", "ra", "answer-records", "message-length"]
+asserts = """
+**This is the phase's deliberate divergence, asserted rather than
+documented.** `docs/differential-rig.md` requires that: a case removed
+because teneral does something else on purpose is indistinguishable, a
+year later, from a case nobody wrote.
+
+What was measured is a name-hijack primitive. Two clients in one
+network each ask in option 12 to be called `dupe`. The reference gives
+the name to whichever asked most recently, takes it from the incumbent
+silently -- the incumbent's lease line gets a `*` where its name was --
+logs nothing about it at `--log-dhcp` and `--log-queries` together, and
+acknowledges *both* clients with option 12 carrying `dupe` back, so the
+client that has just lost the name is told it has it. The forward name
+then answers with the newcomer's address, which is what these bytes
+are: `dupe.n1.lab. 0 IN A 10.0.0.129`.
+
+Teneral keeps the name with the incumbent. `answer-records` is
+therefore the divergence: `10.0.0.128` here against the capture's
+`10.0.0.129`, from a store holding both leases in the order they were
+granted. The precedence is on the read path rather than settled at
+write time, so the newcomer's lease is not refused and its address
+still works -- it simply does not take a name somebody else is
+answering on. The case fails if that ever starts matching, which is
+what makes this a decision somebody has to revisit rather than a
+behaviour that can drift back.
+
+Everything else about the two replies is asserted to be identical, and
+that is deliberate too: the divergence is *one address*, and a case
+that compared nothing else could not show that. The identifier, the
+opcode, NOERROR, `qr`, `aa`, the echoed `rd`, all four counts, the
+answer's lifetime -- TTL 0 in both, because this is a lease-projected
+name and decision 13 publishes those at zero -- and the bare EDNS OPT
+all match. `answer-names-the-question` holds of both replies, so each
+is answering the name it was asked about.
+
+`ra` and the flags word diverge for the reason every case here gives.
+`message-length` diverges because of the owner name encoding: 56 octets
+against teneral's 67.
+"""

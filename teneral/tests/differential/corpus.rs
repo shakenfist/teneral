@@ -28,6 +28,21 @@ pub const METADATA: &str = "case.toml";
 pub struct Case {
     /// What this exchange is, in a line.
     pub summary: String,
+    /// The protocol these bytes are of, by the name a subject
+    /// registers under in `subject.rs`.
+    ///
+    /// The harness refuses a case naming a protocol it has no subject
+    /// for, which is the check that keeps a third protocol from being
+    /// added by copying a second one's case and editing the strings: a
+    /// case for a protocol nothing answers would have to arrive in the
+    /// commit that registers the subject which answers it.
+    ///
+    /// It is a property of the case rather than of its `[comparison]`
+    /// because it says what the fixtures *are*. A DHCPv4 fixture is a
+    /// whole Ethernet frame and a DNS fixture is a DNS message, and
+    /// which of the two a file holds is not a detail of how it is
+    /// compared.
+    pub protocol: String,
     /// The `docs/provenance.md` rows these bytes are evidence for, by
     /// row id. A case with none of them is an error.
     ///
@@ -57,13 +72,22 @@ pub struct Case {
 
 /// The configuration the capture was taken against.
 ///
-/// Data rather than prose, because a DHCP reply is not a function of
-/// the request alone: the lease time, the mask and three of the nine
-/// options an answer carries come from the network and the interface,
-/// so a rig that fed the subject nothing but bytes could only ever
-/// compare a packet nobody had configured. The harness builds a store
-/// from this and asks the subject to answer the captured request
-/// against it.
+/// Data rather than prose, because a reply is not a function of the
+/// request alone. For DHCP the lease time, the mask and three of the
+/// nine options an answer carries come from the network and the
+/// interface; for DNS the whole answer does -- which names the server
+/// holds, at which addresses, and how long a resolver may keep them.
+/// A rig that fed a subject nothing but bytes could only ever compare
+/// a reply nobody had configured. The harness builds a store from
+/// this and asks the subject to answer the captured request against
+/// it.
+///
+/// One table for both protocols rather than one per protocol,
+/// because it describes a *network* and not a front-end: an operator
+/// writes a network's zones and its ranges in the same place, and a
+/// network whose shape depended on which front-end was asking would
+/// be two configurations to keep in step. Each subject reads the part
+/// it answers from and ignores the rest.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
@@ -95,7 +119,34 @@ pub struct Configuration {
     #[serde(default)]
     pub accept_client_names: bool,
     /// The spans it may give addresses out of.
+    ///
+    /// `default` because a network that answers no DHCP needs none: a
+    /// DNS case's configuration is the zones and the records, and a
+    /// pool it never gives an address out of would be a fact about
+    /// the capture that the capture does not record.
+    #[serde(default)]
     pub ranges: Vec<Range>,
+    /// The suffixes it is authoritative for, each with the lifetime
+    /// its records are published at.
+    ///
+    /// Part of the configuration in exactly the sense the ranges are,
+    /// and for the same reason: an answer is not a function of the
+    /// query alone. Which names a server holds, and how long a
+    /// resolver may keep them, is the network's.
+    #[serde(default)]
+    pub zones: Vec<Zone>,
+    /// The records an operator wrote into those zones.
+    #[serde(default)]
+    pub records: Vec<Record>,
+    /// The resolvers it forwards to, which is what makes forwarding
+    /// opt-in per network rather than a global switch.
+    ///
+    /// Recorded even where no case forwards, because it changes an
+    /// answer this rig does compare: a capture taken against a server
+    /// configured with an upstream is a capture of a server offering
+    /// recursion, and `ra` is in the flags word.
+    #[serde(default)]
+    pub resolvers: Vec<Ipv4Addr>,
     /// The leases the server already held when the exchange was
     /// captured.
     ///
@@ -119,6 +170,32 @@ pub struct Range {
     pub last: Ipv4Addr,
 }
 
+/// One zone a network publishes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    /// The suffix, without a trailing dot. The same suffix in another
+    /// network is a different zone and is the ordinary case here.
+    pub suffix: String,
+    /// How long a resolver may cache a record this zone publishes.
+    /// Zero is a lifetime and not an unset value.
+    pub ttl_seconds: i64,
+}
+
+/// One record an operator wrote.
+///
+/// An address and no type, because an address record is the only type
+/// a zone publishes today: the store's `RecordData` makes a type and
+/// a payload that disagree unrepresentable, so a `type` key here
+/// would be a second place for them to disagree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// The whole owner name, not a label relative to a zone.
+    pub name: String,
+    pub address: Ipv4Addr,
+}
+
 /// One lease the server held when the exchange was captured.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +204,18 @@ pub struct Held {
     /// The client holding it, by the hardware address an operator
     /// would type.
     pub mac: String,
+    /// The name that client asked to be called, where the capture
+    /// recorded it asking.
+    ///
+    /// Absent is a lease with no name, which is what a DHCP case's
+    /// leases are: the exchange being compared sends its own name
+    /// again, so a name here would be a fact the capture does not
+    /// record. A DNS case's leases are the other way round -- the
+    /// name is the whole of why the lease is in the configuration --
+    /// and the order of this list is the order the names were
+    /// claimed, which is what decides a collision.
+    #[serde(default)]
+    pub hostname: Option<String>,
 }
 
 /// Where the bytes came from. Every field here is provenance rather
@@ -165,9 +254,6 @@ pub struct Capture {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
-    /// The subject that answers this exchange, by the name it
-    /// registers under.
-    pub subject: String,
     pub status: Status,
     /// Whether teneral answers this exchange at all.
     ///

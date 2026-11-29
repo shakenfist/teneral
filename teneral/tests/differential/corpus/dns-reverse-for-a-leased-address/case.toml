@@ -1,0 +1,128 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "A reverse lookup of an address a lease holds, naming the client and the server's domain."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# The reverse row is the measurement. The forward one is cited because
+# this reply is the other half of it: the name a client asked for is in
+# the zone with the server's domain appended, and a reverse lookup of
+# its address is that same fact read from the other side.
+provenance = [
+    "dns-reverse-from-a-lease-and-a-record",
+    "dns-client-name-appears-in-the-zone",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --dhcp-range=tag:gw-n1,10.0.0.100,10.0.0.150,12h --server=10.0.4.1 --bogus-priv --log-queries --log-dhcp"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11; the lease was taken there by busybox udhcpc 1.37.0 with -x hostname:kettle"
+link_type = "EN10MB"
+pcap = "m4b-ptr-leased.pcap"
+pcap_sha256 = "ff3ffce38036c370da1260d21a88524a2e96d903c846f0946e80357eaef307df"
+frames = "7 and 8 of 12"
+write_up = "linux-bridge-lab.md, experiment 7 -> PTR, for an address a lease holds and one nothing holds"
+request_bytes = 64
+response_bytes = 79
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+# The capture's server was taking the name its client asked for, which
+# is the reference's default and not teneral's, so the case says so:
+# without this the lease below would contribute no name and the
+# comparison would be against a configuration the capture was not
+# taken under.
+accept_client_names = true
+resolvers = ["10.0.4.1"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.ranges]]
+name = "pool"
+first = "10.0.0.100"
+last = "10.0.0.150"
+
+# The lease the earlier exchanges of this same capture granted: a
+# client that called itself `kettle` and was given 10.0.0.128.
+[[network.leases]]
+address = "10.0.0.128"
+mac = "fa:16:3e:00:01:0a"
+hostname = "kettle"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "answer-ttls",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["flags", "ra", "message-length"]
+asserts = """
+The measurement this case carries is that a reverse lookup of an
+address a *lease* holds answers with the client's own name and the
+server's domain appended, authoritatively, at TTL 0 -- and this case
+asserts the whole of it, record and lifetime alike.
+
+`answer-records` is `128.0.0.10.in-addr.arpa. IN PTR kettle.n1.lab.` in
+both replies: the same owner name, the same type, and the same target
+name assembled the same way out of the label the client sent and the
+suffix the zone publishes. `aa` is set in both, which is the half that
+distinguishes this from a forwarded reverse answer. The counts match
+and so does the bare EDNS OPT.
+
+**`answer-ttls` is compared here and not declared divergent, which is
+the point of having this case beside the local-name one.** Both replies
+carry TTL 0. The reference publishes everything in this configuration
+at 0; teneral publishes a record projected from a *lease* at 0 on
+purpose, because a lease can be revoked through the control API between
+one query and the next and a resolver holding a cached answer for a
+revoked lease is the silently wrong answer this project is organised
+around. Two implementations agreeing on a number for two different
+reasons is still agreement about the bytes, and the two cases together
+are what make decision 13's split visible: the operator-written record
+diverges at 600 and the lease-projected one matches at 0.
+
+The three divergences are the ones every case here has. `ra` and the
+flags word that holds it are the reference's recursion claim. And
+`message-length` is the owner name: the captured reply writes it as a
+two-octet pointer and is 79 octets where hickory writes all
+twenty-five octets of it out and is 102. RFC 1035 section 4.1.4 makes
+compression optional, so the length is declared divergent and the names
+are compared instead.
+
+What this case does not assert is the other two thirds of the
+measurement -- that a `--host-record` address reverses the same way and
+that an address nothing holds is NXDOMAIN -- because each is its own
+exchange and so its own case. The second of them is what the collision
+pair does carry.
+"""

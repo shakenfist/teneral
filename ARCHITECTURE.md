@@ -92,9 +92,15 @@ not on the control plane. TFTP and the metadata service are not built.
 
 The daemon opens that front-end's sockets: one UDP socket and one TCP
 listener per interface an operator named, bound to that interface's
-own address and handed to the server already bound, which is the seam
-the namespace datapath needs -- a socket created inside a namespace
-and given to a runtime outside it. Serving DNS alone needs
+own address *and to its name*, and handed to the server already bound
+-- which is the seam the namespace datapath needs, a socket created
+inside a namespace and given to a runtime outside it. Naming the
+interface is what lets two served interfaces hold the same address in
+one namespace, which is this project's whole case: two sockets on one
+address and port are a conflict unless each names a different
+interface, and the name decides the egress too where two equally
+specific routes cover one prefix
+(`sock-same-address-port-needs-bindtodevice`). Serving DNS alone needs
 `CAP_NET_BIND_SERVICE` and nothing else, which is strictly less than
 the DHCPv4 front-end needs, there being no socket below the IP layer
 here. The DNS counters on the diagnostics are the daemon's, because

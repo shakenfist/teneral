@@ -69,6 +69,30 @@ teneral-store = { workspace = true }
 # place, so that a flag cannot quietly start taking one.
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
+# Socket creation, for the one thing the standard library cannot
+# express: naming the interface a socket serves, which has to happen
+# on a socket that exists and is not yet bound. `std::net`'s `bind`
+# creates and binds in one call, so that order is unreachable through
+# it -- and the order is the point, because `SO_BINDTODEVICE` after a
+# bind does not move a socket that is already in the port's table.
+#
+# What needs it is two served interfaces holding the same address,
+# which is the configuration this project exists for: two sockets on
+# one address and port are a conflict unless each names a different
+# interface, so without this the second interface's bind fails with
+# EADDRINUSE and the daemon refuses to start. It also decides which
+# interface a reply leaves by where two equally specific routes cover
+# one prefix. The lab measured both; `teneral/src/dns.rs` says it at
+# length.
+#
+# Already compiled in this tree beneath tokio's `net` feature, which
+# the DNS front-end's sockets need, so this adds a direct dependency
+# rather than a crate. The alternative was `libc` and three `unsafe`
+# blocks in this binary, where the datapath's carefully reviewed ones
+# are the only unsafe code in the project: the same three system calls
+# with the raw pointers written once, elsewhere.
+socket2 = { version = "0.6.5", default-features = false }
+
 # The runtime, which the binary owns: the libraries below it pick no
 # flavour, so the choice is made here.
 #

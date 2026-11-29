@@ -1,0 +1,119 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "A name inside the served domain that nothing holds, denied without asking anybody."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# Two rows, for two claims. The first is what these bytes are: an
+# NXDOMAIN that is neither authoritative nor cacheable, with nothing
+# sent upstream. The second is why teneral's differs: the same server
+# in its *declared authoritative* configuration was measured answering
+# a miss with `aa` set and its own SOA in the authority section, which
+# is the shape a teneral zone takes because a teneral zone is a
+# declared zone.
+provenance = [
+    "dns-local-miss-is-unauthoritative-nxdomain",
+    "dns-authoritative-zone-miss-carries-the-soa",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --server=10.0.4.1 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "m2-nxdomain.pcap"
+pcap_sha256 = "6ebb7035dbc5af7b57d3a36899667b13ecfd00ab2c8547866dae956d49e6da84"
+frames = "1 and 2 of 2"
+write_up = "linux-bridge-lab.md, experiment 7 -> A name inside the local domain that does not exist"
+request_bytes = 54
+response_bytes = 42
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["10.0.4.1"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections"]
+diverges = [
+    "flags",
+    "aa",
+    "ra",
+    "authority-count",
+    "authority-records",
+    "message-length",
+]
+asserts = """
+The measurement this case carries is the one that decides whether a
+replacement may let a forwarder see a local name at all: a name inside
+a domain the server holds, that nothing in it holds, is **NXDOMAIN**
+and nothing leaves the box. The uplink capture taken alongside it is an
+empty pcap, which is that half of the measurement; this rig cannot
+assert a datagram that was not sent, and the front-end's own tests do
+it with a stub upstream that counts what it was asked.
+
+What is asserted here is the denial itself. The response code is
+NXDOMAIN in both replies and not NOERROR, the question is restated
+unchanged, the answer section is empty in both, and the additional
+section is a bare EDNS OPT in both -- so the *refusal to answer* and
+the *refusal to forward* are one behaviour and this case pins the
+visible half of it.
+
+Three divergences, and they are one decision looked at from three
+sides. The reference's locally-served domain denies a name with `aa`
+clear and an empty authority section, so a resolver is told the denial
+is not authoritative and is given no SOA to say how long to remember
+it. Teneral answers with `aa` set and the zone's SOA in the authority,
+which is the shape the *same reference* was measured emitting for a
+declared authoritative zone minutes apart on the same deployment
+(`dns-authoritative-zone-miss-carries-the-soa`). A teneral zone is a
+declared zone -- an operator wrote it over the control API and the
+daemon is the authority for it -- so the authoritative shape is the
+honest one, and an uncacheable denial would make every client ask
+again for a name that will not exist until an operator creates it. So
+`aa`, `authority-count` and `authority-records` diverge together, the
+flags word diverges because it holds `aa`, and `ra` diverges for the
+reason the local-name case gives: the reference sets it on everything
+and teneral sets it only on what its forwarder answered.
+
+`message-length` diverges as a consequence of the authority section
+rather than of the encoding: 42 octets against teneral's 95, which is
+the SOA. The SOA's own fields are not compared here because nothing
+measured can be compared with them -- the reference emits none in this
+configuration -- and `dns-authoritative-zone-soa-fields` is cited for
+where the five timers teneral emits came from.
+"""

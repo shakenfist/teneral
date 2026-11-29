@@ -1396,6 +1396,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
+ "socket2",
  "teneral-api",
  "teneral-dhcp",
  "teneral-dns",

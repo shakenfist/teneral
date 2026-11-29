@@ -1,0 +1,14 @@
+# What dnsmasq 2.91 answered: NODATA and not NXDOMAIN.
+#
+# Header: id 29490, flags 0x8180 -- qr, rd, ra, rcode 0, with the `aa`
+# bit at 0x0400 clear. The counts after the question are 0, 0, 1: no
+# answer, no authority, and the one additional record is the EDNS OPT
+# the query carried.
+73 32 81 80 00 01 00 00 00 00 00 01
+
+# The question, restated.
+07 70 72 69 6e 74 65 72 02 6e 31 03 6c 61 62 00
+00 1c 00 01
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

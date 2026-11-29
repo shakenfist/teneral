@@ -1,0 +1,26 @@
+# What dnsmasq 2.91 answered.
+#
+# Header: id 22837, flags 0x8580 (qr, aa, rd, ra; rcode 0), one
+# question, one answer, no authority, one additional.
+59 35 85 80 00 01 00 01 00 00 00 01
+
+# The question, restated.
+03 31 32 38 01 30 01 30 02 31 30 07 69 6e 2d 61 64 64 72 04 61 72 70 61 00
+00 0c 00 01
+
+# The answer: 128.0.0.10.in-addr.arpa. 0 IN PTR kettle.n1.lab. -- the
+# name the client asked for, with the server's own domain appended, at
+# TTL 0. The owner name is a pointer to the question's copy of it and
+# the PTR's own name is written out in full.
+c0 0c                                      # owner name: pointer to octet 12
+00 0c                                      # type PTR
+00 01                                      # class IN
+00 00 00 00                                # ttl 0
+00 0f                                      # fifteen octets of data
+06 6b 65 74 74 6c 65                       # "kettle"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

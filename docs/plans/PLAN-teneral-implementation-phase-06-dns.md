@@ -398,6 +398,19 @@ is one; for Shaken Fist's it is in the hundreds, which is a
 footprint to measure in phase 8 and not here. Written up in
 *Future work*.
 
+**What this decision left out, and the lab found: the socket has to
+name its interface.** "The socket carries the network" is true of
+dispatch and silent about how the socket comes to exist. Two
+interfaces in one namespace holding the same address -- which is the
+lab's topology and Shaken Fist's -- cannot both bind `10.0.0.1:53`:
+the second fails `EADDRINUSE` and the daemon refuses to start. Each
+socket must be given `SO_BINDTODEVICE` before it binds, which the
+DHCP datapath already does and which also settles the reply's egress,
+because two equally specific routes cover the shared prefix. It is
+measured as `sock-same-address-port-needs-bindtodevice`. Nothing in
+the repository's own tests could have found this: the build container
+has one interface.
+
 ### 5. Forwarding is opt-in per network, by configuring upstreams on it
 
 There is no configuration file, so upstream resolvers are store
@@ -1664,3 +1677,73 @@ recommendation. It is accurate about the control plane's own
 listener and it is a historical record, so item 32's grep should
 leave it alone rather than rewrite a quotation to match a later
 fact.
+
+**2026-11-30, AEDT. Step 6h: the lab found a defect that made the
+whole phase not work, and that is the best argument for decision 1
+this plan will ever have.** In `lbrlab-dns-1795946093`, teneral could
+not serve both overlapping networks at all: both gateways hold
+`10.0.0.1/24` in one namespace, so the second socket's bind failed
+with `EADDRINUSE` and the daemon refused to start. Nothing in the
+repository's own tests could have caught it -- the build container
+has one interface -- and nothing in six steps of review did either.
+The fix is `SO_BINDTODEVICE` before the bind, which the DHCP datapath
+has done since phase 5 and which also settles the egress, two equally
+specific routes covering the shared prefix. It was measured first as
+uid 1000 with no capability at all on port 5353, isolating the kernel
+behaviour from the privilege question, and then end to end on 53;
+the row is `sock-same-address-port-needs-bindtodevice`, and decision
+4 now says the thing it had left out.
+
+With that fixed: one process, pid 4210, uid 1000, holding
+`cap_net_bind_service` **and nothing else** -- no `CAP_NET_RAW`,
+because DNS needs no packet socket, which is one capability less than
+the DHCP front-end needs. `ss` shows `10.0.0.1%gw-n1:53` and
+`10.0.0.1%gw-n2:53`, UDP and TCP. A client in each namespace asked
+for the same name in the same zone suffix and got its own network's
+address, in the client's own words. The counters partition exactly:
+thirteen answered authoritatively plus one refused equals the
+fourteen queries asked, with both cross-network counters at zero.
+
+Seven cases, all `compared`, and the rig now holds twenty against
+sixty-four rows with subjects for two protocols. Every rig answer
+matched the real daemon's captured bytes exactly, which is an
+independent check on the subject rather than on the comparison. The
+protocol refusal was proved by copying a case and changing only its
+protocol to `tftp`: it failed, naming the registered protocols. The
+collision divergence is asserted in bytes and was mutation-checked
+from both sides -- making teneral behave like the reference, by
+ordering leases the other way, failed both halves and named every
+field that stopped diverging.
+
+Decision 14's measurement, taken on two vCPUs shared with the daemon
+so every figure is a floor: a static record 5025 queries a second, a
+binding's name 4018, a PTR 3334, an in-zone miss that walks the whole
+precedence and builds an SOA 2113, and a forwarded answer out of the
+resolver's cache 181943. The honest reading is that no cache is
+needed -- five thousand a second is ample for a home or hypervisor
+network -- but the thirty-six-fold gap says plainly that the store
+read is the cost, so decision 2's cache is the right lever if anyone
+ever serves tens of thousands, and the in-zone-miss figure is the one
+to watch.
+
+**One divergence this session reclassified.** The step declared the
+recursion-available bit a deliberate improvement: the reference sets
+`ra` on every answer, teneral only on a forwarded one, which the case
+called "the more informative bit". That is wrong. RFC 1035 section
+4.1.1 defines `ra` as denoting whether recursive query support is
+available *in the name server*, which is a property of the server and
+not of the answer being returned, so a network with upstreams
+configured clearing the bit tells a client something untrue -- and a
+stub resolver entitled to believe it could stop asking teneral for
+any name outside the zone. The case now records it as a defect, the
+field stays in the divergent list so that the day it becomes
+settable the case fails and says so, and *Future work* carries it
+beside the Extended DNS Error, because both are blocked on the same
+thing: hickory builds the response header and its EDNS inside its own
+request handling, where a zone handler cannot reach. One piece of
+work closes both.
+
+The lab is torn down and confirmed gone, and the twenty-nine packet
+captures were copied off it first -- experiment 7's are cited by the
+corpus and would have died with the instance, which is the mistake
+phase 5 made with the lab itself.

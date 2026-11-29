@@ -1,0 +1,126 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "The dispossessed client's own address: nameless on the reference, still named by teneral."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dns"
+
+# The collision row is the measurement again, read from the reverse
+# direction. The reverse row is cited for the shape of the denial: a
+# reverse query for an address in the server's own prefix that nothing
+# holds is an NXDOMAIN with `aa` set and an empty authority section.
+provenance = [
+    "dns-client-name-collision-dispossesses-the-incumbent",
+    "dns-reverse-from-a-lease-and-a-record",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-29"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --dhcp-range=tag:gw-n1,10.0.0.100,10.0.0.150,12h --server=10.0.4.1 --log-queries --log-dhcp"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11; the two leases were taken by busybox udhcpc 1.37.0 in c1a and c1b, each with -x hostname:dupe"
+link_type = "EN10MB"
+pcap = "m10-name-collision.pcap"
+pcap_sha256 = "435a08463a54cc56bd12492253e82dc01e2b2a695bf637220be8a4b99ea26b65"
+frames = "17 and 18 of 20"
+write_up = "linux-bridge-lab.md, experiment 7 -> A client's own name in the zone, and two clients asking for one name"
+request_bytes = 64
+response_bytes = 52
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+accept_client_names = true
+resolvers = ["10.0.4.1"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.ranges]]
+name = "pool"
+first = "10.0.0.100"
+last = "10.0.0.150"
+
+# The same two leases in the same order as the forward case: the
+# incumbent first.
+[[network.leases]]
+address = "10.0.0.128"
+mac = "fa:16:3e:00:01:0a"
+hostname = "dupe"
+
+[[network.leases]]
+address = "10.0.0.129"
+mac = "fa:16:3e:00:01:0b"
+hostname = "dupe"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "authority-count",
+    "additional-count",
+    "authority-records",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = [
+    "flags",
+    "ra",
+    "rcode",
+    "answer-count",
+    "answer-records",
+    "message-length",
+]
+asserts = """
+The same divergence as the forward case, from the side that shows why
+it matters. The address of the client that was dispossessed of its name
+is asked about, and the reference answers **NXDOMAIN**: it has taken
+the name away, so its own lease's address now reverses to nothing. The
+write-up records what happens next in the default configuration -- the
+query for that address goes to the public internet -- which is where
+this measurement meets `dns-reverse-for-an-unheld-own-address-is-
+forwarded`.
+
+Teneral answers `128.0.0.10.in-addr.arpa. IN PTR dupe.n1.lab.`, because
+the incumbent still holds the name. So `rcode`, `answer-count` and
+`answer-records` all diverge, and they are one divergence counted three
+times on purpose: a case that declared only `rcode` divergent would
+pass if teneral started answering NOERROR with an empty answer section,
+which is a different and wrong behaviour.
+
+What matches is the frame around the denial, and it is worth asserting
+because one thing in it is a measurement in its own right: **`aa` is
+set in both replies**. A forward miss in the locally-served domain was
+measured with `aa` clear; a reverse miss inside the server's own prefix
+is authoritative. Teneral is authoritative for the reverse names of its
+arrival interface's prefix whether or not anything holds the address,
+which is the same claim, so `aa` compares rather than diverging. The
+identifier, the opcode, `qr`, the echoed `rd`, the question, the empty
+authority section -- both replies carry no SOA, teneral included,
+because a reverse zone derived from an interface's prefix has no row to
+derive one from -- and the bare EDNS OPT all match too.
+
+`answer-names-the-question` holds of both: of the capture trivially,
+having no answer, and of teneral's because its PTR is owned by the name
+that was asked about.
+"""

@@ -4,6 +4,11 @@
 
 summary = "A client giving its address back, which the protocol specifies no reply to."
 
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
 # The docs/provenance.md rows these bytes are the evidence for, by
 # row id. The harness fails this case if the list is empty or if a
 # row id is not in that file.
@@ -46,7 +51,6 @@ address = "10.0.0.128"
 mac = "fa:16:3e:00:01:0a"
 
 [comparison]
-subject = "dhcpv4"
 status = "compared"
 expect = "silence"
 fields = []

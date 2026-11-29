@@ -18,10 +18,12 @@ as captured bytes and as rows of the provenance record. **There is no
 second rig to write.**
 
 What the harness always checks is the citation: a case that names no
-provenance row, or names one that is not in the record, fails. Where a
-subject is registered it also compares, field by field, against the
-configuration the case records -- and reports every difference rather
-than the first.
+provenance row, or names one that is not in the record, fails. It also
+refuses a case whose `protocol` has no registered subject, which is
+what keeps a third protocol from arriving as a copy of a second one's
+directory. Everything else is the comparison itself, field by field
+against the configuration the case records, reporting every difference
+rather than the first.
 
 `../../../docs/differential-rig.md` is the documentation: how a
 captured pair gets into the corpus lawfully, the two file formats,
@@ -30,16 +32,22 @@ case into a comparison. Read it before adding a case.
 
 ## What is here
 
+The generic half knows no protocol; the protocol half is two files per
+protocol, which is what adding DNS beside DHCPv4 established.
+
 | Path | What it is |
 |------|------------|
 | `main.rs` | The harness. `make test` runs it. |
 | `corpus.rs` | A case's metadata, and loading the corpus. |
-| `fixture.rs` | Decoding a captured frame from hex text. |
-| `frame.rs` | Reading a decoded frame apart into fields, for the comparison. |
-| `compare.rs` | The field-wise comparison, and the message each difference gets. |
+| `fixture.rs` | Decoding captured bytes from hex text. |
+| `configure.rs` | Building the store a case's `[network]` describes, as an operator would. |
+| `compare.rs` | The shape of a comparison -- the three lists, the silence rule, the message each difference gets. |
 | `provenance.rs` | The row ids `docs/provenance.md` declares. |
-| `subject.rs` | What a captured request can be compared against. |
-| `dhcpv4.rs` | The DHCPv4 front end as a subject: the real parser, the real decision layer and a real store. |
+| `subject.rs` | The subject per protocol, and `Reply`: how a protocol reads its own replies. |
+| `frame.rs` | Reading an Ethernet frame apart into BOOTP fields. |
+| `dhcpv4.rs` | The DHCPv4 front end as a subject, and what a `dhcpv4` case may assert on. |
+| `message.rs` | Reading a DNS message apart by hand, which is why it is not `hickory-proto`. |
+| `dns.rs` | The DNS front end as a subject, and what a `dns` case may assert on. |
 | `corpus/` | One directory per captured exchange. |
 
 ## Two consequences of `harness = false`

@@ -1,0 +1,23 @@
+# What dnsmasq 2.91 answered, and it is the whole point of this case:
+# the address is the NEWCOMER's. The first client to ask for `dupe`
+# holds 10.0.0.128 and the second holds 10.0.0.129, and the name has
+# moved to the second.
+#
+# Header: id 41828, flags 0x8580 (qr, aa, rd, ra; rcode 0), one
+# question, one answer, no authority, one additional.
+a3 64 85 80 00 01 00 01 00 00 00 01
+
+# The question, restated.
+04 64 75 70 65 02 6e 31 03 6c 61 62 00
+00 01 00 01
+
+# The answer: dupe.n1.lab. 0 IN A 10.0.0.129.
+c0 0c                                      # owner name: pointer to octet 12
+00 01                                      # type A
+00 01                                      # class IN
+00 00 00 00                                # ttl 0
+00 04                                      # four octets of data
+0a 00 00 81                                # 10.0.0.129, the newcomer
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

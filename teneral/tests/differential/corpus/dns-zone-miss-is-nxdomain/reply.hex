@@ -1,0 +1,14 @@
+# What dnsmasq 2.91 answered.
+#
+# Header: id 18311, flags 0x8183 -- qr, rd and ra with the `aa` bit at
+# 0x0400 CLEAR, and rcode 3, NXDOMAIN. The counts are one question, no
+# answer, NO AUTHORITY, one additional: there is no SOA to tell a
+# resolver how long to remember the denial.
+47 87 81 83 00 01 00 00 00 00 00 01
+
+# The question, restated.
+06 6e 6f 73 75 63 68 02 6e 31 03 6c 61 62 00
+00 01 00 01
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

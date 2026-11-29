@@ -1,0 +1,15 @@
+# Header: id 29490, flags 0x0120 (rd, ad), one question.
+73 32 01 20 00 01 00 00 00 00 00 01
+
+# Question: printer.n1.lab. IN AAAA -- a type the name does not hold,
+# for a name that exists.
+07 70 72 69 6e 74 65 72                    # "printer"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 1c                                      # type AAAA
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 05 35 2f 69 a0 b2 36 75
