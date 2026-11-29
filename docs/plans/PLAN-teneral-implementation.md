@@ -1348,6 +1348,21 @@ chosen to defer to here, so that we do not forget them.
   to carry a framework is a packaging decision and belongs with the
   rest of the deployment, so the packaging phase should make it.
 
+* **A refusal carries no Extended DNS Error, so it is not
+  diagnosable.** A network with no upstream resolver answers REFUSED
+  for a name outside its zones, which is what the reference
+  implementation was measured doing -- but the reference also carries
+  an EDNS Extended DNS Error of 14, "Not Ready", which tells the
+  client *why* it was refused rather than only that it was. Teneral
+  sends the bare REFUSED. Two things stop it: `hickory-proto` 0.26.4's
+  `EdnsCode` has no extended-error variant, so the option could only
+  go out as `Unknown(15)` with hand-built bytes; and the response's
+  EDNS is assembled inside hickory's own request handling, which
+  inserts NSID and nothing else and is not reachable from a zone
+  handler. Emitting one means wrapping the server's response handler
+  and rebuilding each message. Worth doing when something is actually
+  being debugged through it, or if a later hickory exposes the
+  option.
 * **A zone's serial can go backwards, and nothing notices because
   nothing reads it.** It is derived rather than stored: the greatest
   cursor sequence among the zone row and the static records inside

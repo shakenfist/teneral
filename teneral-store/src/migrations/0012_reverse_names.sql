@@ -1,0 +1,52 @@
+-- The index a reverse lookup of a reservation's address needs.
+--
+-- Applied to a database that already carries every resource, the
+-- tokens, the actor columns, the network's lease time, its zones and
+-- the name a client asks to be called. As with every migration here,
+-- this file is never edited once it has been released: a change to the
+-- shape of this index is a new file beside it, because an edit here
+-- describes a database that only a fresh install has ever had.
+--
+-- One index and no table, and the reason it is needed is a question
+-- asked from the other side. A name this daemon answers with has three
+-- sources -- a record an operator wrote, the host name on a binding,
+-- and the name a client asked to be called -- and a reverse query
+-- arrives holding an address and wanting the name. Two of the three can
+-- already be reached by address: a lease is keyed `(network, address)`,
+-- and a static record has `static_record_by_rdata` from
+-- `0010_zones.sql`, added for exactly this. A binding could not be,
+-- because a binding is keyed by its selector and its address is an
+-- ordinary column.
+--
+-- That gap is not a scoping choice. A reservation's whole purpose is to
+-- give one machine a fixed address and a name, so the reverse of that
+-- address has to be that name, and a reservation whose forward name
+-- answers and whose reverse does not is the kind of half-truth this
+-- project exists to avoid. The alternative to this index is a walk of
+-- every binding in the network on every reverse query, which would put
+-- a table scan on the datapath of a protocol already answered from a
+-- database.
+--
+-- The network leads it, as every index in this schema does, and the
+-- alternative is the same one `0010_zones.sql` spells out above
+-- `static_record_by_rdata`: an index on the address alone would answer
+-- which network holds an address, and two networks legitimately hold
+-- the same one, so what it would answer with is whichever network's row
+-- the engine reached first. That is the cross-network leak this schema
+-- is keyed to prevent, arriving as an index rather than as a line of
+-- code, and every single-network test would pass.
+--
+-- Deliberately not unique. Two selectors for one machine is the
+-- ordinary reason two bindings share an address -- a laptop with a
+-- wired and a wireless interface, named once -- and a unique index here
+-- would refuse a configuration the primary key allows.
+--
+-- `0003_bindings.sql` says there is no index beside that table's
+-- primary key, and names the two questions asked of it. This is the
+-- third question, and it did not exist until this schema held zones:
+-- there was nothing that could ask a binding for its name by address
+-- until there was something publishing names. The sentence there
+-- describes the table as that migration left it, which is what every
+-- released migration describes, and this comment is where the change is
+-- recorded.
+CREATE INDEX binding_by_address ON binding (network, address);

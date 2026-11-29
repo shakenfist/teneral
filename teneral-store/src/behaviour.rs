@@ -6891,3 +6891,307 @@ async fn a_lease_carries_its_name_into_its_event_and_its_snapshot() {
         "the switch is not in the network's state: {latest}"
     );
 }
+
+// ---------------------------------------------------------------------
+// The names a network answers for an address.
+//
+// The reverse probe, which is the forward one asked from the other
+// side. Every test here holds the same address in both networks under
+// different names, which is the collision an index on a record's data
+// or on a binding's address alone would answer with whichever row the
+// engine reached first.
+// ---------------------------------------------------------------------
+
+/// What a network answers for an address, and from where.
+async fn reversed(fixture: &TwoNetworks, network: &str, address: Ipv4Addr) -> Option<NameAnswer> {
+    let view = fixture.store.read().await.unwrap();
+
+    view.published_address(network, address).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_address_reverses_to_the_name_of_the_network_it_was_asked_in() {
+    let fixture = TwoNetworks::new("reverse-two-networks").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // One address, in both networks, under two different names. The
+    // address is the same because two networks legitimately use one
+    // address, and the names differ so that an answer says which
+    // network it came out of.
+    write_record(&fixture, ALPHA, SHARED_NAME, RecordData::A(ALPHA_ADDRESS)).await;
+    write_record(&fixture, BETA, "kettle.lan", RecordData::A(ALPHA_ADDRESS)).await;
+
+    for (network, expected) in [(ALPHA, SHARED_NAME), (BETA, "kettle.lan")] {
+        let found = reversed(&fixture, network, ALPHA_ADDRESS)
+            .await
+            .unwrap_or_else(|| panic!("{network} answers for the address"));
+
+        assert_eq!(found.name, expected);
+        assert_eq!(found.network, network);
+        assert_eq!(found.origin, NameOrigin::StaticRecord);
+
+        // The forward answer comes back with it, which is what makes
+        // this one probe rather than two rules: the addresses in the
+        // answer are the addresses the *name* answers with.
+        assert_eq!(found.addresses, vec![ALPHA_ADDRESS]);
+    }
+
+    // And an address neither network holds is nobody's rather than the
+    // other network's.
+    for network in [ALPHA, BETA] {
+        assert_eq!(reversed(&fixture, network, BETA_ADDRESS).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_reservations_address_reverses_to_the_name_an_operator_gave_it() {
+    // The gap the index in `0012_reverse_names.sql` closes. A binding
+    // is keyed by its selector, so before that index there was no way
+    // to reach one by address at all -- and a reservation whose whole
+    // purpose is a fixed address and a name has to answer that
+    // address's reverse with that name.
+    let fixture = TwoNetworks::new("reverse-binding").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        fixture
+            .store
+            .create_binding(
+                &OPERATOR,
+                network,
+                &selector(SelectorKind::Mac, MAC_ONE),
+                address,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("a reservation carrying a name");
+    }
+
+    for (network, address, other) in [
+        (ALPHA, ALPHA_ADDRESS, BETA_ADDRESS),
+        (BETA, BETA_ADDRESS, ALPHA_ADDRESS),
+    ] {
+        let found = reversed(&fixture, network, address)
+            .await
+            .expect("the reservation's name");
+        assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
+        assert_eq!(found.origin, NameOrigin::Binding);
+        assert_eq!(found.addresses, vec![address]);
+
+        // The other network's reservation is on the other address, and
+        // this network does not answer for it.
+        assert_eq!(reversed(&fixture, network, other).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_leased_address_reverses_to_the_name_the_client_asked_for() {
+    let fixture = TwoNetworks::new("reverse-lease").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        let found = reversed(&fixture, network, address)
+            .await
+            .expect("the client's own name");
+        assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
+        assert_eq!(found.origin, NameOrigin::Lease);
+        assert_eq!(found.addresses, vec![address]);
+    }
+
+    // The lease lapses, and with it the name: a row nothing holds the
+    // address under publishes neither direction, with nothing swept.
+    fixture.clock.advance(DAY + 1);
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        assert_eq!(reversed(&fixture, network, address).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_leased_address_does_not_reverse_where_its_network_refuses_client_names() {
+    // The switch is read on this path too, which follows from the
+    // reverse probe being the forward one: a name the network does not
+    // publish has no reverse either, and turning the switch off stops
+    // both directions without a sweep.
+    let fixture = TwoNetworks::new("reverse-lease-refused").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+        assert!(reversed(&fixture, network, address).await.is_some());
+    }
+
+    set_client_names(&fixture, ALPHA, false).await;
+
+    assert_eq!(reversed(&fixture, ALPHA, ALPHA_ADDRESS).await, None);
+    assert!(
+        reversed(&fixture, BETA, BETA_ADDRESS).await.is_some(),
+        "the other network's switch was not touched"
+    );
+}
+
+#[tokio::test]
+async fn an_address_reverses_to_the_name_the_forward_probe_would_answer_with() {
+    // The property that makes one rule asked twice worth more than two
+    // rules. The lease holds the address and asked for the name; an
+    // operator's record then takes the name, for a different address.
+    // The reverse of the leased address must not go on answering with a
+    // name that now belongs to another machine.
+    let fixture = TwoNetworks::new("reverse-precedence").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+    }
+
+    for (network, elsewhere) in [(ALPHA, in_pool(31)), (BETA, in_pool(32))] {
+        write_record(
+            &fixture,
+            network,
+            CLIENT_NAME_IN_ZONE,
+            RecordData::A(elsewhere),
+        )
+        .await;
+    }
+
+    for (network, leased, elsewhere) in [
+        (ALPHA, ALPHA_ADDRESS, in_pool(31)),
+        (BETA, BETA_ADDRESS, in_pool(32)),
+    ] {
+        // The leased address has no name any more, because the name it
+        // asked for is the operator's.
+        assert_eq!(reversed(&fixture, network, leased).await, None);
+
+        // And the address the operator wrote reverses to it.
+        let found = reversed(&fixture, network, elsewhere)
+            .await
+            .expect("the operator's record");
+        assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
+        assert_eq!(found.origin, NameOrigin::StaticRecord);
+    }
+}
+
+#[tokio::test]
+async fn an_address_in_a_network_with_no_zone_reverses_to_nothing() {
+    // A label is published under a zone's suffix, so a network with no
+    // zone publishes no name at all -- in either direction -- while the
+    // label is still the client's. The same asymmetry the forward probe
+    // has, reached from the other side.
+    let fixture = TwoNetworks::new("reverse-no-zone").await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        assert_eq!(reversed(&fixture, network, address).await, None);
+        assert!(
+            holder(&fixture, network).await.is_some(),
+            "the label is still the client's"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_label_published_in_two_zones_reverses_to_the_deeper_one() {
+    // One network, two zones, one of them inside the other, and a
+    // reservation whose label is published under both. Both answers are
+    // true, so the probe gives the more specific one -- the same "most
+    // specific wins" order a query name is routed to a zone by, and
+    // deterministic rather than whichever row came back first.
+    let fixture = TwoNetworks::new("reverse-nested-zones").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        fixture
+            .store
+            .create_zone(&OPERATOR, network, "guest.lan", ZONE_TTL)
+            .await
+            .expect("a zone inside the other");
+        fixture
+            .store
+            .create_binding(
+                &OPERATOR,
+                network,
+                &selector(SelectorKind::Mac, MAC_ONE),
+                address,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("a reservation carrying a name");
+    }
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        let found = reversed(&fixture, network, address)
+            .await
+            .expect("the reservation's name");
+        assert_eq!(found.name, "kettle.guest.lan");
+
+        // And the shallower name is a true forward answer too, which is
+        // what makes the choice above a choice rather than the only
+        // answer there was.
+        let view = fixture.store.read().await.unwrap();
+        let shallow = view
+            .published_name(network, CLIENT_NAME_IN_ZONE)
+            .await
+            .unwrap()
+            .expect("the label is published under both zones");
+        assert_eq!(shallow.addresses, vec![address]);
+    }
+}
+
+#[tokio::test]
+async fn the_reverse_read_of_a_reservation_uses_the_index_and_not_a_table_walk() {
+    // The migration's own claim, put to the engine. An index exists
+    // whether or not anything uses it, so the thing worth asserting is
+    // that the planner chooses it for the statement the datapath runs
+    // -- and the statement here is that statement rather than a retyped
+    // copy of it. Without this, a reverse query would walk every
+    // binding in the network.
+    let fixture = TwoNetworks::new("reverse-index-plan").await;
+    let connection = fixture.behind_the_store();
+
+    let plan: String = connection
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {}", crate::ops::BINDING_NAMES_AT),
+            rusqlite::params![ALPHA, 0],
+            |row| row.get(3),
+        )
+        .expect("a query plan");
+
+    assert!(
+        plan.contains("binding_by_address"),
+        "the reverse read of a binding is planned as {plan}"
+    );
+}

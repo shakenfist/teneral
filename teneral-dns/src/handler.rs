@@ -442,7 +442,7 @@ async fn serial_of(zones: &[Zone], zone: &Zone, view: &mut dyn ReadHandle) -> Re
 /// The label boundary is what is checked and not merely the suffix, so
 /// `wlan` is not inside `lan`. Both arrive from the store in the same
 /// canonical lower case, so there is no case folding to get wrong here.
-fn inside(name: &str, suffix: &str) -> bool {
+pub(crate) fn inside(name: &str, suffix: &str) -> bool {
     name == suffix
         || name
             .strip_suffix(suffix)
@@ -464,7 +464,7 @@ fn wrapped(sequence: u64) -> u32 {
 }
 
 /// How long a resolver may cache what this zone publishes.
-fn zone_ttl(zone: &Zone) -> u32 {
+pub(crate) fn zone_ttl(zone: &Zone) -> u32 {
     // The column is constrained to 0..=2147483647, so this always
     // converts. A value outside that range means something other than
     // this project has been writing the table, and "cache nothing" is
@@ -473,7 +473,7 @@ fn zone_ttl(zone: &Zone) -> u32 {
 }
 
 /// A zone's suffix, or a label in front of it, as a name on the wire.
-fn fqdn(name: &str) -> Result<Name> {
+pub(crate) fn fqdn(name: &str) -> Result<Name> {
     format!("{name}.")
         .parse::<Name>()
         .map_err(|error| Error::Suffix {
@@ -483,7 +483,7 @@ fn fqdn(name: &str) -> Result<Name> {
 }
 
 /// An answer with records in it.
-fn answered(records: Vec<Record>) -> LookupControlFlow<AuthLookup> {
+pub(crate) fn answered(records: Vec<Record>) -> LookupControlFlow<AuthLookup> {
     LookupControlFlow::Continue(Ok(AuthLookup::answers(
         LookupRecords::Section(records),
         None,
@@ -491,16 +491,16 @@ fn answered(records: Vec<Record>) -> LookupControlFlow<AuthLookup> {
 }
 
 /// The name exists and holds no record of the type asked for.
-fn no_data() -> LookupControlFlow<AuthLookup> {
+pub(crate) fn no_data() -> LookupControlFlow<AuthLookup> {
     LookupControlFlow::Continue(Err(LookupError::for_name_exists()))
 }
 
 /// The name does not exist, and this zone is the authority that says so.
-fn nx_domain() -> LookupControlFlow<AuthLookup> {
+pub(crate) fn nx_domain() -> LookupControlFlow<AuthLookup> {
     LookupControlFlow::Continue(Err(LookupError::from(ResponseCode::NXDomain)))
 }
 
 /// The name is not in a zone this handler answers for.
-fn refused() -> LookupControlFlow<AuthLookup> {
+pub(crate) fn refused() -> LookupControlFlow<AuthLookup> {
     LookupControlFlow::Continue(Err(LookupError::from(ResponseCode::Refused)))
 }

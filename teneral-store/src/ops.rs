@@ -1600,6 +1600,149 @@ pub(crate) fn published_name(
     }
 }
 
+/// What this network answers for the address `address`, if anything.
+///
+/// The reverse probe, and it is [`published_name`] asked from the other
+/// side rather than a second rule. A reverse query holds an address and
+/// wants the name; the three sources of a name are reached by address
+/// here, and each name they offer is then put to the forward probe and
+/// kept only if the forward answer carries this address back. So there
+/// is one precedence in this file and not two, and the property a
+/// reverse answer most needs is structural: the name a PTR gives out is
+/// a name whose own A record is this address, at this instant, because
+/// that is the question that was asked to produce it. A reverse rule
+/// written separately could answer with a name that the forward rule
+/// gives to somebody else -- which is a client told that an address
+/// belongs to a machine it does not, in a protocol whose answers people
+/// put in access-control lists.
+///
+/// This is why the measured behaviour of the reference implementation
+/// is worth reading forwards: "forward and reverse are the same fact
+/// from two sides" (`dns-reverse-from-a-lease-and-a-record`). The
+/// [`NameAnswer`] that comes back is the forward answer, so a caller
+/// gets the origin with it and a reverse record derived from a lease
+/// takes the same lifetime as the forward one without asking a second
+/// question.
+///
+/// Where more than one name answers with the address, the order the
+/// candidates are tried in decides, and it is the precedence order: an
+/// operator's record first, then a binding's host name, then a client's
+/// own. Within one source the order is the store's -- by name for
+/// records, by the name a binding carries for bindings -- so that two
+/// rows cannot answer differently on two reads.
+pub(crate) fn published_address(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    now: i64,
+    address: Ipv4Addr,
+) -> Result<Option<NameAnswer>> {
+    for candidate in reverse_candidates(conn, reading, now, address)? {
+        // The forward probe is what decides, including whether this
+        // candidate is published at all: a binding's host name that an
+        // operator's record has taken answers nothing here, because
+        // asking forward for it answers nothing there.
+        if let Some(answer) = published_name(conn, reading, now, &candidate)?
+            && answer.addresses.contains(&address)
+        {
+            return Ok(Some(answer));
+        }
+    }
+
+    Ok(None)
+}
+
+/// The owner names that might answer for an address, in precedence
+/// order.
+///
+/// Candidates and not answers: each is a name something in this network
+/// holds the address under, and whether the network *publishes* it is
+/// [`published_name`]'s question rather than this one's.
+///
+/// A record is stored under its whole owner name, so it offers that
+/// name directly. A binding and a lease hold one label, and the zone's
+/// suffix is appended by whatever publishes it -- so each label is
+/// offered under every zone the network publishes, most specific first,
+/// which is the order a query name is routed to a zone in. A network
+/// publishing both `lan` and `guest.lan` answers a label under both,
+/// and the reverse of the address therefore has two true answers; the
+/// deeper one is given, deterministically, because an answer that
+/// depended on row order would differ between two reads of one store.
+fn reverse_candidates(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    now: i64,
+    address: Ipv4Addr,
+) -> Result<Vec<String>> {
+    let mut candidates: Vec<String> = static_records_for_address(conn, reading, address)?
+        .into_iter()
+        .map(|record| record.name)
+        .collect();
+
+    let zones = zones(conn, reading)?;
+    let mut labels = binding_names_at(conn, reading, address)?;
+    labels.extend(lease::name_at_address(conn, reading, now, address)?);
+
+    for label in labels {
+        for zone in &zones {
+            candidates.push(format!("{label}.{}", zone.suffix));
+        }
+    }
+
+    Ok(candidates)
+}
+
+/// The statement [`binding_names_at`] runs, named so that a test can
+/// ask the engine for its plan.
+///
+/// An index is not a thing a test can check by reading a schema: the
+/// index exists either way, and what matters is whether the engine
+/// chooses it for this statement. So the text lives here, one copy, and
+/// the test that asserts the plan names this index runs the statement
+/// the datapath runs rather than a retyped approximation of it.
+pub(crate) const BINDING_NAMES_AT: &str = "SELECT hostname, network FROM binding
+     WHERE network = ?1 AND address = ?2 AND hostname IS NOT NULL
+     ORDER BY hostname, selector_kind, selector_value";
+
+/// The host names the bindings on `address` carry, in name order.
+///
+/// The read the index in `0012_reverse_names.sql` exists for, and the
+/// one read of this table its primary key cannot serve: the key is the
+/// selector, and a reverse query has the address. Two bindings may share
+/// an address -- two selectors for one machine, named once -- so this is
+/// a list, and a binding with no host name offers nothing.
+fn binding_names_at(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    address: Ipv4Addr,
+) -> Result<Vec<String>> {
+    let mut statement = conn.prepare_cached(BINDING_NAMES_AT).map_err(storage(
+        "preparing a read of the names a binding's address has",
+    ))?;
+
+    let rows = statement
+        .query_map(params![reading.network, u32::from(address)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(storage("reading the names a binding's address has"))?;
+
+    let mut names = Vec::new();
+    for row in rows {
+        let (hostname, network) = row.map_err(storage("reading a binding's name"))?;
+        reading.guard(&network, BINDING, || address.to_string())?;
+
+        // Canonicalised rather than taken as typed, because a host name
+        // is stored as the operator wrote it and the forward probe
+        // compares a canonical label. A name that is not a label at all
+        // offers no candidate: the operator can write one, and nothing
+        // publishes it.
+        if let Some(label) = client_name(&hostname) {
+            names.push(label);
+        }
+    }
+
+    Ok(names)
+}
+
 /// Every resolver one network forwards to, lowest address first.
 ///
 /// An empty list is the configuration that does not forward, and it is

@@ -465,7 +465,10 @@ would answer a reverse query without naming a network at all, and
 because two networks legitimately hold the same address what it
 would answer with is whichever row the engine reached first. That is
 this schema's signature leak arriving as an index rather than as a
-line of code, and every single-network test would pass.
+line of code, and every single-network test would pass. The index
+over a binding's address, which the same reverse lookup needs because
+a binding is keyed by its selector and cannot be reached by address
+otherwise, leads with the network for exactly the same reason.
 
 There is exactly one index that does not, and it is worth knowing
 which so that it is not mistaken for an oversight:
@@ -550,7 +553,7 @@ query with nothing swept and nothing restarted: a binding written or
 removed, a record written, an incumbent's lease lapsing, the network's
 switch turned off.
 
-Two reads ask it, and they are the same rule asked two ways:
+Three reads ask it, and they are the same rule asked three ways:
 
 - `client_name_holder(network, label)` answers who holds a one-label
   client name. The DHCPv4 front-end asks it to decide whether to echo
@@ -561,6 +564,30 @@ Two reads ask it, and they are the same rule asked two ways:
   they came from, so that a caller building a reply can give a record
   derived from a lease a different lifetime from one an operator
   configured without asking a second question.
+- `published_address(network, address)` answers what a network calls an
+  address, and it is `published_name` asked from the other side rather
+  than a second rule. The three sources are reached by address -- a
+  record by the index over its data, a binding by the index over its
+  address, a lease by its own primary key -- and each name they offer
+  is then put to `published_name` and kept only if the forward answer
+  carries the address back.
+
+  So the precedence is not written twice, and the property that follows
+  is the one a reverse answer most needs: the name a reverse lookup
+  gives out is a name whose own address record is that address, at that
+  instant. A reverse rule of its own could answer with a name the
+  forward rule gives to another machine, which is a wrong answer in the
+  direction people put into access-control lists. It hands back the
+  forward answer, so the origin comes with it and a reverse record
+  derived from a lease takes the same lifetime as the forward one
+  without a second question.
+
+  Where several names answer with one address the precedence decides,
+  and within one source the store's own order does. Where one label is
+  published under more than one of a network's zones -- `lan` and
+  `guest.lan` together -- each of those names is a true forward answer,
+  and the reverse gives the most specific one, which is the order the
+  zone routing itself uses.
 
 Each answers at the position of the view it was taken through, like
 every other read here. A name that is not a name, or one outside every

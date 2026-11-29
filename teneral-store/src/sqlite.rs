@@ -1942,6 +1942,30 @@ impl ReadHandle for SnapshotView {
         .await
     }
 
+    async fn published_address(
+        &self,
+        network: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<NameAnswer>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+        let as_of = self.as_of;
+
+        self.query(
+            "read what a network answers for an address",
+            move |connection| {
+                ops::published_address(
+                    connection,
+                    &reading(&epoch, &network, &guard),
+                    as_of,
+                    address,
+                )
+            },
+        )
+        .await
+    }
+
     async fn upstream_resolvers(&self, network: &str) -> Result<Vec<UpstreamResolver>> {
         let epoch = self.epoch();
         let guard = self.guard();

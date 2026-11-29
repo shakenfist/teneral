@@ -40,11 +40,30 @@
 //! answering inside that child. This crate's tests start no process at
 //! all, so the hazard does not exist here. The daemon's own tests,
 //! which do spawn children, are where the rule bites.
+//!
+//! # The stub upstream, and why it is on port 53
+//!
+//! `make test` runs with no network at all, so a test about forwarding
+//! cannot reach a resolver and has to bring one: [`StubUpstream`] is a
+//! few lines of UDP that answers one name and counts what it was asked.
+//! It binds **port 53**, not an ephemeral port, because the store keys
+//! an upstream resolver `(network, address)` with no port column -- a
+//! resolver is always reached on 53. Two stubs therefore differ by
+//! address rather than by port, which the whole of `127.0.0.0/8` being
+//! local makes free: [`stub_address`] hands out a fresh loopback address
+//! per stub, so tests running at the same time in the same process do
+//! not collide.
+//!
+//! Counting what the stub was asked is how "nothing left the box" is
+//! asserted. A test of a hygiene rule does not check only that the
+//! answer is a denial -- a forwarder that asked upstream and then
+//! denied the name anyway would pass that -- it checks that the stub
+//! was asked nothing, which is the property the rule exists for.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_server::Server;
@@ -59,6 +78,7 @@ use teneral_store::{
 use tokio::net::UdpSocket;
 
 use crate::catalog_for;
+use crate::prefix::Prefix;
 
 /// Distinguishes the directories of tests running at the same time in
 /// the same process.
@@ -97,6 +117,37 @@ pub(crate) const BETA_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 12);
 
 /// The lease time either network gives out.
 pub(crate) const LEASE_SECONDS: i64 = 43200;
+
+/// The prefix the interface either network is served on carries.
+///
+/// The same prefix in both, which is the point: the two networks are
+/// numbered identically and only the socket a query arrived on tells
+/// them apart. `10.0.0.11` reverses to the same name in both, and the
+/// answer must differ.
+pub(crate) fn prefix() -> Prefix {
+    Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("a /24 in the test's own text")
+}
+
+/// A name no zone here publishes, used for everything about forwarding.
+pub(crate) const OUTSIDE: &str = "shared.example";
+
+/// What alpha's upstream says `shared.example` is.
+pub(crate) const ALPHA_UPSTREAM_ANSWER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+
+/// What beta's upstream says the *same* name is.
+///
+/// A different address for one name is the whole of the cache test: a
+/// name that resolves differently in two networks is the ordinary
+/// split-horizon case, and a resolver cache two networks could reach
+/// would answer the second with the first's value.
+pub(crate) const BETA_UPSTREAM_ANSWER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
+
+/// How long a stub upstream says its answer may be cached.
+///
+/// Long enough that a shared cache would certainly still hold it when
+/// the second network asks, which is what makes the test about sharing
+/// rather than about timing.
+pub(crate) const UPSTREAM_TTL: u32 = 3600;
 
 /// Who the fixture's writes are attributed to.
 pub(crate) fn operator() -> Actor {
@@ -291,6 +342,14 @@ impl Lab {
             .expect("a named lease");
     }
 
+    /// Have `network` forward to the resolver at `address`.
+    pub(crate) async fn resolver(&self, network: &str, address: Ipv4Addr) {
+        self.store
+            .create_upstream_resolver(&operator(), network, address)
+            .await
+            .expect("an upstream resolver");
+    }
+
     /// Both networks served at once, each on a socket of its own.
     ///
     /// One catalog and one server per network, which is the arrangement
@@ -299,8 +358,18 @@ impl Lab {
     /// the whole of the isolation mechanism under test.
     pub(crate) async fn serve(&self) -> Served {
         Served {
-            alpha: Listener::new(catalog_for(&self.store(), ALPHA).await.expect("a catalog")).await,
-            beta: Listener::new(catalog_for(&self.store(), BETA).await.expect("a catalog")).await,
+            alpha: Listener::new(
+                catalog_for(&self.store(), ALPHA, prefix())
+                    .await
+                    .expect("a catalog"),
+            )
+            .await,
+            beta: Listener::new(
+                catalog_for(&self.store(), BETA, prefix())
+                    .await
+                    .expect("a catalog"),
+            )
+            .await,
         }
     }
 }
@@ -419,6 +488,18 @@ impl Reply {
         found
     }
 
+    /// The names in the answer section's PTR records, in order.
+    pub(crate) fn ptr_names(&self) -> Vec<String> {
+        self.message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::PTR(name) => Some(name.to_ascii()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The one SOA in the authority section.
     pub(crate) fn authority_soa(&self) -> &SOA {
         let records: Vec<&Record> = self.message.authorities.iter().collect();
@@ -448,6 +529,193 @@ impl Reply {
             .map(|record| record.ttl)
             .collect()
     }
+}
+
+/// The next loopback address a stub upstream may have.
+///
+/// Counted from `127.0.0.2`, so the first two stubs of a run are the
+/// `127.0.0.2` and `127.0.0.3` a reader expects, and every later one is
+/// somewhere else in a `/8` that is entirely local. An address per stub
+/// rather than a port per stub, because the store has no port column
+/// and a resolver is always reached on 53.
+static NEXT_STUB: AtomicU32 = AtomicU32::new(2);
+
+/// A loopback address nothing else in this process is using.
+pub(crate) fn stub_address() -> Ipv4Addr {
+    let next = NEXT_STUB.fetch_add(1, Ordering::Relaxed);
+
+    Ipv4Addr::from(Ipv4Addr::LOCALHOST.to_bits() & 0xff00_0000 | (next & 0x00ff_ffff))
+}
+
+/// An upstream resolver of a few lines, on a loopback address of its
+/// own.
+///
+/// It answers one name with one address and everything else with
+/// NXDOMAIN, and it remembers every name it was asked about. The
+/// remembering is the point: a test that a query was *not* forwarded
+/// asserts against this list, because a front-end that asked upstream
+/// and then denied the name anyway would satisfy any assertion about
+/// the answer alone.
+///
+/// The reply is assembled by hand, like the queries this crate's tests
+/// send, and for the same reason: a stub that encoded its answer with
+/// the library the subject decodes it with could agree with the subject
+/// about the wrong thing.
+pub(crate) struct StubUpstream {
+    /// Where it listens, which is what goes in the store.
+    address: Ipv4Addr,
+    /// Every name it was asked about, in order.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// The task serving the socket, aborted when this is dropped.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StubUpstream {
+    /// A stub answering `name` with `address`, on a loopback address of
+    /// its own.
+    pub(crate) async fn answering(name: &str, address: Ipv4Addr) -> Self {
+        let listen = stub_address();
+        let socket = UdpSocket::bind(SocketAddr::from((listen, 53)))
+            .await
+            .unwrap_or_else(|error| panic!("a stub upstream on {listen}:53: {error}"));
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let answers = (name.trim_end_matches('.').to_lowercase(), address);
+        let recorded = Arc::clone(&asked);
+
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; 4096];
+            loop {
+                let Ok((read, from)) = socket.recv_from(&mut buffer).await else {
+                    return;
+                };
+                let query = &buffer[..read];
+                let Some((asked_name, question)) = question_of(query) else {
+                    continue;
+                };
+
+                recorded
+                    .lock()
+                    .expect("the stub's own list")
+                    .push(asked_name.clone());
+
+                let held = (asked_name == answers.0).then_some(answers.1);
+                let reply = stub_reply(query, question, held);
+                let _ = socket.send_to(&reply, from).await;
+            }
+        });
+
+        Self {
+            address: listen,
+            asked,
+            task,
+        }
+    }
+
+    /// Where the store should be told to forward to.
+    pub(crate) fn address(&self) -> Ipv4Addr {
+        self.address
+    }
+
+    /// Every name this stub was asked about.
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("the stub's own list").clone()
+    }
+
+    /// That nothing was asked of it at all.
+    ///
+    /// The assertion a hygiene rule is really about: the datagram that
+    /// did not leave.
+    pub(crate) fn asked_nothing(&self) {
+        assert_eq!(
+            self.asked(),
+            Vec::<String>::new(),
+            "something was forwarded to the stub upstream at {}",
+            self.address
+        );
+    }
+}
+
+impl Drop for StubUpstream {
+    fn drop(&mut self) {
+        // The socket lives in the task, so aborting it is what closes
+        // the socket. Without this a stub would go on holding its
+        // address for the rest of the test binary's run.
+        self.task.abort();
+    }
+}
+
+/// The name a query asks about, and how many octets its question
+/// section takes.
+///
+/// Read out of the datagram by hand rather than decoded, and `None` for
+/// anything that is not one well-formed question -- a stub that panicked
+/// on a malformed datagram would be a test that failed for the wrong
+/// reason.
+fn question_of(query: &[u8]) -> Option<(String, usize)> {
+    let mut at = 12;
+    let mut labels: Vec<String> = Vec::new();
+
+    loop {
+        let length = usize::from(*query.get(at)?);
+        at += 1;
+        if length == 0 {
+            break;
+        }
+        // No compression in a question, so a length octet with its top
+        // bits set is not something to follow.
+        if length > 63 {
+            return None;
+        }
+        let label = query.get(at..at + length)?;
+        labels.push(String::from_utf8(label.to_vec()).ok()?.to_lowercase());
+        at += length;
+    }
+
+    // The type and the class follow the name.
+    at += 4;
+    if query.len() < at {
+        return None;
+    }
+
+    Some((labels.join("."), at - 12))
+}
+
+/// A reply to `query`, carrying `held` if there is one.
+fn stub_reply(query: &[u8], question: usize, held: Option<Ipv4Addr>) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(query.len() + 16);
+
+    // The identifier, copied.
+    reply.extend_from_slice(&query[..2]);
+    // A response, authoritative, echoing the query's rd and offering
+    // recursion -- which is what an upstream resolver's reply looks
+    // like. NXDOMAIN where the name is not the one name this stub has.
+    let rd = u16::from(query[2]) << 8 & RD;
+    let rcode = if held.is_some() { NOERROR } else { NXDOMAIN };
+    reply.extend_from_slice(&(QR | AA | RA | rd | rcode).to_be_bytes());
+    reply.extend_from_slice(&1_u16.to_be_bytes());
+    reply.extend_from_slice(&u16::from(held.is_some()).to_be_bytes());
+    reply.extend_from_slice(&0_u16.to_be_bytes());
+    reply.extend_from_slice(&0_u16.to_be_bytes());
+
+    // The question, restated as it arrived.
+    let question_bytes = &query[12..12 + question];
+    reply.extend_from_slice(question_bytes);
+
+    if let Some(address) = held {
+        // The owner name written out in full rather than as a pointer,
+        // which is what this crate's own server does too.
+        let name = &question_bytes[..question - 4];
+        reply.extend_from_slice(name);
+        // Type A, class IN.
+        reply.extend_from_slice(&1_u16.to_be_bytes());
+        reply.extend_from_slice(&1_u16.to_be_bytes());
+        reply.extend_from_slice(&UPSTREAM_TTL.to_be_bytes());
+        reply.extend_from_slice(&4_u16.to_be_bytes());
+        reply.extend_from_slice(&address.octets());
+    }
+
+    reply
 }
 
 /// A DNS message header, read out of a datagram rather than decoded.

@@ -627,6 +627,18 @@ Ready", which turns a refusal into a diagnosable one. 6f emits EDE
 14 beside the REFUSED if hickory exposes it cheaply, and records
 that it did not if it does not -- worth having, not worth a fight.
 
+**It does not, so it does not ship.** Two blockers, both verified in
+the crate source rather than inferred. `hickory-proto` 0.26.4's
+`EdnsCode` stops at `Chain` and has no extended-error variant, so an
+EDE could only go out as `Unknown(15)` with hand-built bytes; and,
+decisively, the response's EDNS is built inside
+`Catalog::handle_request` from the request's own, with only NSID
+insertable, and a `ZoneHandler` returns a lookup result and never
+touches it. Emitting one means wrapping the server's
+`ResponseHandler` and rebuilding every message, which is not cheap
+and is not this phase. The REFUSED itself is measured and shipped;
+the diagnosable extra is in *Future work*.
+
 ### 11. A type the zone does not hold is NODATA, not NXDOMAIN
 
 The distinction is the one that breaks clients when it is wrong. A
@@ -820,8 +832,17 @@ Teneral does not need the wholesale rule to get the safe outcome,
 because it knows the prefix from the arrival interface. So: a PTR
 for an address inside that prefix is answered from the store and
 never forwarded, whether or not anything holds it -- an unheld one
-is an authoritative NXDOMAIN, which is the same shape decision 11
-gives a forward miss. `bogus-priv` then covers only what is left:
+is an authoritative NXDOMAIN. That is *not* quite the shape decision
+11 gives a forward miss, and the difference is deliberate: a reverse
+denial carries `aa` and an **empty authority section**, with no SOA.
+A reverse zone here is derived from an interface's prefix rather than
+configured, so it has no row, no suffix, no TTL and no position to
+derive a serial from -- an SOA for it would be four invented facts --
+and `dns-reverse-from-a-lease-and-a-record` measured the reference
+emitting exactly that: NXDOMAIN, `aa` set, empty authority. Step 6f
+flagged this as a departure from this decision's first wording, and
+the measurement is why the wording changed rather than the code.
+`bogus-priv` then covers only what is left:
 RFC1918, CGNAT and link-local space *outside* the prefix. Two rules
 instead of one, and neither of them leaks the addressing plan.
 
@@ -867,7 +888,7 @@ point, if it is wanted, is 6c: see the back brief.
 | 6c | high | opus | none | The name a client asks for. Read decision 7 in full, finding 5, the `dhcp-ack-echoes-the-clients-host-name` and `dhcp-undecodable-option-value-still-answered` provenance rows, and 6a's row from measurement (x). Migration `0011_client_names.sql`: a `hostname` column on `lease`, and a column on `network` saying whether client-supplied names are accepted, defaulting to off -- follow `0009`'s shape, including its backfill, and take the schema to 11. Then the store side: the three collision rules in precedence order (static record over binding over incumbent lease), implemented where the name is *read* rather than where it is written, so that a binding configured after a lease took the name takes it back without a sweep. Validation per decision 7: one label, `[A-Za-z0-9-]` with no leading or trailing hyphen, at most 63 octets, no dot -- refused as a name while the lease is still granted. Then `teneral-dhcp`: `Request::hostname` at `teneral-dhcp/src/wire/request.rs:141` is currently read by nothing outside tests; pass it to the decision layer, store it on grant and renewal where the network accepts names, and echo option 12 in the ACK **only** where it was accepted. The echo is a wire-visible change, so `teneral/tests/differential/` gets a case and the provenance row is the measured one. Two networks, the same name, both clients: each keeps its own, and that is the test. Commit subject: "Let a client ask to be named." |
 | 6d | high | opus | none | The new resources over the wire. Read `docs/control-api.md` in full and decision 3. **Step 6b already did part of this row, because the compiler demanded it**: `ResourceKind` 6, 7 and 8 exist, the `Resource` oneof carries their messages, the converters are written and `teneral watch --kind` accepts them. Do not redo that work, and do not add a projected-record kind -- decision 3 explains why it must not have one. What is left for you is the operations. Messages and operations for the three writable resources, following `CreateBindingRequest` (`:908`) and `UpdateBindingRequest` (`:927`) for the shape, including the expected-cursor field and the reason the comment above `ListNetworksRequest` gives for one message per operation. **A projected record has no write operation**, and the refusal of one is a test: decision 3 is the reason, and a reviewer should reject a handler that creates a record. Which capability each operation needs goes in the one exhaustive `match` in `teneral-api` with no default arm, as `AGENTS.md` requires. The watch primitive delivers the new kinds; a projected record's event is the event of the binding or lease it derives from, and the page says so rather than implying a second event. Add `Diagnostics` fields 16 onward per decision 15 -- note 8 to 15 are held for other things and the comment at `:763` says what. Add client subcommands for every new operation: `teneral/src/cli.rs` and `client.rs`, and the test that names every operation in the schema rather than counting subcommands must still pass. Then the two gates finding 12 found unwired: add `scripts/check-store-trait.sh` and `scripts/check-api-docs.sh` as hooks in `.pre-commit-config.yaml`, which makes them CI-enforced because `ci.yml` runs `pre-commit run --all-files`. Both must pass, and `check-api-docs.sh` means `docs/control-api.md` is updated in this commit. Commit subject: "Serve zones and records over the control API." |
 | 6e | xhigh | opus | none | The DNS crate, and the question that could reshape the phase. Read decisions 2, 4, 11 and 16, and `PLAN-teneral-implementation-phase-01-research-spikes.md:684` onward -- the spike's working `main.rs` is quoted verbatim there and is the only tested example of this API in the project. **Establish the `ZoneHandler` trait's exact signature from the crate source in the build image before writing anything else**, and make a handler that answers one hard-coded name, served over loopback in a test. If a custom handler cannot be satisfied over an async store -- because the trait's lifetimes, its `Send` bounds or its return type will not take one -- **stop and report to the management session** rather than reaching for an `InMemoryZoneHandler` and a cache: decision 2 explains why that is a different phase shape rather than a fallback, and the risks section names it. Then: create `teneral-dns` with `publish = false`, `rust-version.workspace = true`, the workspace lints inherited, `teneral-store` as a dependency and **not** `teneral-api` -- read the comment in `teneral-dhcp/Cargo.toml:28` onward, which says why that line is load-bearing and what checks it. `hickory-server = "0.26.4"` with the feature set established empirically per decision 16, each feature recorded with what needed it. The handler answers forward A queries for a network's zone from the store: a static record, then a binding's hostname, then a lease's, with the precedence 6c implemented. Authoritative NXDOMAIN for a name in the zone that does not exist, NODATA with the SOA in the authority for a type the name does not hold (decision 11), and the SOA itself from decision 6 with the serial from decision 9. One `Catalog` per network per decision 4. Every test: two networks, the same zone suffix, the same name, different addresses -- and each gets its own. `make test` has loopback and may bind a privileged port but has **no network** (`docs/development.md:24`) and **no test may bind a listener in a process that spawns children** (`AGENTS.md`); read `stale_socket` in `teneral/tests/daemon.rs` for what that rules out. Commit subject: "Answer a network's own names from the store." |
-| 6f | high | opus | none | The forwarder, PTR and the hygiene rules. Read decisions 5, 10 and 13, and 6a's rows for measurements (iv), (v), (vi) and (vii). One `ForwardZoneHandler` per network, built from that network's upstream resolvers and registered at the root of its `Catalog` so that `Catalog::find` reaches it by walking labels off the query name -- the mechanism finding 9 describes. **One forwarder, and therefore one resolver cache, per network, never shared**: a cache keyed by name and shared between networks is this phase's signature leak, because a split-horizon name legitimately resolves differently in two networks, and the test is two networks whose stub upstreams return different answers for the same name. A network with no upstreams answers REFUSED outside its zones (decision 10). PTR: answered authoritatively for an address inside the arrival interface's own prefix, read from the interface as phase 5 reads the mask -- `docs/dhcpv4.md`'s paragraph on reading an interface's address being observation rather than state is the precedent and the reasoning carries over. `domain-needed`: a single-label query is not forwarded, and is answered NXDOMAIN. `bogus-priv`: a reverse query for RFC1918, CGNAT or link-local space outside the network's own prefix is not forwarded, and is answered NXDOMAIN. `local=` needs no code, because a per-network zone's miss is already authoritative -- say so in the documentation rather than implementing it twice. Every forwarder test points at a stub upstream the test binds on loopback itself, because `make test` runs `--network none`; a test that reaches a real resolver is a test that fails in CI. **The stub binds a distinct loopback address on port 53, not an ephemeral port**: 6b keyed an upstream resolver `(network, address)` with no port column, so a resolver is always reached on 53. `127.0.0.0/8` is all local and the build container's unprivileged ports start at zero, so `127.0.0.2:53` and `127.0.0.3:53` are two stubs. The master plan's *Future work* carries the column that would remove the constraint. Commit subject: "Forward what is not ours, and refuse what should not leave." |
+| 6f | high | opus | none | The forwarder, PTR and the hygiene rules. Read decisions 5, 10 and 13, and 6a's rows for measurements (iv), (v), (vi) and (vii). One `ForwardZoneHandler` per network, built from that network's upstream resolvers and registered at the root of its `Catalog` so that `Catalog::find` reaches it by walking labels off the query name -- the mechanism finding 9 describes. **One forwarder, and therefore one resolver cache, per network, never shared**: a cache keyed by name and shared between networks is this phase's signature leak, because a split-horizon name legitimately resolves differently in two networks, and the test is two networks whose stub upstreams return different answers for the same name. A network with no upstreams answers REFUSED outside its zones (decision 10). PTR: answered authoritatively for an address inside the arrival interface's own prefix, read from the interface as phase 5 reads the mask -- `docs/dhcpv4.md`'s paragraph on reading an interface's address being observation rather than state is the precedent and the reasoning carries over. `domain-needed`: a single-label query is not forwarded, and is answered NXDOMAIN. `bogus-priv`: a reverse query for RFC1918, CGNAT or link-local space outside the network's own prefix is not forwarded, and is answered NXDOMAIN. `local=` needs no code, because a per-network zone's miss is already authoritative -- say so in the documentation rather than implementing it twice. Every forwarder test points at a stub upstream the test binds on loopback itself, because `make test` runs `--network none`; a test that reaches a real resolver is a test that fails in CI. **The stub binds a distinct loopback address on port 53, not an ephemeral port**: 6b keyed an upstream resolver `(network, address)` with no port column, so a resolver is always reached on 53. `127.0.0.0/8` is all local and the build container's unprivileged ports start at zero, so `127.0.0.2:53` and `127.0.0.3:53` are two stubs. The master plan's *Future work* carries the column that would remove the constraint. Commit subject: "Forward what is not ours, refuse the rest." (the subject this row first carried was fifty-nine characters, and the convention wraps it at fifty) |
 | 6g | high | opus | none | The daemon. Read decision 4 and 8, and `teneral/src/cli.rs:41` (`ServeArgs`) and `teneral/src/dhcp.rs` for the pattern -- particularly the judgement beside `after()` that phase 5's review produced, which carries the approved network name rather than returning a yes, so a caller cannot answer from a name the judgement did not approve. Add `--dns-interface` (repeatable, mirroring `dhcp_interface` at `cli.rs:113`) and `--dns-port` (mirroring `dhcp_port` at `:121`, and existing for the same reason: a test must not take a well-known port). Per served interface: resolve the interface to the network that claimed it, build that network's `Catalog`, bind UDP **and TCP** on the interface's address, and hand both to `hickory_server::Server` via `register_socket` and `register_listener` -- already-bound sockets, which is the seam phase 8 needs and the reason this shape is chosen. TCP is the first listening TCP socket in this tree; `ARCHITECTURE.md` currently says the daemon "listens on no TCP port" and that sentence becomes false in this commit. Refuse to start when `--dns-interface` names an interface no network has claimed, naming it, as phase 5 does for DHCP. The startup line names, per served interface: the network, the namespace, the derived address and prefix, the zone suffixes, the upstream count and whether client names are accepted. `teneral serve` with no `--dns-interface` behaves exactly as before, proved by phase 5's and phase 4's own daemon tests passing unchanged. Option 15 per decision 8, which touches `teneral-dhcp`: the zone's suffix where the network has exactly one zone, nothing where it has none or several, logged once per network at startup, in the order 6a measured -- and if 6a could not measure the order, option 15 is not shipped and the deferral is written into the master plan's *Future work*. The capability set for DNS alone is `CAP_NET_BIND_SERVICE` and nothing else: no `AF_PACKET`, so no `CAP_NET_RAW`, which is worth stating because it is less than DHCP needs. Commit subject: "Serve DNS on the interfaces an operator names." |
 | 6h | high | opus | none | The lab again, and the rig. Read decisions 1, 12 and 14. **Check the lab from 6a still exists before anything else** -- `sf-client instance list` and grep for the identifier 6a recorded -- and redeploy if it does not, saying so in the execution notes, because finding 1 is that this has already happened once. Run teneral in it serving DNS on both overlapping `10.0.0.0/24` networks from one process, as the uid 1000 holding `cap_net_bind_service` and nothing else, with a zone on each network holding the same suffix and the same name at different addresses. Capture `dig` from a client in each namespace and confirm each gets its own network's answer; read the DNS counters and the wrong-network counter from the running daemon and record them. Then extend the rig per decision 12: `teneral/tests/differential/dns.rs` beside `dhcpv4.rs`, a DNS fixture shape (query and reply as wire bytes with a decoded rendering, no Ethernet frame -- decision 12 says why), a field-wise comparison over header flags, counts, each section's records and the TTLs that reports every difference, and a `protocol` key on a case with the harness refusing a case whose protocol has no subject. Turn 6a's captures into cases, each citing the `dns-` rows it is evidence for; the harness already fails a case citing no row or a row not in the table. Record the measurement decision 14 asks for: sustained queries per second for a local name and for a forwarded one, with the method. Then **tear the lab down** and confirm it is gone. Commit subject: "Compare teneral's DNS bytes with dnsmasq's." |
 | 6i | medium | sonnet | none | Documentation and fold-back. This step writes no front-end code. (1) `docs/dns.md`: the front-end as a reference for somebody with no plan in hand -- the shape (a `ZoneHandler` over the store, one `Catalog` per network, and why the socket is what picks it), what is answered authoritatively and what is forwarded, the zone resource and what is derived from it rather than configured, the SOA and the serial with the wrapping arithmetic decision 9 names, the projected records and their TTL with the revocation argument, the client-supplied name with its opt-in and its three collision rules, REFUSED for an authoritative-only network, the `domain-needed` and `bogus-priv` equivalents, NODATA against NXDOMAIN, the capability set and how to run it by hand, and the limits -- no DNSSEC, no AAAA, no zone transfer, no DoT or DoH. (2) `ARCHITECTURE.md`: the front-end layer's second member exists, and two sentences there are now false and must be corrected rather than appended to -- "DNS, TFTP and the metadata service are not built" and the control plane's "it does not serve zones, records or content blobs, which the store does not hold, and it listens on no TCP port". This is a shape change, so it belongs there. (3) `AGENTS.md`: only conventions that changed -- a fifth crate, and the rule that a name is a projection and never a row. Nothing else; every line there costs context on every task. (4) `docs/development.md`: the new crate in the layout, and that a DNS test may bind a privileged port on loopback but may not reach an upstream, so a forwarder test carries its own stub. (5) `docs/differential-rig.md`: the rig speaks two protocols, what a DNS case carries and how it differs from a DHCPv4 one. (6) Fold back into the master plan: phase 6's row, the *Future work* entries this phase closes or rewrites -- the "nobody has measured dnsmasq's DNS side" entry, which this phase closes -- and new entries written **in full** rather than named: the per-network footprint decision 4 accepts, the store-read-per-query figure decision 14 produced with what it implies, the client-name questions decision 7 did not answer (a name released when a lease lapses, a name that collides across a binding added later), and anything 6a could not measure. Commit subject: "Document the DNS front-end." |
@@ -1496,3 +1517,77 @@ or transfers. `AGENTS.md` and `ARCHITECTURE.md` were corrected again
 on 6b's precedent, which also retired a stale sentence claiming the
 repository has no remote and that no CI lane has ever run; four
 merged pull requests say otherwise.
+
+**2026-11-30, AEDT. Step 6f: what is ours is answered, what is not
+is forwarded, and what should not leave does not.** Migration 0012
+adds `binding_by_address`, taking the schema to 12 and closing the
+gap this session found while checking the step's premises: a
+reservation can now answer its own address's reverse query.
+`published_address` is the probe, and its shape is better than the
+brief asked for. It does not restate the forward precedence; it
+gathers candidate names by address in precedence order and puts each
+back through `published_name`, keeping the first whose forward
+answer actually contains the address. One rule, asked from two
+sides, with a consequence worth having: a PTR can only ever name a
+host whose own A record is that address at that instant, so the two
+directions cannot disagree.
+
+466 tests pass, up from 441. The `resolver` feature costs thirteen
+compiled crates, and a clean build into a fresh target directory
+printed 155 compile lines with **zero** for `ring`, `untrusted`,
+`rustls`, `aws-lc`, `openssl` or `webpki` -- which this session
+confirmed from its own build log, the lockfile entries for `ring`
+and `untrusted` still being the weak-feature artefacts step 6e
+diagnosed.
+
+Two plan corrections came out of it, both because the step followed
+a measurement over this plan's prose. EDE 14 does not ship:
+`hickory-proto` has no extended-error variant, and the response's
+EDNS is built inside hickory's own request handling where only NSID
+can be inserted and a zone handler cannot reach. Both blockers were
+verified in the crate source by this session rather than taken on
+trust, and the decision now records it with the gap in *Future
+work*. And a reverse denial carries `aa` with an **empty authority
+and no SOA**, where decision 17 had implied the forward miss's SOA:
+a reverse zone is derived from an interface's prefix, so it has no
+row, no suffix, no TTL and no position to make a serial from, and an
+SOA for it would be four invented facts. The measured row says
+NXDOMAIN, `aa` set, empty authority. The wording changed, not the
+code.
+
+The isolation test is the one this phase exists for, and the step
+checked that it has teeth rather than that it passes: two networks
+whose stub upstreams answer `shared.example` differently, asked in
+both orders, each getting its own answer -- and sharing one
+forwarder behind both catalogs through a `OnceLock` made it fail
+with the two addresses swapped. `catalog.rs` was restored from a
+copy taken first.
+
+Proving a query did not leave is done properly: every stub counts
+the names it was asked, and `asked_nothing()` is the assertion, so a
+hygiene rule cannot pass by the stub being unreachable. The single
+label, seven private and link-local reverse addresses outside the
+prefix, and an unheld address inside it are each answered locally
+with nothing asked, while a public reverse query in the same test
+*is* asked -- which is what makes the negative meaningful. The
+`local=` equivalent needed no code, as decision 12 predicted, and is
+asserted anyway.
+
+Nine judgements accepted, three worth a reader's time. A reverse
+zone can only be cut at an octet, so a prefix that is not
+octet-aligned is answered under the enclosing zone and all of it
+denied authoritatively rather than forwarded -- the conservative half
+of the trade. The single-label guard is registered only where a
+network forwards, while the private-reverse zones are registered
+always, so that answer does not depend on whether an upstream
+happens to be configured. And an operator's zone whose suffix is a
+reverse name beats the derived one, which falls out of registration
+order and is deterministic.
+
+One pre-existing test broke and was repaired rather than patched:
+`schema.rs`'s upgrade test composed its hand-written event states as
+a build at schema 9 wrote them, which stopped being
+`SCHEMA_VERSION - 1` once 0011 landed. Its states are now composed
+as a build at 11 does, and its assertions say that this migration
+rewrites no event state -- which is the thing that test exists to
+check.

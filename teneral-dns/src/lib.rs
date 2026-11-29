@@ -26,10 +26,18 @@
 //! # One catalog per network
 //!
 //! [`catalog_for`] builds a catalog holding one handler per zone the
-//! network publishes. A socket is created per served interface and an
-//! interface belongs to exactly one network, so the socket carries the
-//! network: there is no lookup between a datagram and a zone that
-//! could choose wrongly. See [`catalog`] for what that reads and when.
+//! network publishes, the reverse name space of the arrival interface's
+//! prefix, and that network's own forwarder. A socket is created per
+//! served interface and an interface belongs to exactly one network, so
+//! the socket carries the network: there is no lookup between a
+//! datagram and a zone that could choose wrongly. See [`catalog`] for
+//! what that reads and when.
+//!
+//! The forwarder is the one piece of this that would leak between
+//! networks without being asked to, because the resolver inside it
+//! holds a cache keyed by name. There is one per network, built from
+//! that network's own rows, and nothing here holds one two networks can
+//! reach. [`upstream`] says why that is the whole of the argument.
 //!
 //! # What is answered
 //!
@@ -41,6 +49,29 @@
 //! A type a held name does not carry is NOERROR with an empty answer
 //! section and the zone's SOA in the authority section, because
 //! NXDOMAIN would make a client give up on every type at once.
+//!
+//! Reverse queries for the addresses the arrival interface serves, out
+//! of the same three sources asked from the other side, and never
+//! forwarded -- whether or not anything holds the address. See
+//! [`reverse`].
+//!
+//! # What is forwarded, and what is not
+//!
+//! Everything else, where the network has upstream resolvers
+//! configured, and nothing at all where it has none: such a network
+//! answers REFUSED outside its own zones, which is the true statement
+//! and tells a client to use another resolver. Two names are never
+//! forwarded even where there is a forwarder: a name of a single label,
+//! and a reverse name in private, shared or link-local space that is
+//! not this interface's. Both are denied locally.
+//!
+//! There is a third rule that needs no code. A name inside a zone this
+//! network publishes that nothing holds is already an authoritative
+//! denial rather than a forward, because the zone handler answers it --
+//! so "serve this domain locally and never ask anybody else about it",
+//! which the reference implementation has a switch for, is what a
+//! per-network zone *is* here. Implementing it twice would be writing
+//! the same rule in a second place for it to disagree with the first.
 //!
 //! # What is not
 //!
@@ -64,10 +95,16 @@
 pub mod catalog;
 pub mod error;
 pub mod handler;
+pub mod prefix;
+pub mod reverse;
+pub mod upstream;
 
 pub use catalog::catalog_for;
 pub use error::{Error, Result};
 pub use handler::StoreZoneHandler;
+pub use prefix::Prefix;
+pub use reverse::{PrivateReverseZoneHandler, ReverseZoneHandler};
+pub use upstream::{SingleLabelZoneHandler, forwarder_for};
 
 /// The DNS library this front-end is built on, re-exported so that a
 /// consumer binding sockets and running a server does not have to

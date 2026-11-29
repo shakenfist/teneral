@@ -416,6 +416,33 @@ fn live_lease(
     }
 }
 
+/// The name the client holding `address` asked to be called, if there
+/// is a live lease on it and it asked.
+///
+/// The reverse direction of [`name_holder`], and the lease's half of
+/// the reverse probe: a lease is keyed `(network, address)`, so this is
+/// the one source of a name that a reverse query can reach by its own
+/// primary key.
+///
+/// A candidate rather than an answer. Whether the network *publishes*
+/// the name is decided where every other name question is -- a record
+/// an operator wrote, or a binding's host name, takes a label from a
+/// lease, and the network's switch may not accept a client's name at
+/// all -- so this reports what the client asked for and the precedence
+/// in `ops` decides what comes of it.
+///
+/// Only a live lease, for [`name_holder`]'s reason: a lapsed row is one
+/// nothing holds the address under, so a name read out of it would
+/// publish an address that is free.
+pub(crate) fn name_at_address(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    now: i64,
+    address: Ipv4Addr,
+) -> Result<Option<String>> {
+    Ok(live_lease(conn, reading, now, address)?.and_then(|lease| lease.hostname))
+}
+
 /// Whether a client presenting `identity` is the holder of `lease`.
 ///
 /// By whether it still presents the attribute the lease was recorded

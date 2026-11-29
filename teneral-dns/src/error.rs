@@ -41,6 +41,39 @@ pub enum Error {
         /// What would not parse, and why.
         detail: String,
     },
+
+    /// A served interface's prefix is not one a reverse zone can be
+    /// derived from.
+    ///
+    /// Configuration rather than traffic, like the suffix above: the
+    /// prefix is read from the interface the operator asked to serve,
+    /// so this is a refusal to start on that interface rather than an
+    /// answer to anybody.
+    Prefix {
+        /// The interface's network address.
+        address: std::net::Ipv4Addr,
+        /// How many bits of mask it carries.
+        length: u8,
+        /// Why no reverse zone follows from it.
+        detail: String,
+    },
+
+    /// A forwarder could not be built from a network's upstream
+    /// resolvers.
+    ///
+    /// The resolvers are store state, so this is a configured value no
+    /// forwarder can be made from -- not a failure to reach one. An
+    /// upstream that is unreachable is an answer, arriving as SERVFAIL
+    /// on the wire, and does not come through here.
+    Forwarder {
+        /// The network whose resolvers these are.
+        network: String,
+        /// How many of them there are, because the usual cause is the
+        /// shape of the list rather than one entry in it.
+        resolvers: usize,
+        /// What the library said.
+        detail: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +84,23 @@ impl fmt::Display for Error {
                 f,
                 "the zone {suffix:?} cannot be answered from, because {detail}"
             ),
+            Error::Prefix {
+                address,
+                length,
+                detail,
+            } => write!(
+                f,
+                "the prefix {address}/{length} cannot be served, because {detail}"
+            ),
+            Error::Forwarder {
+                network,
+                resolvers,
+                detail,
+            } => write!(
+                f,
+                "the {resolvers} upstream resolver(s) configured on the network {network:?} \
+                 cannot be forwarded to, because {detail}"
+            ),
         }
     }
 }
@@ -59,7 +109,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Store(error) => Some(error),
-            Error::Suffix { .. } => None,
+            // Each of these carries what it was told as text rather
+            // than as a source, because what it was told came from a
+            // library whose error type is not this crate's to expose.
+            Error::Suffix { .. } | Error::Prefix { .. } | Error::Forwarder { .. } => None,
         }
     }
 }

@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -83,6 +83,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 11,
         sql: include_str!("migrations/0011_client_names.sql"),
+    },
+    Migration {
+        version: 12,
+        sql: include_str!("migrations/0012_reverse_names.sql"),
     },
 ];
 
@@ -244,9 +248,10 @@ mod tests {
             // The events carry the keys a build at the previous
             // version wrote, which is what makes this a database in
             // use rather than one assembled for the test. A build that
-            // knew about the network's lease time put it in the state
-            // it composed, so these rows do too, and the deletion's
-            // state is its absence.
+            // knew about the network's lease time, the switch for the
+            // name a client asks to be called, and the name itself put
+            // all three in the states it composed, so these rows do
+            // too -- and the deletion's state is its absence.
             connection
                 .execute_batch(
                     "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
@@ -263,6 +268,7 @@ mod tests {
                          (network, kind, resource_id, state, recorded_at, actor)
                      VALUES ('alpha', 'network', 'alpha',
                              json_object('name', 'alpha', 'lease_seconds', 43200,
+                                         'accept_client_names', json('false'),
                                          'written_by', 'peer:0'),
                              1700000000, 'peer:0'),
                             ('alpha', 'lease', '10.0.0.10',
@@ -271,6 +277,7 @@ mod tests {
                                          'holder_value', 'aa:bb:cc:dd:ee:ff',
                                          'lease_id', 0, 'acquired_at', 1700000000,
                                          'expires_at', 1700043200,
+                                         'hostname', NULL,
                                          'written_by', 'peer:0'),
                              1700000000, 'peer:0'),
                             ('alpha', 'network', 'alpha', NULL, 1700000001, 'peer:0');",
@@ -372,9 +379,12 @@ mod tests {
         // would stop a watch resuming across it. Compared as text,
         // because that is how a snapshot and an event of one write are
         // compared, and a key has to sit where the writer puts it
-        // rather than merely be present. The migration that does
-        // rewrite these states is two versions back now; the test
-        // below starts from before it and is about that.
+        // rather than merely be present. The last migration that
+        // rewrote these states is three versions back now, and this
+        // version's rewrites nothing at all -- it adds an index -- so
+        // what these two assertions say is that the states came through
+        // the upgrade exactly as they were written. The test below
+        // starts from before the rewrites and is about those.
         let states: Vec<Option<String>> = connection
             .prepare("SELECT state FROM event_log WHERE kind = 'network' ORDER BY seq")
             .unwrap()
@@ -395,13 +405,13 @@ mod tests {
             ]
         );
 
-        // And the lease event carries the name key the writers now
-        // compose, as a null rather than as an absence: a consumer
-        // applies a state as a resource's whole description and
-        // refuses one whose keys are not the keys this build writes,
-        // so a key missing here is a watch that cannot resume across
-        // the upgrade. Null is also what was true -- the lease was
-        // taken by a client that could not ask for a name.
+        // And the lease event still carries the name key, as a null
+        // rather than as an absence: a consumer applies a state as a
+        // resource's whole description and refuses one whose keys are
+        // not the keys this build writes, so a key missing here is a
+        // watch that cannot resume across the upgrade. Null is also
+        // what was true -- the lease was taken by a client that had
+        // not asked for a name.
         let lease_state: Option<String> = connection
             .query_row(
                 "SELECT state FROM event_log WHERE kind = 'lease'",

@@ -1253,6 +1253,35 @@ pub trait ReadHandle: Send {
     /// asked with a whole owner name rather than with a label.
     async fn published_name(&self, network: &str, name: &str) -> Result<Option<NameAnswer>>;
 
+    /// What `network` answers for `address`, if anything.
+    ///
+    /// Serves demand 4, and it is the reverse probe a DNS front-end
+    /// asks per query: [`ReadHandle::published_name`] asked from the
+    /// other side. The three sources of a name are reached by address
+    /// -- a record by the index over its data, a binding by the index
+    /// over its address, a lease by its own primary key -- and each
+    /// name they offer is put to the forward probe and kept only if the
+    /// forward answer carries this address back.
+    ///
+    /// So the precedence is not written twice, and the name a reverse
+    /// query is answered with is a name whose own address record is
+    /// this address at this instant. That is the property worth having:
+    /// a reverse rule of its own could answer with a name the forward
+    /// rule gives to another machine, which is a wrong answer in the
+    /// direction people put into access-control lists.
+    ///
+    /// The [`NameAnswer`] is the forward one, so the origin comes with
+    /// it and a reverse record derived from a lease can be given the
+    /// same lifetime as the forward one without a second question.
+    /// Where several names answer with the address, the precedence
+    /// decides: an operator's record, then a binding's host name, then
+    /// a client's own.
+    async fn published_address(
+        &self,
+        network: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<NameAnswer>>;
+
     /// Every resolver `network` forwards to, lowest address first.
     ///
     /// Serves demand 4. An empty list is a complete answer and the

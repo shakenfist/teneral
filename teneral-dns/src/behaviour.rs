@@ -28,8 +28,9 @@ use hickory_server::zone_handler::{
 use teneral_store::BindingStore;
 
 use crate::test_support::{
-    AA, ALPHA, ALPHA_ADDRESS, BETA, BETA_ADDRESS, LABEL, LEASE_SECONDS, Lab, NAME, NOERROR,
-    NXDOMAIN, QR, RA, RD, REFUSED, Reply, SUFFIX, ZONE_TTL, bind_serving, operator, reply_from,
+    AA, ALPHA, ALPHA_ADDRESS, ALPHA_UPSTREAM_ANSWER, BETA, BETA_ADDRESS, BETA_UPSTREAM_ANSWER,
+    LABEL, LEASE_SECONDS, Lab, NAME, NOERROR, NXDOMAIN, OUTSIDE, QR, RA, RD, REFUSED, Reply,
+    SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator, reply_from,
 };
 
 /// The hardware address a test's client presents in alpha.
@@ -880,5 +881,433 @@ async fn a_zone_transfer_is_refused_in_both_networks() {
 
         assert_eq!(reply.header.rcode(), REFUSED);
         assert_eq!(reply.header.counts(), (1, 0, 0, 0));
+    }
+}
+
+// ---------------------------------------------------------------------
+// What an address is called.
+// ---------------------------------------------------------------------
+
+/// The reverse name of an address, as a client asks it.
+fn reverse(address: Ipv4Addr) -> String {
+    let [a, b, c, d] = address.octets();
+
+    format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+}
+
+#[tokio::test]
+async fn one_address_reverses_to_each_networks_own_name() {
+    // The reverse of the forward case this crate exists for: one
+    // address, held in both networks, under two different names. An
+    // index on a record's data alone, or a handler that did not carry
+    // its network, would answer both with whichever row it reached
+    // first -- and a PTR is the answer people put into access-control
+    // lists.
+    let lab = Lab::new("reverse-two-networks").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, "kettle.lan", ALPHA_ADDRESS).await;
+
+    let served = lab.serve().await;
+    let asked = reverse(ALPHA_ADDRESS);
+
+    for (listener, expected) in [
+        (&served.alpha, "printer.lan."),
+        (&served.beta, "kettle.lan."),
+    ] {
+        let reply = listener.reply(&asked, RecordType::PTR).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert!(
+            reply.header.authoritative(),
+            "the prefix is this interface's, so this daemon is the authority for its names"
+        );
+        assert_eq!(reply.header.counts(), (1, 1, 0, 0));
+        assert_eq!(reply.ptr_names(), vec![expected.to_owned()]);
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_and_a_lease_reverse_with_the_lifetimes_their_origins_imply() {
+    // The TTL split, in the reverse direction, in one process on one
+    // address. The probe hands back the forward answer, so the two
+    // directions cannot disagree about how long a name may be cached --
+    // which is the reason the reverse record is derived from that
+    // answer rather than from a reverse rule of its own.
+    let lab = Lab::new("reverse-ttl-split").await;
+    lab.accept_client_names(ALPHA).await;
+    lab.lease(ALPHA, ALPHA_MAC, ALPHA_ADDRESS, LABEL).await;
+    lab.binding(BETA, BETA_MAC, ALPHA_ADDRESS, LABEL).await;
+
+    let served = lab.serve().await;
+    let asked = reverse(ALPHA_ADDRESS);
+
+    let alpha = served.alpha.reply(&asked, RecordType::PTR).await;
+    assert_eq!(alpha.ptr_names(), vec![format!("{NAME}.")]);
+    assert_eq!(
+        alpha.answer_ttls(),
+        vec![0],
+        "a lease can be revoked by one API call, so nothing may cache its name"
+    );
+
+    let beta = served.beta.reply(&asked, RecordType::PTR).await;
+    assert_eq!(beta.ptr_names(), vec![format!("{NAME}.")]);
+    assert_eq!(
+        beta.answer_ttls(),
+        vec![ZONE_TTL],
+        "an operator wrote the reservation, so the zone's lifetime is honest"
+    );
+}
+
+#[tokio::test]
+async fn a_type_a_reverse_name_does_not_hold_is_nodata_and_the_name_still_reverses() {
+    let lab = Lab::new("reverse-nodata").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, "kettle.lan", ALPHA_ADDRESS).await;
+
+    let served = lab.serve().await;
+    let asked = reverse(ALPHA_ADDRESS);
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply(&asked, RecordType::A).await;
+
+        assert_eq!(
+            reply.header.rcode(),
+            NOERROR,
+            "the name exists and holds no address record"
+        );
+        assert_eq!(reply.header.counts(), (1, 0, 0, 0));
+
+        // And the PTR is still there, which is what makes the reply
+        // above an absence of a type rather than of a name.
+        assert_eq!(
+            listener
+                .reply(&asked, RecordType::PTR)
+                .await
+                .header
+                .counts(),
+            (1, 1, 0, 0)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// What leaves the box, and what does not.
+//
+// Every test below binds its own stub upstream on a loopback address of
+// its own, because `make test` has no network. Each asserts the answer
+// *and* what the stub was asked, because a front-end that forwarded a
+// query and then denied the name anyway would satisfy the first
+// assertion and fail the rule.
+// ---------------------------------------------------------------------
+
+/// Two stubs, one per network, answering the same name differently, and
+/// both networks configured to forward to their own.
+///
+/// Returned rather than held in the fixture because the stubs have to
+/// exist before the catalogs are built: the resolvers are read when the
+/// catalog is, which is the same bound the zone list has.
+async fn two_upstreams(lab: &Lab) -> (StubUpstream, StubUpstream) {
+    let alpha = StubUpstream::answering(OUTSIDE, ALPHA_UPSTREAM_ANSWER).await;
+    let beta = StubUpstream::answering(OUTSIDE, BETA_UPSTREAM_ANSWER).await;
+
+    lab.resolver(ALPHA, alpha.address()).await;
+    lab.resolver(BETA, beta.address()).await;
+
+    (alpha, beta)
+}
+
+#[tokio::test]
+async fn two_networks_forwarding_one_name_each_get_their_own_upstreams_answer() {
+    // The test that a resolver cache is not shared, which is this
+    // front-end's one piece of state that would leak between networks
+    // without anybody writing a line of code to make it. The two
+    // upstreams answer *one name* with two different addresses, which is
+    // the ordinary split-horizon case, and a cache keyed by name behind
+    // both catalogs would answer the second network with the first
+    // one's value.
+    let lab = Lab::new("forward-cache").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+
+    let served = lab.serve().await;
+
+    // Both orders, twice each: the first round fills whatever caches
+    // exist and the second is the one that would come out of them.
+    for round in 0..2 {
+        for (listener, expected) in [
+            (&served.alpha, ALPHA_UPSTREAM_ANSWER),
+            (&served.beta, BETA_UPSTREAM_ANSWER),
+        ] {
+            let reply = listener.reply(OUTSIDE, RecordType::A).await;
+            assert_eq!(reply.addresses(), vec![expected], "round {round}");
+        }
+
+        for (listener, expected) in [
+            (&served.beta, BETA_UPSTREAM_ANSWER),
+            (&served.alpha, ALPHA_UPSTREAM_ANSWER),
+        ] {
+            let reply = listener.reply(OUTSIDE, RecordType::A).await;
+            assert_eq!(reply.addresses(), vec![expected], "round {round}, reversed");
+        }
+    }
+
+    // And each stub was asked by its own network only, which is the
+    // same property read from the other end: a shared cache would show
+    // up here as one stub asked and the other never.
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        assert!(
+            upstream.asked().iter().all(|name| name == OUTSIDE),
+            "{:?}",
+            upstream.asked()
+        );
+        assert!(!upstream.asked().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_answer_carries_the_upstreams_lifetime_and_no_authority_of_ours() {
+    let lab = Lab::new("forward-shape").await;
+    let (_alpha_upstream, _beta_upstream) = two_upstreams(&lab).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply(OUTSIDE, RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert!(
+            !reply.header.authoritative(),
+            "a forwarded answer is somebody else's, and saying otherwise would be a claim \
+             this daemon cannot make"
+        );
+        assert_eq!(
+            reply.header.flags & RA,
+            RA,
+            "a network that forwards does offer recursion"
+        );
+        assert_eq!(
+            reply.answer_ttls(),
+            vec![UPSTREAM_TTL],
+            "the lifetime is the upstream's, not this zone's and not zero"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_network_with_no_upstreams_refuses_what_the_other_forwards() {
+    // Decided by configuration and nothing else: one network forwards
+    // and the other does not, in one process, for one name. REFUSED is
+    // the honest answer for the second -- there is a policy here and
+    // not a failure, and a client retrying a SERVFAIL retries forever.
+    let lab = Lab::new("no-upstream").await;
+    let upstream = StubUpstream::answering(OUTSIDE, ALPHA_UPSTREAM_ANSWER).await;
+    lab.resolver(ALPHA, upstream.address()).await;
+
+    let served = lab.serve().await;
+
+    let alpha = served.alpha.reply(OUTSIDE, RecordType::A).await;
+    assert_eq!(alpha.addresses(), vec![ALPHA_UPSTREAM_ANSWER]);
+
+    let beta = served.beta.reply(OUTSIDE, RecordType::A).await;
+    assert_eq!(beta.header.rcode(), REFUSED);
+    assert_eq!(beta.header.counts(), (1, 0, 0, 0));
+
+    // And the network that forwards nowhere sent nothing to the other
+    // network's resolver, which is what a configured upstream being
+    // per-network means.
+    assert!(
+        upstream.asked().iter().all(|name| name == OUTSIDE),
+        "{:?}",
+        upstream.asked()
+    );
+}
+
+#[tokio::test]
+async fn a_single_label_query_is_denied_locally_while_a_dotted_one_is_forwarded() {
+    // The reference implementation forwards a single-label name by
+    // default and has a switch that stops it; the client is told
+    // NXDOMAIN either way, so the difference is invisible to the client
+    // and visible only on the wire going out. Here there is no switch,
+    // and the stub is what sees the difference.
+    let lab = Lab::new("single-label").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply("single", RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NXDOMAIN);
+        assert!(
+            !reply.header.authoritative(),
+            "this daemon is not the authority for the root, and says so"
+        );
+        assert_eq!(reply.header.counts(), (1, 0, 0, 0));
+    }
+
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        upstream.asked_nothing();
+    }
+
+    // The dotted name goes out, in both networks, which is what says
+    // the denial above is a rule about one shape of name rather than a
+    // forwarder that is not working.
+    for listener in [&served.alpha, &served.beta] {
+        assert_eq!(
+            listener.reply(OUTSIDE, RecordType::A).await.header.rcode(),
+            NOERROR
+        );
+    }
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        assert!(upstream.asked().contains(&OUTSIDE.to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn an_unheld_address_in_our_own_prefix_is_denied_locally_and_never_asked_about() {
+    // The leak this handler closes. By default the reference
+    // implementation forwards a reverse query for an address inside its
+    // own served prefix that it holds no record for, which tells
+    // whoever the upstream is which of one's own addresses are unused,
+    // one query at a time.
+    let lab = Lab::new("reverse-unheld").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+
+    let served = lab.serve().await;
+    let unheld = reverse(Ipv4Addr::new(10, 0, 0, 77));
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply(&unheld, RecordType::PTR).await;
+
+        assert_eq!(reply.header.rcode(), NXDOMAIN);
+        assert!(
+            reply.header.authoritative(),
+            "nothing outside this daemon can say what an address on its own link is called"
+        );
+        assert_eq!(
+            reply.header.counts(),
+            (1, 0, 0, 0),
+            "a reverse zone nobody configured has no SOA to deny with"
+        );
+    }
+
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        upstream.asked_nothing();
+    }
+
+    // While the address each network *does* hold still reverses, so the
+    // denials above are not a handler that answers nothing.
+    assert_eq!(
+        served
+            .alpha
+            .reply(&reverse(ALPHA_ADDRESS), RecordType::PTR)
+            .await
+            .ptr_names(),
+        vec![format!("{NAME}.")]
+    );
+    assert_eq!(
+        served
+            .beta
+            .reply(&reverse(BETA_ADDRESS), RecordType::PTR)
+            .await
+            .ptr_names(),
+        vec![format!("{NAME}.")]
+    );
+}
+
+#[tokio::test]
+async fn a_reverse_query_for_private_space_that_is_not_ours_is_denied_locally() {
+    // The other half of the reverse rule. These addresses are not on
+    // this link, so only whoever runs the network they are on could say
+    // what they are called -- and asking an upstream resolver tells it
+    // about addressing it has no business knowing. Note the first case:
+    // inside 10/8, which this interface's prefix is cut out of, and
+    // outside the prefix itself.
+    let lab = Lab::new("bogus-priv").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+
+    let served = lab.serve().await;
+
+    for address in [
+        Ipv4Addr::new(10, 1, 2, 3),
+        Ipv4Addr::new(172, 16, 0, 1),
+        Ipv4Addr::new(172, 31, 255, 254),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(169, 254, 1, 1),
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(100, 127, 255, 254),
+    ] {
+        for listener in [&served.alpha, &served.beta] {
+            let reply = listener.reply(&reverse(address), RecordType::PTR).await;
+
+            assert_eq!(reply.header.rcode(), NXDOMAIN, "{address}");
+            assert_eq!(reply.header.counts(), (1, 0, 0, 0), "{address}");
+        }
+    }
+
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        upstream.asked_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_reverse_query_for_a_public_address_is_forwarded() {
+    // The bound on the rule above, and the reason it is a list of
+    // ranges rather than "no reverse query ever leaves": a reverse
+    // query for a public address has an authority somewhere, and a
+    // client on a network that forwards is entitled to the answer.
+    let lab = Lab::new("reverse-public").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+
+    let served = lab.serve().await;
+    let asked = reverse(Ipv4Addr::new(1, 1, 1, 1));
+
+    for listener in [&served.alpha, &served.beta] {
+        // The stub holds no PTR, so the answer itself is a denial. What
+        // is asserted is the question having been asked.
+        let reply = listener.reply(&asked, RecordType::PTR).await;
+        assert_eq!(reply.header.rcode(), NXDOMAIN);
+        assert!(!reply.header.authoritative());
+    }
+
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        assert!(
+            upstream.asked().contains(&asked),
+            "{:?} does not include {asked}",
+            upstream.asked()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_miss_inside_a_published_zone_is_not_forwarded_although_the_network_forwards() {
+    // The rule that needed no code. "Serve this domain locally and
+    // never ask anybody else about it" is what a per-network zone *is*
+    // here: the zone handler answers a miss inside its own suffix
+    // authoritatively, so there is nothing left for a second rule to
+    // do. This is that claim asserted rather than asserted in prose --
+    // both networks forward, and neither forwards this.
+    let lab = Lab::new("local-zone").await;
+    let (alpha_upstream, beta_upstream) = two_upstreams(&lab).await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply("nothing.lan", RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NXDOMAIN);
+        assert!(reply.header.authoritative());
+        // The zone's own SOA, which is what distinguishes this denial
+        // from the reverse one above: a forward zone is a resource an
+        // operator created and has a lifetime to deny for.
+        assert_eq!(reply.header.counts(), (1, 0, 1, 0));
+        assert_eq!(reply.authority_soa().mname.to_ascii(), "lan.");
+    }
+
+    for upstream in [&alpha_upstream, &beta_upstream] {
+        upstream.asked_nothing();
     }
 }
