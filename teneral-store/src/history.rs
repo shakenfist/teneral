@@ -826,6 +826,8 @@ fn position_as_sequence(cursor: &Cursor) -> Result<i64> {
 /// The network itself. Its name is both the network column and the
 /// identity, which is why it appears twice.
 const SNAPSHOT_NETWORK: &str = "SELECT json_object('name', name, 'lease_seconds', lease_seconds,
+                        'accept_client_names',
+                        json(iif(accept_client_names, 'true', 'false')),
                         'written_by', written_by),
             cursor_seq, name, written_by, name
      FROM network WHERE name = ?1";
@@ -865,7 +867,7 @@ const SNAPSHOT_LEASES: &str =
     "SELECT json_object('network', network, 'address', address, 'holder_kind', holder_kind,
                         'holder_value', holder_value, 'lease_id', lease_id,
                         'acquired_at', acquired_at, 'expires_at', expires_at,
-                        'written_by', written_by),
+                        'hostname', hostname, 'written_by', written_by),
             cursor_seq, network, written_by, address
      FROM lease WHERE network = ?1";
 

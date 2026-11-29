@@ -461,6 +461,11 @@ async fn every_write_is_confirmed_at_the_position_it_was_assigned_and_names_its_
             name: "gamma".to_owned(),
             expected: Some(created.clone()),
             lease_seconds: 7_200,
+            // Turned on in the same write, because this operation
+            // sets the whole of what a network configures: a test
+            // that left it out would be asserting that the daemon
+            // keeps a value the caller did not send.
+            accept_client_names: true,
         }))
         .await
         .expect("a write is confirmed");
@@ -481,6 +486,7 @@ async fn every_write_is_confirmed_at_the_position_it_was_assigned_and_names_its_
         other => panic!("that answer carried {other:?} rather than a network"),
     };
     assert_eq!(found.lease_seconds, 7_200);
+    assert!(found.accept_client_names);
     assert_eq!(found.cursor, Some(configured.clone()));
 
     let answer = connection

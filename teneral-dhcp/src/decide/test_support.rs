@@ -352,10 +352,88 @@ impl Lab {
             .expect("a network the fixture created");
         drop(view);
 
+        // The client-name switch is passed back as it was found. One
+        // operation sets the whole of what a network configures, so a
+        // helper that sent the default here would silently turn the
+        // switch off in a test that had just turned it on.
         self.store
-            .update_network(&operator(), network, &found.cursor, seconds)
+            .update_network(
+                &operator(),
+                network,
+                &found.cursor,
+                seconds,
+                found.accept_client_names,
+            )
             .await
             .expect("a lease time");
+    }
+
+    /// Have `network` accept the name a client asks to be called,
+    /// keeping the lease time it already has.
+    ///
+    /// Off is every network's default, so a test about client names
+    /// turns it on deliberately -- which is also what an operator
+    /// does, and is why the default is not a thing the fixture hides.
+    pub(crate) async fn accept_client_names(&self, network: &str) {
+        let view = self.store.read().await.expect("a view");
+        let found = view
+            .network(network)
+            .await
+            .expect("the network")
+            .expect("a network the fixture created");
+        drop(view);
+
+        self.store
+            .update_network(
+                &operator(),
+                network,
+                &found.cursor,
+                found.lease_seconds,
+                true,
+            )
+            .await
+            .expect("the client-name switch");
+    }
+
+    /// Record `address` in `network` as held by some other client that
+    /// asked to be called `name`.
+    ///
+    /// The incumbent of a name collision, written as the front-end
+    /// would write it: a lease carrying the name the client asked for.
+    pub(crate) async fn named_by_somebody_else(
+        &self,
+        network: &str,
+        address: Ipv4Addr,
+        name: &str,
+    ) {
+        let other = teneral_store::ClientIdentity::new()
+            .with(SelectorKind::Mac, "aa:aa:aa:aa:aa:aa")
+            .expect("a hardware address");
+
+        self.store
+            .acquire_lease(
+                &operator(),
+                network,
+                &other,
+                address,
+                DEFAULT_LEASE,
+                Some(name),
+            )
+            .await
+            .expect("another client's named lease");
+    }
+
+    /// The name the lease on `address` in `network` records, if it has
+    /// one.
+    pub(crate) async fn name_on_lease(&self, network: &str, address: Ipv4Addr) -> Option<String> {
+        let view = self.store.read().await.expect("a view");
+        let lease = view
+            .lease(network, address)
+            .await
+            .expect("the lease")
+            .expect("a lease on that address");
+
+        lease.hostname
     }
 
     /// Move the ends of `network`'s pool, so that the two networks
@@ -386,7 +464,7 @@ impl Lab {
             .expect("a hardware address");
 
         self.store
-            .acquire_lease(&operator(), network, &other, address, DEFAULT_LEASE)
+            .acquire_lease(&operator(), network, &other, address, DEFAULT_LEASE, None)
             .await
             .expect("another client's lease");
     }

@@ -1313,3 +1313,490 @@ async fn the_lease_a_discover_wrote_carries_the_front_ends_own_attribution() {
         "for the network's configured lease time"
     );
 }
+
+// ---------------------------------------------------------------------
+// The name a client asks to be called.
+//
+// Option 12 arrives in the request and comes back in the
+// acknowledgement, which the reference implementation was measured
+// doing (`dhcp-ack-echoes-the-clients-host-name`) -- and is echoed
+// only where the name was the client's to have, which is where this
+// front-end parts company with it. Measured against two clients
+// asking for one name, the reference gave the name to the newcomer,
+// took it from the incumbent silently, and acknowledged *both* with
+// the name (`dns-client-name-collision-dispossesses-the-incumbent`).
+// Here the incumbent keeps it, the newcomer is told nothing, and the
+// fact is logged.
+//
+// Every test runs in both networks, because a name is the second axis
+// of this project's property: `kettle` in two networks is two
+// machines, and a client told the other network's answer is a working
+// connection to the wrong host.
+// ---------------------------------------------------------------------
+
+/// Option 12, the name a client asks to be known by.
+const HOST_NAME: u8 = 12;
+
+/// The name the client in these tests asks for.
+const WANTED_NAME: &str = "kettle";
+
+/// A DISCOVER from `CLIENT` that asks to be called `name`.
+fn discover_named(name: &[u8]) -> Request {
+    parsed(&message(DISCOVER, &[option(HOST_NAME, name)]))
+}
+
+/// A REQUEST accepting an offer of `wanted` and asking to be called
+/// `name`.
+fn selecting_named(server: Ipv4Addr, wanted: Ipv4Addr, name: &[u8]) -> Request {
+    parsed(&message(
+        REQUEST,
+        &[
+            option(54, &server.octets()),
+            option(50, &wanted.octets()),
+            option(HOST_NAME, name),
+        ],
+    ))
+}
+
+/// A REQUEST renewing `held` and asking to be called `name`.
+fn renewing_named(held: Ipv4Addr, name: &[u8]) -> Request {
+    let mut datagram = message(REQUEST, &[option(HOST_NAME, name)]);
+    datagram.client_address = held;
+
+    parsed(&datagram)
+}
+
+#[tokio::test]
+async fn two_networks_acknowledge_the_same_client_name_and_each_echoes_its_own() {
+    let lab = Lab::new("name-two-networks").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+
+    // Each network allocates from a span of its own, so the two
+    // clients end up on different addresses while asking for the same
+    // name -- which is what makes "each network answered its own
+    // client" an assertion rather than a coincidence.
+    lab.set_range(
+        ALPHA,
+        Ipv4Addr::new(10, 0, 0, 10),
+        Ipv4Addr::new(10, 0, 0, 20),
+    )
+    .await;
+    lab.set_range(
+        BETA,
+        Ipv4Addr::new(10, 0, 0, 30),
+        Ipv4Addr::new(10, 0, 0, 40),
+    )
+    .await;
+
+    for (ifname, network, address) in [
+        (ALPHA_IF, ALPHA, Ipv4Addr::new(10, 0, 0, 10)),
+        (BETA_IF, BETA, Ipv4Addr::new(10, 0, 0, 30)),
+    ] {
+        // The offer carries no name, which is where the reference
+        // implementation was measured putting it too: in the
+        // acknowledgement and not in the offer.
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an offer");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        assert_eq!(decided.notes, no_notes());
+        let offer = lab.sent().only();
+        assert_eq!(offer.offered_address(), address);
+        assert_eq!(offer.option(HOST_NAME), None, "an offer echoes no name");
+        assert_eq!(offer.option_codes(), MEASURED_ORDER.to_vec());
+        lab.sent().clear();
+
+        // The name is on the lease from that first write, though: an
+        // offer commits a lease here, so a client that asked for a
+        // name holds it from the moment it has an address.
+        assert_eq!(
+            lab.name_on_lease(network, address).await.as_deref(),
+            Some(WANTED_NAME)
+        );
+
+        // And the acknowledgement carries it back, tenth, after the
+        // nine measured options.
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &selecting_named(SERVER_ADDRESS, address, WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an acknowledgement");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(decided.notes, no_notes());
+        let ack = lab.sent().only();
+        assert_eq!(ack.offered_address(), address);
+        assert_eq!(
+            ack.option(HOST_NAME).as_deref(),
+            Some(WANTED_NAME.as_bytes())
+        );
+        let mut expected = MEASURED_ORDER.to_vec();
+        expected.push(HOST_NAME);
+        assert_eq!(ack.option_codes(), expected);
+        lab.sent().clear();
+    }
+}
+
+#[tokio::test]
+async fn a_network_that_does_not_accept_client_names_stores_none_and_echoes_none() {
+    // The default, in both networks, and the configuration the other
+    // consumer of this store wants: it writes the name it wants into a
+    // binding and never lets a guest choose one. The client is
+    // answered exactly as a client that asked for nothing is, and
+    // nothing is logged -- a line per packet about a switch that is
+    // off would bury the faults in a deployment that configures every
+    // name itself.
+    let lab = Lab::new("name-switch-off").await;
+
+    for (ifname, network) in [(ALPHA_IF, ALPHA), (BETA_IF, BETA)] {
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an offer");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        assert_eq!(decided.notes, no_notes());
+        let offered = lab.sent().only().offered_address();
+        lab.sent().clear();
+
+        assert_eq!(lab.name_on_lease(network, offered).await, None);
+
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &selecting_named(SERVER_ADDRESS, offered, WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an acknowledgement");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(decided.notes, no_notes());
+        let ack = lab.sent().only();
+        assert_eq!(ack.option(HOST_NAME), None);
+        assert_eq!(ack.option_codes(), MEASURED_ORDER.to_vec());
+        assert_eq!(lab.name_on_lease(network, offered).await, None);
+        lab.sent().clear();
+    }
+}
+
+#[tokio::test]
+async fn the_second_client_to_ask_for_a_name_keeps_its_lease_and_is_told_no_name() {
+    // The measured divergence. Another client in each network already
+    // holds the name, and this client asks for it: it is given an
+    // address, its request is acknowledged, the acknowledgement
+    // carries no option 12, and the collision is logged -- where the
+    // reference implementation acknowledged both clients with the
+    // name and logged nothing at all.
+    let lab = Lab::new("name-collision").await;
+    for (network, incumbent) in [
+        (ALPHA, Ipv4Addr::new(10, 0, 0, 19)),
+        (BETA, Ipv4Addr::new(10, 0, 0, 20)),
+    ] {
+        lab.accept_client_names(network).await;
+        lab.named_by_somebody_else(network, incumbent, WANTED_NAME)
+            .await;
+    }
+
+    for (ifname, network, incumbent) in [
+        (ALPHA_IF, ALPHA, Ipv4Addr::new(10, 0, 0, 19)),
+        (BETA_IF, BETA, Ipv4Addr::new(10, 0, 0, 20)),
+    ] {
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an offer");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        let offered = lab.sent().only().offered_address();
+        assert_ne!(offered, incumbent, "the incumbent's address is held");
+        lab.sent().clear();
+
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &selecting_named(SERVER_ADDRESS, offered, WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an acknowledgement");
+
+        // The lease is granted, which is the half that matters most:
+        // losing a name costs the client a name and not an address.
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        let ack = lab.sent().only();
+        assert_eq!(ack.offered_address(), offered);
+        assert_eq!(
+            ack.option(HOST_NAME),
+            None,
+            "the loser of a collision is told it holds the name"
+        );
+        assert_eq!(ack.option_codes(), MEASURED_ORDER.to_vec());
+        lab.sent().clear();
+
+        // And the fact is logged, naming the network, the name, and
+        // the incumbent's address -- which is what makes a name
+        // changing hands something an operator can see.
+        match decided.notes.as_slice() {
+            [
+                Note::ClientNameNotGiven {
+                    network: named,
+                    name,
+                    detail,
+                },
+            ] => {
+                assert_eq!(named, network);
+                assert_eq!(name, WANTED_NAME);
+                assert!(detail.contains(&incumbent.to_string()), "{detail}");
+                assert!(detail.contains("lease"), "{detail}");
+            }
+            other => panic!("expected one note about the name, got {other:?}"),
+        }
+
+        // The row records what the client asked for, which is what
+        // lets it have the name if the incumbent goes away, and the
+        // name is still the incumbent's until then.
+        assert_eq!(
+            lab.name_on_lease(network, offered).await.as_deref(),
+            Some(WANTED_NAME)
+        );
+        assert_eq!(
+            lab.name_on_lease(network, incumbent).await.as_deref(),
+            Some(WANTED_NAME)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_is_not_one_label_costs_the_name_and_not_the_lease() {
+    // The ruling the reference implementation was measured making
+    // about an option whose value will not decode
+    // (`dhcp-undecodable-option-value-still-answered`), applied to a
+    // value that decodes and is not a name: the client is answered in
+    // full, the name appears nowhere, and the line says which value
+    // was refused. Three inputs, in both networks: a dot, which is
+    // the one that matters because it is what a client would use to
+    // put itself in another zone; an octet outside letters, digits
+    // and hyphens; and a label one octet past the sixty-three the
+    // wire format can describe.
+    let lab = Lab::new("name-not-a-label").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+
+    let too_long = "a".repeat(64);
+    for (ifname, network) in [(ALPHA_IF, ALPHA), (BETA_IF, BETA)] {
+        for sent in ["me.lan", "kettle_two", too_long.as_str()] {
+            let decided = lab
+                .decider
+                .answer(&Lab::arrival(ifname), &discover_named(sent.as_bytes()))
+                .await
+                .expect("an offer");
+            assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+            let offered = lab.sent().only().offered_address();
+            lab.sent().clear();
+
+            match decided.notes.as_slice() {
+                [Note::ClientNameNotGiven { name, detail, .. }] => {
+                    assert_eq!(name, sent);
+                    assert!(detail.contains("one label"), "{detail}");
+                }
+                other => panic!("expected one note about the name, got {other:?}"),
+            }
+
+            assert_eq!(lab.name_on_lease(network, offered).await, None);
+
+            let decided = lab
+                .decider
+                .answer(
+                    &Lab::arrival(ifname),
+                    &selecting_named(SERVER_ADDRESS, offered, sent.as_bytes()),
+                )
+                .await
+                .expect("an acknowledgement");
+            assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+            let ack = lab.sent().only();
+            assert_eq!(ack.option(HOST_NAME), None);
+            assert_eq!(ack.option_codes(), MEASURED_ORDER.to_vec());
+            lab.sent().clear();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_is_not_text_costs_the_name_and_is_reported_by_the_parser() {
+    // Six octets that are not text in any encoding, which is the
+    // exact shape the reference implementation was measured answering
+    // in full. The parser drops the option and records the code, so
+    // this layer never sees a name at all -- and the line a client
+    // gets is the parser's rather than the name rule's, which is the
+    // difference between "we could not read this" and "this is not a
+    // name".
+    let lab = Lab::new("name-not-text").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+
+    for (ifname, network) in [(ALPHA_IF, ALPHA), (BETA_IF, BETA)] {
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(&[0xff, 0xfe, 0x81, b'b', b'a', b'd']),
+            )
+            .await
+            .expect("an offer");
+
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        assert_eq!(
+            decided.notes,
+            vec![Note::OptionNotUnderstood { code: HOST_NAME }]
+        );
+        let offered = lab.sent().only().offered_address();
+        lab.sent().clear();
+
+        assert_eq!(lab.name_on_lease(network, offered).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_carries_the_name_again_and_is_echoed_it_again() {
+    // A renewal writes the name exactly as a grant does, so a client
+    // that goes on asking goes on being called it -- and one that
+    // stops asking stops having a name, which is what the lease
+    // column means: what the client asked to be called, now.
+    let lab = Lab::new("name-renewal").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+
+    for (ifname, network) in [(ALPHA_IF, ALPHA), (BETA_IF, BETA)] {
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an offer");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        let held = lab.sent().only().offered_address();
+        lab.sent().clear();
+
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &renewing_named(held, WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("a renewal is acknowledged");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(decided.notes, no_notes());
+        assert_eq!(
+            lab.sent().only().option(HOST_NAME).as_deref(),
+            Some(WANTED_NAME.as_bytes())
+        );
+        lab.sent().clear();
+        assert_eq!(
+            lab.name_on_lease(network, held).await.as_deref(),
+            Some(WANTED_NAME)
+        );
+
+        // The same client renewing without a name gives the name up,
+        // and is not told it still has one.
+        let decided = lab
+            .decider
+            .answer(&Lab::arrival(ifname), &renewing(held))
+            .await
+            .expect("a renewal is acknowledged");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(decided.notes, no_notes());
+        assert_eq!(lab.sent().only().option(HOST_NAME), None);
+        lab.sent().clear();
+        assert_eq!(lab.name_on_lease(network, held).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_name_an_operator_configured_is_not_handed_to_a_client_that_asks_for_it() {
+    // The precedence, seen from the wire: a binding in each network
+    // carries the name, so the client asking for it is given an
+    // address and told no name, in both networks and whichever of
+    // them its packet arrives on. This is the case a reviewer should
+    // care about most, because the reference implementation's
+    // behaviour here is a client taking a name an operator wrote
+    // down.
+    let lab = Lab::new("name-operator-wrote").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+    for (network, reserved) in [
+        (ALPHA, Ipv4Addr::new(10, 0, 0, 70)),
+        (BETA, Ipv4Addr::new(10, 0, 0, 80)),
+    ] {
+        let selector = teneral_store::Selector::new(SelectorKind::Mac, "aa:bb:cc:dd:ee:ff")
+            .expect("a selector an operator could type");
+        lab.store
+            .create_binding(
+                &crate::decide::test_support::operator(),
+                network,
+                &selector,
+                reserved,
+                Some(WANTED_NAME),
+            )
+            .await
+            .expect("a binding carrying the name");
+    }
+
+    for (ifname, reserved) in [
+        (ALPHA_IF, Ipv4Addr::new(10, 0, 0, 70)),
+        (BETA_IF, Ipv4Addr::new(10, 0, 0, 80)),
+    ] {
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &discover_named(WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an offer");
+        let offered = lab.sent().only().offered_address();
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        lab.sent().clear();
+
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &selecting_named(SERVER_ADDRESS, offered, WANTED_NAME.as_bytes()),
+            )
+            .await
+            .expect("an acknowledgement");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(lab.sent().only().option(HOST_NAME), None);
+        lab.sent().clear();
+
+        match decided.notes.as_slice() {
+            [Note::ClientNameNotGiven { detail, .. }] => {
+                assert!(detail.contains("binding"), "{detail}");
+                assert!(detail.contains(&reserved.to_string()), "{detail}");
+            }
+            other => panic!("expected one note about the name, got {other:?}"),
+        }
+    }
+}

@@ -90,8 +90,8 @@ use crate::history::{self, Digest, History, Retention, Snapshot};
 use crate::identity::{self, Epoch, StoreIdentity};
 use crate::lease;
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, Network, RecordData, StaticRecord,
-    UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, Network, RecordData,
+    StaticRecord, UpstreamResolver, Zone,
 };
 use crate::ops::{self, Reading, Writing};
 use crate::selector::{ClientIdentity, Selector};
@@ -672,6 +672,7 @@ impl BindingStore for SqliteStore {
         network: &str,
         expected: &Cursor,
         lease_seconds: i64,
+        accept_client_names: bool,
     ) -> Result<Cursor> {
         let network = network.to_owned();
         let expected = expected.clone();
@@ -685,7 +686,14 @@ impl BindingStore for SqliteStore {
             let (connection, writing) =
                 SqliteStore::writing(database, &actor, &clock, &guard, &retention);
 
-            ops::update_network(connection, &writing, &network, &expected, lease_seconds)
+            ops::update_network(
+                connection,
+                &writing,
+                &network,
+                &expected,
+                lease_seconds,
+                accept_client_names,
+            )
         })
         .await
     }
@@ -983,9 +991,11 @@ impl BindingStore for SqliteStore {
         identity: &ClientIdentity,
         address: std::net::Ipv4Addr,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<(Cursor, Lease)> {
         let network = network.to_owned();
         let identity = identity.clone();
+        let hostname = hostname.map(str::to_owned);
 
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -996,7 +1006,15 @@ impl BindingStore for SqliteStore {
             let (connection, writing) =
                 SqliteStore::writing(database, &actor, &clock, &guard, &retention);
 
-            lease::acquire_lease(connection, &writing, &network, &identity, address, duration)
+            lease::acquire_lease(
+                connection,
+                &writing,
+                &network,
+                &identity,
+                address,
+                duration,
+                hostname.as_deref(),
+            )
         })
         .await
     }
@@ -1008,9 +1026,11 @@ impl BindingStore for SqliteStore {
         identity: &ClientIdentity,
         requested: Option<std::net::Ipv4Addr>,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<(Cursor, Lease)> {
         let network = network.to_owned();
         let identity = identity.clone();
+        let hostname = hostname.map(str::to_owned);
 
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -1022,7 +1042,13 @@ impl BindingStore for SqliteStore {
                 SqliteStore::writing(database, &actor, &clock, &guard, &retention);
 
             lease::allocate_lease(
-                connection, &writing, &network, &identity, requested, duration,
+                connection,
+                &writing,
+                &network,
+                &identity,
+                requested,
+                duration,
+                hostname.as_deref(),
             )
         })
         .await
@@ -1035,9 +1061,11 @@ impl BindingStore for SqliteStore {
         address: std::net::Ipv4Addr,
         identity: &ClientIdentity,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<Cursor> {
         let network = network.to_owned();
         let identity = identity.clone();
+        let hostname = hostname.map(str::to_owned);
 
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -1048,7 +1076,15 @@ impl BindingStore for SqliteStore {
             let (connection, writing) =
                 SqliteStore::writing(database, &actor, &clock, &guard, &retention);
 
-            lease::renew_lease(connection, &writing, &network, address, &identity, duration)
+            lease::renew_lease(
+                connection,
+                &writing,
+                &network,
+                address,
+                &identity,
+                duration,
+                hostname.as_deref(),
+            )
         })
         .await
     }
@@ -1874,6 +1910,35 @@ impl ReadHandle for SnapshotView {
         self.query("read a static record", move |connection| {
             ops::static_record(connection, &reading(&epoch, &network, &guard), &name, &data)
         })
+        .await
+    }
+
+    async fn client_name_holder(&self, network: &str, name: &str) -> Result<Option<NameAnswer>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+        let name = name.to_owned();
+        let as_of = self.as_of;
+
+        self.query("read who holds a client name", move |connection| {
+            ops::client_name_holder(connection, &reading(&epoch, &network, &guard), as_of, &name)
+        })
+        .await
+    }
+
+    async fn published_name(&self, network: &str, name: &str) -> Result<Option<NameAnswer>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+        let name = name.to_owned();
+        let as_of = self.as_of;
+
+        self.query(
+            "read what a network answers for a name",
+            move |connection| {
+                ops::published_name(connection, &reading(&epoch, &network, &guard), as_of, &name)
+            },
+        )
         .await
     }
 

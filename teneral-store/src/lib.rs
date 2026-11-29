@@ -56,6 +56,14 @@
 //! and every consumer holding a position in the old one told to start
 //! again.
 //!
+//! One function leaves this crate that is not a question about the
+//! store at all: [`client_name`], the grammar of the name a DHCP
+//! client asks to be called. It is here because the store is where
+//! that name is written and where the precedence between names is
+//! applied, and because a front-end that validated such a name its
+//! own way would be a second grammar -- so the one place that decides
+//! what a client may call itself is the one place that stores it.
+//!
 //! Beside all of that, and not above it, are the credentials. Every
 //! write names the [`Actor`] that made it, and the store stamps that
 //! on the event and on the row it wrote, so "who moved this binding"
@@ -102,9 +110,10 @@ pub use error::{Error, Result};
 pub use history::{Digest, Event, EventKind, History, Retention, Snapshot};
 pub use identity::{Epoch, StoreIdentity};
 pub use model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, Network, RecordData, RecordType,
-    StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, NameOrigin, Network,
+    RecordData, RecordType, StaticRecord, UpstreamResolver, Zone,
 };
+pub use ops::client_name;
 pub use schema::SCHEMA_VERSION;
 pub use selector::{ClientIdentity, Selector, SelectorKind};
 pub use sqlite::{SnapshotView, SqliteStore};

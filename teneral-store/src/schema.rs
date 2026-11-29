@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -79,6 +79,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 10,
         sql: include_str!("migrations/0010_zones.sql"),
+    },
+    Migration {
+        version: 11,
+        sql: include_str!("migrations/0011_client_names.sql"),
     },
 ];
 
@@ -250,10 +254,23 @@ mod tests {
                          (network, name, first_address, last_address, cursor_seq)
                      VALUES ('alpha', 'pool', 167772170, 167772260, 0),
                             ('beta', 'pool', 167772170, 167772260, 0);
+                     INSERT INTO lease
+                         (network, address, holder_kind, holder_value, lease_id,
+                          acquired_at, expires_at, cursor_seq, written_by)
+                     VALUES ('alpha', 167772170, 'mac', 'aa:bb:cc:dd:ee:ff', 0,
+                             1700000000, 1700043200, 0, 'peer:0');
                      INSERT INTO event_log
                          (network, kind, resource_id, state, recorded_at, actor)
                      VALUES ('alpha', 'network', 'alpha',
                              json_object('name', 'alpha', 'lease_seconds', 43200,
+                                         'written_by', 'peer:0'),
+                             1700000000, 'peer:0'),
+                            ('alpha', 'lease', '10.0.0.10',
+                             json_object('network', 'alpha', 'address', 167772170,
+                                         'holder_kind', 'mac',
+                                         'holder_value', 'aa:bb:cc:dd:ee:ff',
+                                         'lease_id', 0, 'acquired_at', 1700000000,
+                                         'expires_at', 1700043200,
                                          'written_by', 'peer:0'),
                              1700000000, 'peer:0'),
                             ('alpha', 'network', 'alpha', NULL, 1700000001, 'peer:0');",
@@ -308,6 +325,30 @@ mod tests {
             .unwrap();
         assert_eq!(lease_seconds, vec![43_200, 43_200]);
 
+        // And neither of them accepts the name a client asks to be
+        // called, which is what a database written before the switch
+        // existed honestly reads as: nothing accepted one, because
+        // there was nothing to accept it with. A migration that
+        // turned it on would be a migration opening a network's name
+        // space to whoever is on the link, for every network that
+        // already existed, without an operator asking.
+        let accepting: Vec<i64> = connection
+            .prepare("SELECT accept_client_names FROM network ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(accepting, vec![0, 0]);
+
+        // And the lease that was already held carries no client name,
+        // the client that took it never having been able to ask for
+        // one.
+        let hostname: Option<String> = connection
+            .query_row("SELECT hostname FROM lease", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(hostname, None);
+
         // And each of them publishes no names, which is what a
         // database written before zones existed honestly reads as:
         // the tables are there, so a read of them answers rather than
@@ -344,11 +385,35 @@ mod tests {
         assert_eq!(
             states,
             vec![
-                Some(r#"{"name":"alpha","lease_seconds":43200,"written_by":"peer:0"}"#.to_owned()),
+                Some(
+                    r#"{"name":"alpha","lease_seconds":43200,"accept_client_names":false,"written_by":"peer:0"}"#
+                        .to_owned()
+                ),
                 // A deletion's state is its absence, and a backfill
                 // that gave it one would be a resource that came back.
                 None,
             ]
+        );
+
+        // And the lease event carries the name key the writers now
+        // compose, as a null rather than as an absence: a consumer
+        // applies a state as a resource's whole description and
+        // refuses one whose keys are not the keys this build writes,
+        // so a key missing here is a watch that cannot resume across
+        // the upgrade. Null is also what was true -- the lease was
+        // taken by a client that could not ask for a name.
+        let lease_state: Option<String> = connection
+            .query_row(
+                "SELECT state FROM event_log WHERE kind = 'lease'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            lease_state.as_deref(),
+            Some(
+                r#"{"network":"alpha","address":167772170,"holder_kind":"mac","holder_value":"aa:bb:cc:dd:ee:ff","lease_id":0,"acquired_at":1700000000,"expires_at":1700043200,"hostname":null,"written_by":"peer:0"}"#
+            )
         );
     }
 
@@ -430,7 +495,7 @@ mod tests {
                 (
                     "network".to_owned(),
                     Some(
-                        r#"{"name":"alpha","lease_seconds":43200,"written_by":"unrecorded"}"#
+                        r#"{"name":"alpha","lease_seconds":43200,"accept_client_names":false,"written_by":"unrecorded"}"#
                             .to_owned()
                     ),
                     "unrecorded".to_owned(),

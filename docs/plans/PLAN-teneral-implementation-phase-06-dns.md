@@ -1232,3 +1232,70 @@ sentence is not left standing for six steps because a later step
 owns the file. The control-plane sentence is written to be true as
 of this commit rather than as of the phase's end, so 6d and 6g will
 each revise it again.
+
+**2026-11-29, AEDT. Step 6c: a client can ask to be named, and the
+divergence from the reference is now asserted in bytes.** Migration
+`0011_client_names.sql` takes the schema to 11 with a `hostname` on
+the lease and `accept_client_names` on the network, defaulting off,
+and both backfilled into the existing event states on 0009's
+argument that each is retroactively true. 416 tests pass, up from
+394.
+
+The precedence is on the read path, as decision 7 required, in
+`ops::client_name_holder` with its lease arm in `lease::name_holder`.
+The test that proves it is
+`a_binding_configured_after_a_lease_took_the_name_takes_the_name_back`:
+the binding is written *after* the lease has taken the name, the very
+next read answers from the binding, and deleting the binding returns
+the name to the lease -- with no sweep, no restart and no lease
+revoked. A store that had settled the question at write time could
+not produce that answer.
+
+The step did something the plan did not ask for and that is worth
+more than what it did ask for. Three differential cases previously
+*declared* `option-codes` and `payload-length` divergent, because
+dnsmasq echoed the client's host name and teneral did not. Those
+fields now **compare**, along with `option-12` itself, so teneral's
+acknowledgement is byte-identical to the captured dnsmasq exchange
+at 316 octets except for `siaddr`, which stays a declared
+divergence. Two fields moved from "we differ here" to "we match
+here", which is a strictly stronger claim than the rig made before.
+
+The management session checked that the new comparison has teeth
+rather than trusting that it passes. Corrupting one octet of the
+echoed name in `push_name` -- the last octet to `X` -- was caught by
+all three cases, each naming the exact bytes expected against the
+bytes produced. The file was restored from a copy taken before the
+mutation, not with `git checkout`, and the suite is green again at
+416 with thirteen cases.
+
+Nine judgements the step made and this session accepted. The store
+*drops* a name where the switch is off rather than refusing it, so
+an operator toggling the switch cannot cost a client its address.
+The switch is applied on the read as well, so turning it off stops
+names already stored without a sweep. Only a live lease holds a
+name. Two bindings sharing a name answer with both addresses,
+because operator-written data is a set rather than a precedence. A
+label is answered under every zone the network publishes, which is
+deliberately *not* what decision 8 does with option 15 -- there only
+one suffix can be sent so more than one zone is a refusal, where
+here both can be answered and choosing one would depend on row
+order. An operator's record holding a label takes it in every zone.
+The echo is decided by a read after the write, which follows from
+the precedence living there. And `teneral_api::Observation` carries
+an `#[allow(clippy::large_enum_variant)]` whose comment makes the
+right argument: the lint's remedy is to box the large variant, which
+is the common one, so it would put an allocation in the path of
+every event to save stack on the rare one.
+
+The judgement most worth questioning is that a renewal carrying no
+option 12 clears the name, so a client that stops sending one stops
+having one. A client whose implementation sends the option on a
+first grant and omits it on renewal would silently leave DNS
+mid-lease. It is accepted, and for a firmer reason than the one in
+the documentation: clearing the name produces a *resolution
+failure*, which the person whose laptop stopped answering notices,
+while keeping a stale name produces an answer that is quietly wrong
+-- and this project is organised around the second being worse than
+the first. Both measured clients carry the option on renewal, which
+is why the renewal case can compare it at all.

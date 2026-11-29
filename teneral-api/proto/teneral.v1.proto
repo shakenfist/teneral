@@ -516,7 +516,27 @@ message Network {
   // is the one thing a network configures beyond its name.
   int64 lease_seconds = 4;
 
-  // 5-11: held for the rest of what a network configures beyond its
+  // Whether this network accepts the name a DHCP client asks to be
+  // known by. Never absent: a network nobody has configured carries
+  // the daemon's default, which is false.
+  //
+  // False is the safe end of the switch and the default for a reason
+  // that is not caution. The name arrives in an unauthenticated
+  // packet, so a network that accepts one has accepted a write into
+  // its own name space from whoever is on the link; a consumer that
+  // writes the name it wants into a binding wants that never to
+  // happen, and a home network wants it always, which is why it is a
+  // value on the network rather than a property of the daemon.
+  //
+  // Where it is true a client's name is stored on its lease and is
+  // answered with -- unless a record an operator wrote, a binding, or
+  // another client's lease that got there first holds the same name,
+  // which the daemon settles when a name is read rather than when one
+  // is written. Where it is false a client is still given its
+  // address; it is simply not given a name.
+  bool accept_client_names = 5;
+
+  // 6-11: held for the rest of what a network configures beyond its
   // children -- upstream forwarders, and the zone suffix its names
   // live under.
 }
@@ -625,7 +645,21 @@ message Lease {
   Cursor cursor = 8;
   string written_by = 9;
 
-  // 10-17: held for the IPv6 half -- the address association a v6
+  // The name the client asked to be called, where it asked and its
+  // network accepts client names. One label, with the zone's suffix
+  // appended by whatever publishes it, which is what stops a client
+  // placing itself in another zone. Explicitly optional, as a
+  // binding's name is, and for the same reason.
+  //
+  // It is what the client asked for and not a statement that the
+  // network answers with it: a name a record an operator wrote, a
+  // binding, or another client's lease that got there first already
+  // holds is recorded here and not published. Which name a network
+  // answers with is decided when a name is read, so a holder going
+  // away gives the name to the next claimant with nothing swept.
+  optional string hostname = 10;
+
+  // 11-17: held for the IPv6 half -- the address association a v6
   // client holds rather than a single address -- and for what a relay
   // reported about the client when it acquired.
 }
@@ -907,17 +941,27 @@ message CreateNetworkRequest {
   // it" rather than "make it" and "finish it".
 }
 
-// Change how long a network holds the addresses it gives out.
+// Set what a network configures: how long it holds the addresses it
+// gives out, and whether it accepts the name a client asks for.
 //
-// A whole value rather than a delta, and the position the caller read
+// Whole values rather than deltas, and the position the caller read
 // the network at, because the two callers that would use this both
-// compute the new number from the one they read: without the position
+// compute the new values from the ones they read: without the position
 // the second would write over the first with nothing saying so, and
 // what it costs is every client that renewed in between.
+//
+// Both values in one operation because together they are the whole of
+// what a network configures, and an event carries a resource's whole
+// post-state: an operation per value would be an operation per value a
+// consumer has to apply in the right order to arrive at the state the
+// daemon is in. A caller changing one reads the network and sends back
+// the other as it found it, which is what the expected cursor makes
+// safe.
 message UpdateNetworkRequest {
   string name = 1;
   Cursor expected = 2;
   int64 lease_seconds = 3;
+  bool accept_client_names = 4;
 }
 
 message DeleteNetworkRequest {

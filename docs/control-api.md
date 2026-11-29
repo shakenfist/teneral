@@ -326,16 +326,32 @@ operation added without a decision about its network does not compile.
 
 ### Networks
 
-A network is a name, the children configured under it, and one value
-of its own: `lease_seconds`, how long an address it gives out is held
-for. There is one value and not a set of them because this is the only
-thing a protocol answer needs that cannot be observed -- a front-end
-reads the address and the mask of the interface a request arrived on
-for each request and remembers neither, and a duration is a decision
-somebody made rather than something to read. Every network has one: a
-network created without it carries the daemon's own default, so there
-is no unset state to handle and no create-then-configure pair to get
-half-way through.
+A network is a name, the children configured under it, and two values
+of its own.
+
+`lease_seconds` is how long an address it gives out is held for. It is
+a value here because it is the only thing a protocol answer needs that
+cannot be observed -- a front-end reads the address and the mask of the
+interface a request arrived on for each request and remembers neither,
+and a duration is a decision somebody made rather than something to
+read.
+
+`accept_client_names` is whether the network takes the name a DHCP
+client asks to be known by, and it is **false** unless an operator sets
+it. The default is the safe end of a switch whose other end accepts a
+write into a network's name space from whoever is on the link: a
+consumer that writes the name it wants into a binding wants that never
+to happen, and a home network wants it always, so it is a per-network
+value rather than a property of the daemon.
+
+Every network has both: one created without them carries the daemon's
+own defaults, so there is no unset state to handle and no
+create-then-configure pair to get half-way through. `update_network`
+sets **both**, as whole values rather than deltas, because together
+they are the whole of what a network configures and an event carries a
+resource's whole post-state -- so a caller changing one reads the
+network and sends the other back as it found it, which is what the
+expected cursor makes safe.
 
 | Operation | Capability | Scope rule |
 |-----------|------------|------------|
@@ -460,6 +476,20 @@ operation is how that is enforced.
 A lease carries its absolute `expires_at`, and an `expired` flag that is
 that fact evaluated at the instant the answer was read; a consumer that
 holds the answer for longer should use the instant.
+
+It also carries an optional `hostname`: the name the client asked to be
+called, present where its network accepts client names. It is one label
+rather than a whole name, the zone's suffix being appended by whatever
+publishes it, and it is what the client *asked for* rather than a
+statement that the network answers with it -- a name an operator's
+record, a binding, or another client's lease that got there first
+already holds is recorded on the lease and not published, and passes to
+it if that holder goes away. Which name a network answers with is
+decided when a name is read, and
+[binding-store.md](binding-store.md#which-name-a-network-answers-with)
+is where the precedence is described. It is not writable through this
+API: a lease is produced by the daemon answering a client, and the name
+on it is part of that answer.
 
 ### Diagnostics
 

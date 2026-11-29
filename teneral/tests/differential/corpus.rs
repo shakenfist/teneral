@@ -81,6 +81,19 @@ pub struct Configuration {
     pub prefix_length: u8,
     /// How long the network holds the addresses it gives out.
     pub lease_seconds: i64,
+    /// Whether the network accepts the name a client asks to be
+    /// called, which decides whether an acknowledgement echoes it
+    /// back in option 12.
+    ///
+    /// Absent means off, which is teneral's default and not the
+    /// reference implementation's: a case captured against a server
+    /// that was taking client names says so here, and one captured
+    /// against `--dhcp-ignore-names` or whose exchange carries no
+    /// name leaves it out. It is part of the configuration in exactly
+    /// the sense the ranges are -- a reply is not a function of the
+    /// request alone.
+    #[serde(default)]
+    pub accept_client_names: bool,
     /// The spans it may give addresses out of.
     pub ranges: Vec<Range>,
     /// The leases the server already held when the exchange was

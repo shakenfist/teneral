@@ -252,8 +252,9 @@ async fn create_network(context: &Context<'_>, request: &proto::CreateNetworkReq
     Ok(vec![confirmed(&position, Some(&request.name))])
 }
 
-/// Change how long a network holds the addresses it gives out, when
-/// it is still where the caller read it.
+/// Set what a network configures -- its lease time and whether it
+/// accepts a client's own name -- when it is still where the caller
+/// read it.
 async fn update_network(context: &Context<'_>, request: &proto::UpdateNetworkRequest) -> Answered {
     let expected = expected(request.expected.as_ref(), NETWORK)?;
     let position = context
@@ -263,6 +264,7 @@ async fn update_network(context: &Context<'_>, request: &proto::UpdateNetworkReq
             &request.name,
             &expected,
             request.lease_seconds,
+            request.accept_client_names,
         )
         .await
         .map_err(refuse)?;

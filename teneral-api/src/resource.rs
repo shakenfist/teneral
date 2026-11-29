@@ -53,6 +53,8 @@ pub struct NetworkState {
     pub name: String,
     /// How long, in seconds, an address it gives out is held for.
     pub lease_seconds: i64,
+    /// Whether it accepts the name a client asks to be called.
+    pub accept_client_names: bool,
     /// Who made the write that produced this state.
     pub written_by: String,
 }
@@ -63,6 +65,7 @@ impl NetworkState {
         Self {
             name: network.name.clone(),
             lease_seconds: network.lease_seconds,
+            accept_client_names: network.accept_client_names,
             written_by: network.written_by.clone(),
         }
     }
@@ -190,6 +193,11 @@ pub struct LeaseState {
     pub acquired_at: i64,
     /// When the lease runs out, in the same units.
     pub expires_at: i64,
+    /// The name the client asked to be called, if it asked and its
+    /// network accepts one. Absent and empty are different states and
+    /// only one of them is legal, which is why this is an option
+    /// rather than a string.
+    pub hostname: Option<String>,
     /// Who made the write that produced this state.
     pub written_by: String,
 }
@@ -205,6 +213,7 @@ impl LeaseState {
             lease_id: lease.lease_id.sequence(),
             acquired_at: lease.acquired_at,
             expires_at: lease.expires_at,
+            hostname: lease.hostname.clone(),
             written_by: lease.written_by.clone(),
         }
     }
@@ -300,6 +309,7 @@ pub fn network(state: &NetworkState, written_at: &Cursor) -> proto::Network {
     proto::Network {
         name: state.name.clone(),
         lease_seconds: state.lease_seconds,
+        accept_client_names: state.accept_client_names,
         cursor: Some(written_at.clone()),
         written_by: state.written_by.clone(),
     }
@@ -368,6 +378,7 @@ pub fn lease(state: &LeaseState, written_at: &Cursor, expired: bool) -> proto::L
         expired,
         cursor: Some(written_at.clone()),
         written_by: state.written_by.clone(),
+        hostname: state.hostname.clone(),
     }
 }
 
@@ -648,6 +659,7 @@ mod tests {
             lease_id: 3,
             acquired_at: 100,
             expires_at: 200,
+            hostname: None,
             written_by: "peer:0".to_owned(),
         };
 

@@ -147,6 +147,9 @@ interface = "gw-n1"                     # named under the namespace `root`
 server_address = "10.0.0.1"             # what the interface was observed to hold
 prefix_length = 24
 lease_seconds = 43200
+accept_client_names = true              # absent means off, which is
+                                        # teneral's default and not the
+                                        # reference implementation's
 
 [[network.ranges]]
 name = "pool"
@@ -195,6 +198,14 @@ request against it. `[[network.leases]]` is part of that configuration
 in the same sense as the ranges: a renewal, a release and a refusal
 are all answers to a client the server has a record of, and each lease
 listed was granted by an earlier exchange of the same capture.
+
+`accept_client_names` is part of it for a sharper reason: the two
+implementations default the other way round. The reference
+implementation takes a client's name unless told not to, and teneral
+does not take one unless told to, so a case captured against a server
+that was taking them has to say so or the comparison would be against
+a configuration the capture was not taken under -- and it would fail
+on option 12 for a reason that is the case's rather than the code's.
 
 #### What a case may assert on
 

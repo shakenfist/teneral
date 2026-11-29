@@ -359,6 +359,16 @@ impl WatchConfig {
 /// resync and the final disconnection is the event the daemon sent,
 /// not a flag derived from it -- which is what keeps a consumer that
 /// treats a resync as fatal able to do so.
+// The two variants differ in size by more than clippy's threshold,
+// and the big one is the common one: every event the daemon sends
+// arrives as `Event`, while `Reconnecting` is handed over once per
+// connection that fails. The lint's remedy is to box the large
+// variant, which would put an allocation in the path of every event
+// to save stack on the rare one -- so the variant that would be boxed
+// is the variant that must not be. A resource message is a few hundred
+// bytes and each observation is moved once, out of a channel, into the
+// consumer's own match.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Observation {
     /// An event, as the daemon sent it.

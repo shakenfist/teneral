@@ -321,6 +321,7 @@ impl Daemon {
                 &identity,
                 address(address_text),
                 LEASE_SECONDS,
+                None,
             )
             .await
             .expect("a lease");
@@ -460,6 +461,7 @@ pub fn every_scoped_request(network: &str) -> Vec<request::Kind> {
             name: network.to_owned(),
             expected: Some(position.clone()),
             lease_seconds: 3_600,
+            accept_client_names: false,
         }),
         request::Kind::DeleteNetwork(proto::DeleteNetworkRequest {
             name: network.to_owned(),

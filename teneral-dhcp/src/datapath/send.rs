@@ -330,7 +330,7 @@ mod tests {
         let mut datagram = message(REQUEST);
         datagram.client_address = OFFERED_ADDRESS;
         let request = parsed(&datagram);
-        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease());
+        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease(), None);
 
         assert_eq!(
             decide(&request, &answer),
@@ -353,7 +353,7 @@ mod tests {
         datagram.client_address = OFFERED_ADDRESS;
         datagram.broadcast = true;
         let request = parsed(&datagram);
-        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease());
+        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease(), None);
 
         assert!(request.broadcast, "the client asked for a broadcast");
         assert_eq!(

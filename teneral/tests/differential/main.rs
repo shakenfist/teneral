@@ -117,7 +117,8 @@ fn check(entry: &Entry, rows: &BTreeSet<String>, failures: &mut Vec<String>) {
     println!("                   write-up {}", case.capture.write_up);
 
     println!(
-        "      network      {} on {} at {}/{}, lease {}s, {} range(s), {} lease(s) held",
+        "      network      {} on {} at {}/{}, lease {}s, {} range(s), {} lease(s) held, \
+         client names {}",
         case.network.name,
         case.network.interface,
         case.network.server_address,
@@ -125,6 +126,11 @@ fn check(entry: &Entry, rows: &BTreeSet<String>, failures: &mut Vec<String>) {
         case.network.lease_seconds,
         case.network.ranges.len(),
         case.network.leases.len(),
+        if case.network.accept_client_names {
+            "accepted"
+        } else {
+            "ignored"
+        },
     );
 
     check_provenance(entry, case, rows, failures);

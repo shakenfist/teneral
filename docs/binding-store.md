@@ -34,6 +34,7 @@ of them it serves.
 - [The five demands](#the-five-demands)
 - [The schema](#the-schema)
 - [Client identity and selector precedence](#client-identity-and-selector-precedence)
+- [Which name a network answers with](#which-name-a-network-answers-with)
 - [The lease lifecycle](#the-lease-lifecycle)
 - [Tokens and write attribution](#tokens-and-write-attribution)
 - [The event log, the cursor and the epoch](#the-event-log-the-cursor-and-the-epoch)
@@ -253,7 +254,7 @@ fail separately is a write whose attribution is sometimes absent.
 | `token_network` | `(token, network)` | The networks one token may reach, as names rather than references -- a token may be minted before its network exists. |
 | `token_capability` | `(token, capability)` | Rows rather than columns or bits, so a capability for a resource this schema does not hold yet is an insert. |
 
-**A network is a name and one number.** The name is the caller's,
+**A network is a name, one number and one switch.** The name is the caller's,
 unique in the store, and opaque here: a UUID and the word `guest`
 are equally valid, because a consumer that already has a stable
 identifier for the thing should not have to keep a mapping to a
@@ -266,8 +267,8 @@ pool the same resource with different children rather than two
 modes.
 
 The number is how long, in seconds, an address the network gives
-out is held for, and it is the only thing a network configures
-because it is the only value a protocol answer carries that cannot
+out is held for, and it is the only *value* a network configures
+because it is the only one a protocol answer carries that cannot
 be observed. A front-end takes the address and the mask from the
 interface a request arrived on, afresh for each request and
 remembering neither, which is observation rather than state. How
@@ -278,6 +279,20 @@ as twelve hours, including every network written before the column
 existed, because a network that has not chosen is not a network
 answering a little less -- it is one no client can be answered from
 at all.
+
+The switch is `accept_client_names`: whether this network takes the
+name a DHCP client asks to be known by. It is **off** unless an
+operator turns it on, including for every network written before the
+column existed, and the default is the safety argument rather than
+caution. That name arrives in an unauthenticated packet, so a network
+that accepts one has accepted a write into its own name space from
+whoever is on the link; a deployment that writes the name it wants
+into a binding wants that never to happen, and a home network wants it
+always. One process serves both, so it is a per-network value rather
+than a property of the daemon. It governs both halves: where it is off
+a lease carries no name whatever the client sent, and a name stored
+while it was on stops being answered with, because which name a
+network answers with is decided when a name is read.
 
 **An attachment's primary key is `(namespace, ifname)`, with the
 network an ordinary column**, and that is the most important line
@@ -325,6 +340,16 @@ hold" is a query rather than a key lookup, and it is a first-class
 operation rather than a filter a caller applies to a list of
 everything -- that question being the one the existing consumer
 cannot ask at all today.
+
+A lease also carries a nullable `hostname`: the name its client asked
+to be called, stored where its network accepts client names. It is one
+label and never a whole name -- the zone's suffix is appended by
+whatever publishes it -- and it is what the client *asked for* rather
+than a statement that the network answers with it. See [Which name a
+network answers with](#which-name-a-network-answers-with). It is on the
+lease because the lease is the only row there is: a client is not a
+resource here, and a client that moves to a second address names itself
+again on the way.
 
 **A zone is a suffix and a TTL, and everything else an answer
 carries is derived.** The suffix is the zone's identity inside its
@@ -492,6 +517,76 @@ the daemon's except by being told which rule was applied. An
 operator who configured a reservation against a hardware address and
 is told a vendor class matched has found a precedence problem before
 a user does.
+
+## Which name a network answers with
+
+Three things can supply one name, and the store settles between them
+in this order:
+
+1. a **static record** an operator wrote into one of the network's
+   zones;
+2. a **binding's** hostname;
+3. the name a **client** asked for, on the live lease that got there
+   first.
+
+The loser of a collision gets **no name at all** -- no `-2` suffix, no
+truncation -- because a client that silently became `laptop-2` is a
+worse outcome than a client with no name, and because inventing a name
+is inventing a fact about a machine. Between two leases the incumbent
+keeps the name, which is this project's one deliberate divergence from
+the reference implementation's measured behaviour; the argument is in
+[dhcpv4.md](dhcpv4.md) and the row is
+`dns-client-name-collision-dispossesses-the-incumbent`.
+
+**The order is applied where a name is read, and nowhere else.** That
+is the load-bearing part of this design rather than an implementation
+detail. Applied when a name was written, the store would have to refuse
+a lease's name that a binding later claimed, a binding configured after
+a lease had taken the name could not take it back without something
+walking the lease table, and the loser's name would be gone from its
+row -- so a holder going away would not give the name back to anybody.
+Applied on the read, every change of mind takes effect at the next
+query with nothing swept and nothing restarted: a binding written or
+removed, a record written, an incumbent's lease lapsing, the network's
+switch turned off.
+
+Two reads ask it, and they are the same rule asked two ways:
+
+- `client_name_holder(network, label)` answers who holds a one-label
+  client name. The DHCPv4 front-end asks it to decide whether to echo
+  a client's name back in an acknowledgement: a client is told it holds
+  a name only where the answer is its own lease.
+- `published_name(network, name)` answers what the network answers for
+  a whole owner name -- the addresses, and which of the three sources
+  they came from, so that a caller building a reply can give a record
+  derived from a lease a different lifetime from one an operator
+  configured without asking a second question.
+
+Each answers at the position of the view it was taken through, like
+every other read here. A name that is not a name, or one outside every
+zone of the network, is answered with nothing held rather than refused,
+which is the asymmetry the schema section above describes: these are
+the reads a query from the wire reaches.
+
+Three details follow from the shapes involved. A static record is
+matched by its whole owner name, so a record may be deeper in a zone
+than one label; a binding's or a client's name is one label and is
+answered under every zone the network publishes, because choosing one
+of two suffixes would answer differently depending on row order. An
+operator's record holding a label takes it everywhere rather than in
+one zone only -- a name an operator wrote down is not a name a client
+may have next door to it. And a binding whose hostname is not a single
+label is not published at all: a binding's hostname is validated only
+as a name the store could report back, the stricter grammar belonging
+to the zones that publish it, so one with a dot in it is a
+configuration nothing answers from. That is a gap rather than a rule,
+and it is in *Known gaps*.
+
+Only a **live** lease holds a name. A lapsed row is one nothing holds
+the address under, so answering from it would publish an address that
+is free -- and the name would be out of the next client's reach until
+something swept the table, which is a dependence on the sweep this
+store does not take on anywhere else.
 
 ## The lease lifecycle
 
@@ -1077,6 +1172,20 @@ decide about rather than discover.
 - **Nothing refuses a zone whose suffix no interface's addressing
   would ever produce a query for.** A zone is a suffix an operator
   wrote, and the store has no view of what a client will ask.
+- **A binding's hostname is not held to the grammar that publishes
+  it.** It is validated as a name the store can report back, and the
+  stricter rule -- one label, letters, digits and hyphens -- is applied
+  where a name is read. So a binding named `printer.lan` is accepted
+  and then answered from nowhere, which is a configured answer silently
+  never given. Holding it to the label grammar on the way in is a
+  migration and a refusal somebody has to decide about, because it
+  would refuse configurations that already exist.
+- **A name changing hands is not an event.** When the lease holding a
+  name lapses, the next claimant's name is answered with at the next
+  read -- which is the behaviour this store wants and is also a name
+  changing owner with nothing announced. A consumer watching the
+  history sees the lease events and has to derive the rest, and a
+  projected record has no event of its own by design.
 
 ## Related documents
 

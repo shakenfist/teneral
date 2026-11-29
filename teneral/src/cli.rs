@@ -203,7 +203,8 @@ pub enum ClientCommand {
         name: String,
     },
 
-    /// Change how long a network holds the addresses it gives out.
+    /// Set what a network configures: its lease time, and whether it
+    /// accepts the name a client asks to be called.
     UpdateNetwork {
         #[command(flatten)]
         connection: ClientArgs,
@@ -212,6 +213,14 @@ pub enum ClientCommand {
         /// to the old one.
         #[arg(value_name = "SECONDS")]
         lease_seconds: i64,
+        /// Accept the name a DHCP client asks to be known by, and
+        /// publish it in this network's zones where nothing of higher
+        /// standing holds it. Off unless this flag is given, which is
+        /// also what omitting it means: this operation sets the whole
+        /// of what the network configures, so a caller changing the
+        /// lease time alone passes the flag back as it found it.
+        #[arg(long)]
+        accept_client_names: bool,
         #[command(flatten)]
         position: ExpectedArgs,
     },

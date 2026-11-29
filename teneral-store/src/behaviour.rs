@@ -21,7 +21,7 @@ use crate::cursor::Cursor;
 use crate::error::Error;
 use crate::history::{Event, EventKind, History, Retention};
 use crate::identity::Epoch;
-use crate::model::{Binding, Lease, RecordData, RecordType, StaticRecord};
+use crate::model::{Binding, Lease, NameAnswer, NameOrigin, RecordData, RecordType, StaticRecord};
 use crate::selector::{ClientIdentity, Selector, SelectorKind};
 use crate::store::BindingStore;
 use crate::test_support::{
@@ -554,7 +554,7 @@ async fn each_network_hands_out_its_own_lease_time_over_the_same_address() {
     let shortened = 7_200;
     let configured = fixture
         .store
-        .update_network(&OPERATOR, ALPHA, &alpha.cursor, shortened)
+        .update_network(&OPERATOR, ALPHA, &alpha.cursor, shortened, false)
         .await
         .expect("a lease time");
 
@@ -610,7 +610,7 @@ async fn each_network_hands_out_its_own_lease_time_over_the_same_address() {
 
         let (_, lease) = fixture
             .store
-            .acquire_lease(&OPERATOR, network, &holder, shared, term)
+            .acquire_lease(&OPERATOR, network, &holder, shared, term, None)
             .await
             .expect("a lease in each network on the one address");
         expiries.push(lease.expires_at);
@@ -670,7 +670,7 @@ async fn a_lease_time_computed_from_a_stale_position_is_refused() {
 
     let configured = fixture
         .store
-        .update_network(&OPERATOR, ALPHA, &original.cursor, 7_200)
+        .update_network(&OPERATOR, ALPHA, &original.cursor, 7_200, false)
         .await
         .unwrap();
 
@@ -680,7 +680,7 @@ async fn a_lease_time_computed_from_a_stale_position_is_refused() {
     // between would be the ones holding the wrong number.
     let refusal = fixture
         .store
-        .update_network(&OPERATOR, ALPHA, &original.cursor, 600)
+        .update_network(&OPERATOR, ALPHA, &original.cursor, 600, false)
         .await
         .unwrap_err();
 
@@ -727,7 +727,7 @@ async fn a_lease_time_no_client_could_be_given_is_refused() {
     for value in [0, -1, 1, i64::from(u32::MAX) + 1] {
         let refusal = fixture
             .store
-            .update_network(&OPERATOR, ALPHA, &alpha.cursor, value)
+            .update_network(&OPERATOR, ALPHA, &alpha.cursor, value, false)
             .await
             .unwrap_err();
 
@@ -1590,12 +1590,12 @@ async fn the_ordinary_work_of_the_store_never_counts_a_cross_network_answer() {
         // address.
         let (_, leased) = fixture
             .store
-            .allocate_lease(&OPERATOR, network, &identity, None, 86_400)
+            .allocate_lease(&OPERATOR, network, &identity, None, 86_400, None)
             .await
             .unwrap();
         fixture
             .store
-            .renew_lease(&OPERATOR, network, leased.address, &identity, 86_400)
+            .renew_lease(&OPERATOR, network, leased.address, &identity, 86_400, None)
             .await
             .unwrap();
 
@@ -1988,7 +1988,7 @@ async fn take(
 ) -> Lease {
     let (at, lease) = fixture
         .store
-        .acquire_lease(&OPERATOR, network, identity, address, duration)
+        .acquire_lease(&OPERATOR, network, identity, address, duration, None)
         .await
         .expect("a lease");
 
@@ -2009,7 +2009,7 @@ async fn allocate(
 ) -> Lease {
     let (at, lease) = fixture
         .store
-        .allocate_lease(&OPERATOR, network, identity, requested, DAY)
+        .allocate_lease(&OPERATOR, network, identity, requested, DAY, None)
         .await
         .expect("an allocated address");
 
@@ -2123,7 +2123,7 @@ async fn the_pool_offers_the_lowest_free_address_and_each_network_has_its_own() 
         // rather than being given somebody else's.
         let refusal = fixture
             .store
-            .allocate_lease(&OPERATOR, network, &client(MAC_FOUR), None, DAY)
+            .allocate_lease(&OPERATOR, network, &client(MAC_FOUR), None, DAY, None)
             .await
             .unwrap_err();
 
@@ -2317,7 +2317,7 @@ async fn a_network_with_no_range_allocates_nothing_and_says_which_network() {
 
     let refusal = fixture
         .store
-        .allocate_lease(&OPERATOR, ALPHA, &client(MAC_ONE), None, DAY)
+        .allocate_lease(&OPERATOR, ALPHA, &client(MAC_ONE), None, DAY, None)
         .await
         .unwrap_err();
 
@@ -2360,7 +2360,7 @@ async fn an_address_is_held_up_to_its_instant_and_allocatable_from_it_without_a_
     assert!(
         fixture
             .store
-            .allocate_lease(&OPERATOR, ALPHA, &client(MAC_TWO), None, DAY)
+            .allocate_lease(&OPERATOR, ALPHA, &client(MAC_TWO), None, DAY, None)
             .await
             .is_err()
     );
@@ -2414,7 +2414,7 @@ async fn a_renewal_keeps_the_lease_id() {
     fixture.clock.advance(10);
     let renewed = fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY, None)
         .await
         .unwrap();
 
@@ -2469,7 +2469,7 @@ async fn an_address_another_client_holds_is_refused_and_names_the_holder() {
 
     let refusal = fixture
         .store
-        .acquire_lease(&OPERATOR, ALPHA, &client(MAC_TWO), in_pool(50), DAY)
+        .acquire_lease(&OPERATOR, ALPHA, &client(MAC_TWO), in_pool(50), DAY, None)
         .await
         .unwrap_err();
 
@@ -2514,7 +2514,7 @@ async fn a_lease_stays_its_clients_own_when_the_client_presents_more_than_it_did
         .unwrap();
     fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &richer, DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &richer, DAY, None)
         .await
         .expect("the same client renewing its own lease");
     assert_eq!(
@@ -2530,7 +2530,7 @@ async fn a_lease_stays_its_clients_own_when_the_client_presents_more_than_it_did
     assert!(matches!(
         fixture
             .store
-            .renew_lease(&OPERATOR, ALPHA, in_pool(50), &client(MAC_TWO), DAY)
+            .renew_lease(&OPERATOR, ALPHA, in_pool(50), &client(MAC_TWO), DAY, None)
             .await,
         Err(Error::Conflict { .. })
     ));
@@ -2622,7 +2622,7 @@ async fn a_client_presenting_nothing_cannot_hold_a_lease() {
     // query could ever find it again.
     let refusal = fixture
         .store
-        .allocate_lease(&OPERATOR, ALPHA, &ClientIdentity::new(), None, DAY)
+        .allocate_lease(&OPERATOR, ALPHA, &ClientIdentity::new(), None, DAY, None)
         .await
         .unwrap_err();
 
@@ -2636,7 +2636,14 @@ async fn a_lease_that_would_expire_as_it_was_taken_is_refused() {
     for duration in [0, -1] {
         let refusal = fixture
             .store
-            .acquire_lease(&OPERATOR, ALPHA, &client(MAC_ONE), in_pool(50), duration)
+            .acquire_lease(
+                &OPERATOR,
+                ALPHA,
+                &client(MAC_ONE),
+                in_pool(50),
+                duration,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(refusal, Error::Invalid { .. }), "{refusal:?}");
@@ -2655,7 +2662,7 @@ async fn a_renewal_of_a_lapsed_lease_is_refused_rather_than_quietly_reacquiring(
 
     let refusal = fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY, None)
         .await
         .unwrap_err();
 
@@ -2699,7 +2706,7 @@ async fn a_revocation_computed_from_a_stale_position_is_refused() {
     fixture.clock.advance(10);
     fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY, None)
         .await
         .unwrap();
 
@@ -2918,7 +2925,7 @@ async fn a_binding_cannot_revoke_a_lease_that_has_changed_holder() {
     fixture.clock.advance(10);
     fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &client(MAC_TWO), DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &client(MAC_TWO), DAY, None)
         .await
         .unwrap();
     fixture
@@ -3059,7 +3066,7 @@ async fn every_lease_write_leaves_one_event_carrying_its_whole_post_state() {
     fixture.clock.advance(10);
     let renewed = fixture
         .store
-        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY)
+        .renew_lease(&OPERATOR, ALPHA, in_pool(50), &one, DAY, None)
         .await
         .unwrap();
 
@@ -3846,7 +3853,7 @@ async fn every_write_records_the_actor_that_made_it() {
     );
 
     let configured = store
-        .update_network(&peer, GAMMA, &created, 7_200)
+        .update_network(&peer, GAMMA, &created, 7_200, false)
         .await
         .unwrap();
     expected.push((configured.clone(), &peer));
@@ -3909,13 +3916,13 @@ async fn every_write_records_the_actor_that_made_it() {
     // has a request behind them, and a sweep never will.
     let holder = client(MAC_ONE);
     let (taken, _) = store
-        .acquire_lease(&daemon, ALPHA, &holder, in_pool(30), DAY)
+        .acquire_lease(&daemon, ALPHA, &holder, in_pool(30), DAY, None)
         .await
         .unwrap();
     expected.push((taken.clone(), &daemon));
 
     let renewed = store
-        .renew_lease(&daemon, ALPHA, in_pool(30), &holder, DAY)
+        .renew_lease(&daemon, ALPHA, in_pool(30), &holder, DAY, None)
         .await
         .unwrap();
     expected.push((renewed.clone(), &daemon));
@@ -3935,7 +3942,7 @@ async fn every_write_records_the_actor_that_made_it() {
     expected.push((revoked.clone(), &peer));
 
     let (allocated, lease) = store
-        .allocate_lease(&daemon, BETA, &holder, None, DAY)
+        .allocate_lease(&daemon, BETA, &holder, None, DAY, None)
         .await
         .unwrap();
     expected.push((allocated.clone(), &daemon));
@@ -3956,7 +3963,7 @@ async fn every_write_records_the_actor_that_made_it() {
     expected.push((over_the_lease.clone(), &peer));
 
     let (lapsing, _) = store
-        .acquire_lease(&daemon, ALPHA, &holder, in_pool(40), 60)
+        .acquire_lease(&daemon, ALPHA, &holder, in_pool(40), 60, None)
         .await
         .unwrap();
     expected.push((lapsing.clone(), &daemon));
@@ -4625,7 +4632,7 @@ async fn a_read_of_a_resource_names_who_last_wrote_it() {
             .unwrap();
         fixture
             .store
-            .acquire_lease(actor, network, &holder, in_pool(30), DAY)
+            .acquire_lease(actor, network, &holder, in_pool(30), DAY, None)
             .await
             .unwrap();
     }
@@ -4727,7 +4734,7 @@ async fn a_resources_state_and_its_struct_agree_on_who_wrote_it() {
     .await;
     fixture
         .store
-        .acquire_lease(&token, ALPHA, &client(MAC_ONE), in_pool(50), DAY)
+        .acquire_lease(&token, ALPHA, &client(MAC_ONE), in_pool(50), DAY, None)
         .await
         .unwrap();
 
@@ -6156,4 +6163,731 @@ async fn a_zone_a_record_and_a_resolver_are_in_the_history_and_the_digest() {
     // although both zones have the same suffix and so the same
     // identity inside their own networks.
     assert_eq!(occurrences(&snapshot.events, BETA, ZONE_SUFFIX), 0);
+}
+
+// ---------------------------------------------------------------------
+// The name a client asks to be called.
+//
+// Three sources can supply one name -- a record an operator wrote, a
+// binding's hostname, and what a client asked for -- and the
+// precedence between them is applied where a name is read. Every test
+// here does the same thing in both networks, because a name is the
+// second axis of this store's central property: two networks may
+// legitimately hold `kettle.lan`, pointing at different machines, and
+// one network's answer reaching the other's client is a working
+// connection to the wrong host.
+//
+// The collision rule is also this project's one deliberate divergence
+// from the reference implementation, which was measured giving a
+// contested name to the newest claimant
+// (`dns-client-name-collision-dispossesses-the-incumbent`). The tests
+// below are where "the incumbent keeps it" is asserted.
+// ---------------------------------------------------------------------
+
+/// The name both networks' clients ask to be called.
+const CLIENT_NAME: &str = "kettle";
+/// That name inside the zone both networks publish.
+const CLIENT_NAME_IN_ZONE: &str = "kettle.lan";
+
+/// Turn on client names in both networks, keeping the lease time each
+/// of them already has.
+///
+/// Both, always: a test that turned the switch on in one network and
+/// left the other alone would have quietly stopped comparing two
+/// networks and started comparing two configurations.
+async fn accept_client_names(fixture: &TwoNetworks) {
+    for network in [ALPHA, BETA] {
+        set_client_names(fixture, network, true).await;
+    }
+}
+
+/// Set one network's switch, leaving its lease time as it stands.
+async fn set_client_names(fixture: &TwoNetworks, network: &str, accept: bool) {
+    let view = fixture.store.read().await.unwrap();
+    let found = view
+        .network(network)
+        .await
+        .unwrap()
+        .expect("a network the fixture created");
+    drop(view);
+
+    fixture
+        .store
+        .update_network(
+            &OPERATOR,
+            network,
+            &found.cursor,
+            found.lease_seconds,
+            accept,
+        )
+        .await
+        .expect("the client-name switch");
+}
+
+/// Take a lease on a named address, asking to be called `name`.
+async fn take_named(
+    fixture: &TwoNetworks,
+    network: &str,
+    identity: &ClientIdentity,
+    address: Ipv4Addr,
+    name: Option<&str>,
+) -> Lease {
+    let (_, lease) = fixture
+        .store
+        .acquire_lease(&OPERATOR, network, identity, address, DAY, name)
+        .await
+        .unwrap_or_else(|error| panic!("a lease for {address} in {network}: {error}"));
+
+    lease
+}
+
+/// What a network answers for the shared name, and from where.
+async fn answered(fixture: &TwoNetworks, network: &str) -> Option<NameAnswer> {
+    let view = fixture.store.read().await.unwrap();
+
+    view.published_name(network, CLIENT_NAME_IN_ZONE)
+        .await
+        .unwrap()
+}
+
+/// Who holds the shared label in a network.
+async fn holder(fixture: &TwoNetworks, network: &str) -> Option<NameAnswer> {
+    let view = fixture.store.read().await.unwrap();
+
+    view.client_name_holder(network, CLIENT_NAME).await.unwrap()
+}
+
+#[tokio::test]
+async fn two_networks_accept_the_same_client_name_and_each_keeps_its_own() {
+    let fixture = TwoNetworks::new("client-name-two-networks").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    // One name, two networks, two clients, two addresses. The clients
+    // even present the same hardware address, which is the other
+    // collision this fixture exists for: the same MAC in two networks
+    // is two unrelated machines.
+    let alpha = take_named(
+        &fixture,
+        ALPHA,
+        &client(SHARED_MAC),
+        ALPHA_ADDRESS,
+        Some(CLIENT_NAME),
+    )
+    .await;
+    let beta = take_named(
+        &fixture,
+        BETA,
+        &client(SHARED_MAC),
+        BETA_ADDRESS,
+        Some(CLIENT_NAME),
+    )
+    .await;
+
+    assert_eq!(alpha.hostname.as_deref(), Some(CLIENT_NAME));
+    assert_eq!(beta.hostname.as_deref(), Some(CLIENT_NAME));
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        let found = answered(&fixture, network)
+            .await
+            .unwrap_or_else(|| panic!("{network} answers for {CLIENT_NAME_IN_ZONE}"));
+
+        assert_eq!(found.network, network, "an answer names its own network");
+        assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
+        assert_eq!(found.origin, NameOrigin::Lease);
+        assert_eq!(
+            found.addresses,
+            vec![address],
+            "{network} answered with the other network's address"
+        );
+    }
+}
+
+#[tokio::test]
+async fn between_two_leases_in_one_network_the_incumbent_keeps_the_name() {
+    let fixture = TwoNetworks::new("client-name-incumbent").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    // The incumbent first, in both networks, and then a second client
+    // in each asking for the same name. The reference implementation
+    // was measured handing the name to this second client and taking
+    // it from the first, silently; what is asserted here is the
+    // opposite.
+    for (network, first, second) in [
+        (ALPHA, ALPHA_ADDRESS, in_pool(11)),
+        (BETA, BETA_ADDRESS, in_pool(12)),
+    ] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            first,
+            Some(CLIENT_NAME),
+        )
+        .await;
+        fixture.clock.advance(1);
+        let newcomer = take_named(
+            &fixture,
+            network,
+            &client(MAC_TWO),
+            second,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        // The newcomer's row records what it asked for -- that is what
+        // the column is -- and the name it is answered with is the
+        // incumbent's address.
+        assert_eq!(newcomer.hostname.as_deref(), Some(CLIENT_NAME));
+
+        let found = answered(&fixture, network)
+            .await
+            .expect("the name is answered");
+        assert_eq!(found.origin, NameOrigin::Lease);
+        assert_eq!(
+            found.addresses,
+            vec![first],
+            "{network} gave the name to the newcomer"
+        );
+
+        // And the loser has no name at all rather than a suffixed one:
+        // nothing in this store answers for `kettle-2`, which would be
+        // a fact invented about a machine.
+        let view = fixture.store.read().await.unwrap();
+        for invented in ["kettle-2.lan", "kettle2.lan"] {
+            assert_eq!(
+                view.published_name(network, invented).await.unwrap(),
+                None,
+                "{network} invented {invented}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_binding_configured_after_a_lease_took_the_name_takes_the_name_back() {
+    let fixture = TwoNetworks::new("client-name-binding-wins").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    // The lease gets there first, in both networks, and is answered
+    // with.
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        let found = answered(&fixture, network).await.expect("the lease's name");
+        assert_eq!(found.origin, NameOrigin::Lease);
+        assert_eq!(found.addresses, vec![address]);
+    }
+
+    // Then an operator configures a binding with the same name, in
+    // each network, for a different client and a different address.
+    // No sweep runs, nothing is restarted, and no lease is revoked.
+    for (network, reserved) in [(ALPHA, in_pool(21)), (BETA, in_pool(22))] {
+        fixture
+            .store
+            .create_binding(
+                &OPERATOR,
+                network,
+                &selector(SelectorKind::Mac, MAC_THREE),
+                reserved,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("a binding carrying the name");
+    }
+
+    // The very next read answers from the binding, which is what
+    // makes this the test that the precedence is on the read path: a
+    // store that had settled the question when the lease was written
+    // could not produce this answer without something walking the
+    // lease table.
+    for (network, reserved, leased) in [
+        (ALPHA, in_pool(21), ALPHA_ADDRESS),
+        (BETA, in_pool(22), BETA_ADDRESS),
+    ] {
+        let found = answered(&fixture, network)
+            .await
+            .expect("the binding's name");
+        assert_eq!(found.origin, NameOrigin::Binding);
+        assert_eq!(found.addresses, vec![reserved]);
+
+        // And the lease still holds its address and still records the
+        // name it asked for: it lost the name, not its lease.
+        let lease = read_lease(&fixture, network, leased)
+            .await
+            .expect("the lease is untouched");
+        assert!(!lease.expired);
+        assert_eq!(lease.hostname.as_deref(), Some(CLIENT_NAME));
+
+        // Removing the binding gives the name back, by the same
+        // reading and with nothing written to the lease.
+        let view = fixture.store.read().await.unwrap();
+        let binding = view
+            .binding(network, &selector(SelectorKind::Mac, MAC_THREE))
+            .await
+            .unwrap()
+            .expect("the binding just written");
+        drop(view);
+        fixture
+            .store
+            .delete_binding(
+                &OPERATOR,
+                network,
+                &selector(SelectorKind::Mac, MAC_THREE),
+                &binding.cursor,
+            )
+            .await
+            .expect("the binding removed");
+
+        let found = answered(&fixture, network).await.expect("the lease's name");
+        assert_eq!(found.origin, NameOrigin::Lease);
+        assert_eq!(found.addresses, vec![leased]);
+    }
+}
+
+#[tokio::test]
+async fn a_record_an_operator_wrote_beats_a_binding_and_a_lease_for_one_name() {
+    let fixture = TwoNetworks::new("client-name-record-wins").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (network, address, reserved, configured) in [
+        (ALPHA, ALPHA_ADDRESS, in_pool(31), in_pool(41)),
+        (BETA, BETA_ADDRESS, in_pool(32), in_pool(42)),
+    ] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+        fixture
+            .store
+            .create_binding(
+                &OPERATOR,
+                network,
+                &selector(SelectorKind::Mac, MAC_THREE),
+                reserved,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("a binding carrying the name");
+        write_record(
+            &fixture,
+            network,
+            CLIENT_NAME_IN_ZONE,
+            RecordData::A(configured),
+        )
+        .await;
+
+        // All three hold the name and the operator's record is the
+        // answer, in each network, with the address the operator
+        // wrote.
+        let found = answered(&fixture, network).await.expect("the record");
+        assert_eq!(found.origin, NameOrigin::StaticRecord);
+        assert_eq!(found.addresses, vec![configured]);
+
+        // Asked as a label -- which is the question the DHCPv4
+        // front-end asks before it tells a client what it is called
+        // -- the answer is the same record, so neither the binding's
+        // client nor the lease's is told it holds the name.
+        let held = holder(&fixture, network).await.expect("the record");
+        assert_eq!(held.origin, NameOrigin::StaticRecord);
+        assert_eq!(held.name, CLIENT_NAME);
+    }
+}
+
+#[tokio::test]
+async fn a_client_name_is_stored_and_answered_only_where_the_network_accepts_them() {
+    let fixture = TwoNetworks::new("client-name-switch").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // Off, which is every network's default and what every network
+    // written before the switch existed reads as.
+    for network in [ALPHA, BETA] {
+        let view = fixture.store.read().await.unwrap();
+        let found = view.network(network).await.unwrap().expect("a network");
+        assert!(
+            !found.accept_client_names,
+            "{network} accepts client names by default"
+        );
+    }
+
+    // A lease written while it is off keeps its address and loses the
+    // name, which is the same ruling a front-end makes about an
+    // option whose value will not decode: the client is answered, and
+    // the name is what it costs.
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        let lease = take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        assert_eq!(lease.hostname, None);
+        assert!(!lease.expired);
+        assert_eq!(answered(&fixture, network).await, None);
+    }
+
+    // Turned on, the same client's renewal stores the name and the
+    // network answers with it.
+    accept_client_names(&fixture).await;
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        fixture
+            .store
+            .renew_lease(
+                &OPERATOR,
+                network,
+                address,
+                &client(MAC_ONE),
+                DAY,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("a renewal");
+
+        let found = answered(&fixture, network).await.expect("the name");
+        assert_eq!(found.addresses, vec![address]);
+    }
+
+    // And turned off again, the name stored on the lease stops being
+    // answered with, with nothing swept and no lease rewritten. An
+    // operator who turns the switch off is asking for the names to
+    // stop, and a switch that only governed the next write would
+    // leave every name already taken in place with no way to remove
+    // it but a revocation.
+    for network in [ALPHA, BETA] {
+        set_client_names(&fixture, network, false).await;
+
+        assert_eq!(answered(&fixture, network).await, None);
+        assert_eq!(holder(&fixture, network).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_that_asks_for_no_name_gives_up_the_one_it_had() {
+    let fixture = TwoNetworks::new("client-name-renewal-clears").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+        assert!(answered(&fixture, network).await.is_some());
+
+        fixture
+            .store
+            .renew_lease(&OPERATOR, network, address, &client(MAC_ONE), DAY, None)
+            .await
+            .expect("a renewal with no name");
+
+        let lease = read_lease(&fixture, network, address)
+            .await
+            .expect("the renewed lease");
+        assert_eq!(lease.hostname, None);
+        assert_eq!(answered(&fixture, network).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_gives_its_name_to_the_next_client_that_asks() {
+    let fixture = TwoNetworks::new("client-name-lapsed").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    // The incumbent takes a minute's lease and the newcomer a day's,
+    // so that one of them can lapse under the other.
+    let minute = 60;
+    for (network, first, second) in [
+        (ALPHA, ALPHA_ADDRESS, in_pool(51)),
+        (BETA, BETA_ADDRESS, in_pool(52)),
+    ] {
+        fixture
+            .store
+            .acquire_lease(
+                &OPERATOR,
+                network,
+                &client(MAC_ONE),
+                first,
+                minute,
+                Some(CLIENT_NAME),
+            )
+            .await
+            .expect("the incumbent's lease");
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_TWO),
+            second,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        // While the first lease is live it holds the name.
+        let found = answered(&fixture, network).await.expect("the name");
+        assert_eq!(found.addresses, vec![first]);
+    }
+
+    // The incumbent's lease lapses, and nothing sweeps it: the row is
+    // still there, and the name is the newcomer's at the next read,
+    // with no write of any kind in between. Only a live lease holds a
+    // name, because answering from a lapsed one would publish an
+    // address nothing holds -- and because a name held by a row
+    // nothing holds would be out of the next client's reach until a
+    // sweeper ran.
+    fixture.clock.advance(minute);
+    for (network, first, second) in [
+        (ALPHA, ALPHA_ADDRESS, in_pool(51)),
+        (BETA, BETA_ADDRESS, in_pool(52)),
+    ] {
+        assert!(
+            read_lease(&fixture, network, first)
+                .await
+                .expect("the lapsed row is still there")
+                .expired
+        );
+
+        let found = answered(&fixture, network).await.expect("the name");
+        assert_eq!(found.addresses, vec![second]);
+    }
+}
+
+#[tokio::test]
+async fn a_client_name_that_is_not_one_label_is_refused_by_the_store() {
+    let fixture = TwoNetworks::new("client-name-refused").await;
+    accept_client_names(&fixture).await;
+
+    // Each of these is a write a front-end never makes: it drops a
+    // name the grammar refuses and grants the lease anyway, which is
+    // what keeps this error path out of a stranger's reach. What
+    // reaches it is a consumer writing a lease through the store, and
+    // it gets a sentence naming what was wrong.
+    for value in [
+        "me.lan",        // a dot, so a name in somebody's zone
+        "lan.",          // the trailing dot of a name that is already whole
+        "-kettle",       // a leading hyphen
+        "kettle-",       // a trailing hyphen
+        "kettle_two",    // an octet outside letters, digits and hyphens
+        "kettle kettle", // a space, which a Windows host name may hold
+        "wüste",         // not ASCII, so not what the wire would carry
+    ] {
+        let refusal = fixture
+            .store
+            .acquire_lease(
+                &OPERATOR,
+                ALPHA,
+                &client(MAC_ONE),
+                ALPHA_ADDRESS,
+                DAY,
+                Some(value),
+            )
+            .await
+            .unwrap_err();
+
+        match &refusal {
+            Error::Invalid { what, detail } => {
+                assert_eq!(*what, "client name", "{value:?}");
+                assert!(
+                    !detail.is_empty(),
+                    "{value:?} was refused without saying why"
+                );
+            }
+            other => panic!("{value:?} produced {other:?} rather than a refusal"),
+        }
+
+        // And nothing was written: a refused write leaves no lease
+        // behind to be answered from.
+        assert_eq!(read_lease(&fixture, ALPHA, ALPHA_ADDRESS).await, None);
+    }
+
+    // The longest name a label may be is taken, and one octet more is
+    // refused, which is the boundary the DNS wire format sets rather
+    // than one this store chose.
+    let longest = "a".repeat(63);
+    take_named(
+        &fixture,
+        ALPHA,
+        &client(MAC_ONE),
+        ALPHA_ADDRESS,
+        Some(&longest),
+    )
+    .await;
+    let refusal = fixture
+        .store
+        .acquire_lease(
+            &OPERATOR,
+            BETA,
+            &client(MAC_ONE),
+            BETA_ADDRESS,
+            DAY,
+            Some(&"a".repeat(64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refusal, Error::Invalid { .. }), "{refusal:?}");
+}
+
+#[tokio::test]
+async fn a_client_name_is_answered_whatever_case_either_side_wrote_it_in() {
+    let fixture = TwoNetworks::new("client-name-case").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    // A DNS name is case-insensitive and a query arrives in whatever
+    // case the sender chose, so the name is lowered on the way in and
+    // the question is lowered before it is compared.
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        let lease = take_named(&fixture, network, &client(MAC_ONE), address, Some("KeTTle")).await;
+        assert_eq!(lease.hostname.as_deref(), Some(CLIENT_NAME));
+
+        let view = fixture.store.read().await.unwrap();
+        for asked in ["kettle.lan", "KETTLE.LAN", "Kettle.Lan."] {
+            let found = view
+                .published_name(network, asked)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{network} answers {asked}"));
+            assert_eq!(found.addresses, vec![address]);
+            assert_eq!(found.name, CLIENT_NAME_IN_ZONE, "the answer is canonical");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_outside_every_zone_and_a_name_that_is_not_one_are_answered_with_nothing() {
+    let fixture = TwoNetworks::new("client-name-no-zone").await;
+    accept_client_names(&fixture).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        take_named(
+            &fixture,
+            network,
+            &client(MAC_ONE),
+            address,
+            Some(CLIENT_NAME),
+        )
+        .await;
+
+        // No zone has been published, so there is no suffix to append
+        // and nothing is answered -- while the label is still the
+        // client's, which is what lets an acknowledgement echo a name
+        // in a network that publishes no zone at all.
+        let view = fixture.store.read().await.unwrap();
+        assert_eq!(
+            view.published_name(network, CLIENT_NAME_IN_ZONE)
+                .await
+                .unwrap(),
+            None
+        );
+        let held = view
+            .client_name_holder(network, CLIENT_NAME)
+            .await
+            .unwrap()
+            .expect("the label is the client's");
+        assert_eq!(held.origin, NameOrigin::Lease);
+        assert_eq!(held.addresses, vec![address]);
+
+        // And a question that is not a name at all is answered with
+        // nothing held rather than refused, because the question
+        // comes off the wire.
+        for hostile in ["", ".", "..", "a..b", "kettle_two.lan", &"a".repeat(64)] {
+            assert_eq!(
+                view.published_name(network, hostile).await.unwrap(),
+                None,
+                "{hostile:?}"
+            );
+            assert_eq!(
+                view.client_name_holder(network, hostile).await.unwrap(),
+                None,
+                "{hostile:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lease_carries_its_name_into_its_event_and_its_snapshot() {
+    let fixture = TwoNetworks::new("client-name-events").await;
+    accept_client_names(&fixture).await;
+
+    take_named(
+        &fixture,
+        ALPHA,
+        &client(MAC_ONE),
+        ALPHA_ADDRESS,
+        Some(CLIENT_NAME),
+    )
+    .await;
+
+    // The event carries the whole post-state of the lease, the name
+    // included, because a consumer applies an event as a complete
+    // description and would otherwise have to read the lease again to
+    // find out what the client is called.
+    let connection = fixture.behind_the_store();
+    let states: Vec<Option<String>> = lease_events(&connection)
+        .into_iter()
+        .map(|(_, _, _, state)| state)
+        .collect();
+    assert_eq!(states.len(), 1);
+    let state = states[0].as_deref().expect("a lease event carries a state");
+    assert!(
+        state.contains(r#""hostname":"kettle""#),
+        "the event does not carry the name: {state}"
+    );
+
+    // And the snapshot a consumer resyncs from says the same thing in
+    // the same spelling, which is what makes a read and an event
+    // comparable as text.
+    let view = fixture.store.read().await.unwrap();
+    let snapshot = view.snapshot(ALPHA).await.unwrap();
+    let leases: Vec<&Event> = snapshot
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::Lease)
+        .collect();
+    assert_eq!(leases.len(), 1);
+    let snapshot_state = leases[0]
+        .state
+        .as_deref()
+        .expect("a lease in a snapshot carries its state");
+    assert_eq!(snapshot_state, state);
+
+    // The network's own state carries the switch, as a boolean rather
+    // than as the integer the column holds: a consumer parses this
+    // into a typed structure and a 0 where it expects a boolean is an
+    // event it refuses.
+    let network_states: Vec<Option<String>> = events(&connection)
+        .into_iter()
+        .filter(|(_, network, kind, _, _, _)| network == ALPHA && kind == "network")
+        .map(|(_, _, _, _, state, _)| state)
+        .collect();
+    let latest = network_states
+        .last()
+        .expect("a network event")
+        .as_deref()
+        .expect("a network event carries a state");
+    assert!(
+        latest.contains(r#""accept_client_names":true"#),
+        "the switch is not in the network's state: {latest}"
+    );
 }

@@ -114,6 +114,7 @@ fn asked(command: ClientCommand) -> Result<(ClientArgs, Asked), Failure> {
             connection,
             name,
             lease_seconds,
+            accept_client_names,
             position,
         } => (
             connection,
@@ -121,6 +122,7 @@ fn asked(command: ClientCommand) -> Result<(ClientArgs, Asked), Failure> {
                 name,
                 expected: Some(cursor_from(&position.expected)?),
                 lease_seconds,
+                accept_client_names,
             })),
         ),
         ClientCommand::DeleteNetwork {

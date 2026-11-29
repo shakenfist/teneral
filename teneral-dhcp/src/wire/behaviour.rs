@@ -17,7 +17,7 @@ use crate::wire::test_support::{
     SERVER_ADDRESS, TRANSACTION, option, option_codes, option_value, options,
 };
 use crate::wire::{
-    Answer, AnswerKind, Error, LeaseSeconds, Request, RequestKind, ServerFacts, parse,
+    Answer, AnswerKind, ClientName, Error, LeaseSeconds, Request, RequestKind, ServerFacts, parse,
 };
 
 /// The nine options a client that asked for nothing was observed to
@@ -141,7 +141,7 @@ fn an_offer_carries_the_nine_options_in_the_order_they_were_measured() {
 
 #[test]
 fn an_acknowledgement_carries_the_same_nine_as_an_offer() {
-    let frame = Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    let frame = Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
     assert_eq!(
@@ -515,4 +515,65 @@ fn yiaddr(frame: &[u8]) -> Ipv4Addr {
     Message::decode(&mut Decoder::new(frame))
         .expect("our own bytes decode")
         .yiaddr()
+}
+
+#[test]
+fn an_acknowledgement_echoes_a_clients_name_tenth_and_an_offer_echoes_none() {
+    // Where the reference implementation was measured putting it: in
+    // the acknowledgement, after the nine
+    // (`dhcp-ack-echoes-the-clients-host-name`). The whole option is
+    // asserted rather than its value alone, because the length octet
+    // is the one length in this encoder that is not a literal.
+    let name = ClientName::new("lbr1-lbrlab-1795723089").expect("a label of 22 octets");
+    let frame = Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        Some(name.clone()),
+    )
+    .encode();
+
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.push(12);
+    assert_eq!(option_codes(&frame), expected);
+    assert_eq!(
+        option_value(&frame, 12),
+        Some(b"lbr1-lbrlab-1795723089".to_vec())
+    );
+
+    // The length octet the option carries is the name's own length,
+    // and the option sits before the terminator rather than in the
+    // padding after it.
+    let at = frame
+        .windows(2)
+        .position(|pair| pair == [12, 22])
+        .expect("the option's code and length");
+    assert!(at < terminator(&frame));
+
+    // An offer carries none, however the client asked, which is the
+    // other half of the measured row.
+    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease()).encode();
+    assert_eq!(option_codes(&offer), MEASURED_ORDER.to_vec());
+    assert_eq!(option_value(&offer, 12), None);
+
+    // And an acknowledgement with no name is the nine, which is what
+    // a client that asked for nothing -- or asked and did not get it
+    // -- receives.
+    let plain = Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    assert_eq!(option_codes(&plain), MEASURED_ORDER.to_vec());
+    assert_eq!(option_value(&plain, 12), None);
+}
+
+#[test]
+fn a_name_the_options_length_octet_could_not_describe_is_not_echoed() {
+    // The width of the field, which is this layer's to refuse: the
+    // grammar that produces a name is the store's and holds it to one
+    // label, and this is the bound a length octet can carry. Nothing
+    // rather than an error, because a name that will not fit costs the
+    // client the option and not the answer.
+    assert_eq!(ClientName::new(""), None);
+    assert!(ClientName::new(&"a".repeat(63)).is_some());
+    assert_eq!(ClientName::new(&"a".repeat(64)), None);
+    assert_eq!(ClientName::new(&"a".repeat(300)), None);
 }

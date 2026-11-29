@@ -64,7 +64,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teneral_store::{
-    AddressRange, Binding, BindingStore, ClientIdentity, Error as StoreError, Network,
+    AddressRange, Binding, BindingStore, ClientIdentity, Error as StoreError, NameOrigin, Network,
 };
 
 use crate::decide::ACTOR;
@@ -72,7 +72,7 @@ use crate::decide::egress::{Egress, Reply};
 use crate::decide::error::{Error, Result};
 use crate::decide::identity;
 use crate::decide::outcome::{Decided, Note, Outcome, Silence};
-use crate::wire::{Answer, LeaseSeconds, Request, RequestKind, ServerFacts};
+use crate::wire::{Answer, ClientName, LeaseSeconds, Request, RequestKind, ServerFacts};
 
 /// How many relays the log suppression remembers.
 ///
@@ -105,16 +105,27 @@ pub struct Arrival<'a> {
     pub server: ServerFacts,
 }
 
-/// An address a network is about to give a client, and for how long.
+/// An address a network is about to give a client, for how long, and
+/// what the client asked to be called.
 ///
-/// The two travel together because neither is an answer without the
-/// other: a lease written for one duration and announced with another
-/// is the silently wrong answer this project exists to prevent.
+/// The first two travel together because neither is an answer without
+/// the other: a lease written for one duration and announced with
+/// another is the silently wrong answer this project exists to
+/// prevent.
 struct Grant {
     /// The address to write the lease against and to answer with.
     address: Ipv4Addr,
     /// The duration to write it for, which is also option 51.
     lease: LeaseSeconds,
+    /// The name the client asked to be called, where this network
+    /// accepts one and the value is a name at all.
+    ///
+    /// Travels with the address because it is written in the same
+    /// statement as the lease, and because whether it may be echoed
+    /// back is a question about this address: a name is the client's
+    /// to be told only where this network answers with it for the
+    /// address being granted.
+    name: Option<String>,
 }
 
 /// The front-end's decisions, over one store.
@@ -263,11 +274,22 @@ impl<E: Egress> Decider<E> {
         notes: &mut Vec<Note>,
     ) -> Result<Outcome> {
         let view = self.store.read().await?;
-        let lease = lease_time(network, view.network(network).await?)?;
+        let configured = view.network(network).await?;
+        let accepts_names = accepts_client_names(&configured);
+        let lease = lease_time(network, configured)?;
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
         drop(view);
+
+        // Written with the lease even though an offer never echoes it,
+        // which is what the reference implementation was measured
+        // doing too: an offer commits a lease here, so the name the
+        // client asked for belongs on it from the first write. Doing
+        // it later would mean two clients asking for one name were
+        // ordered by which of them sent its REQUEST first rather than
+        // by which took the address first.
+        let asked = asked_to_be_called(request, network, accepts_names, notes);
 
         let taken = match &reserved {
             // A reservation is an address an operator chose, so it is
@@ -282,6 +304,7 @@ impl<E: Egress> Decider<E> {
                         client,
                         binding.address,
                         i64::from(lease.seconds()),
+                        asked.as_deref(),
                     )
                     .await
             }
@@ -296,6 +319,7 @@ impl<E: Egress> Decider<E> {
                         client,
                         request.requested_address,
                         i64::from(lease.seconds()),
+                        asked.as_deref(),
                     )
                     .await
             }
@@ -361,7 +385,9 @@ impl<E: Egress> Decider<E> {
         };
 
         let view = self.store.read().await?;
-        let lease = lease_time(network, view.network(network).await?)?;
+        let configured = view.network(network).await?;
+        let accepts_names = accepts_client_names(&configured);
+        let lease = lease_time(network, configured)?;
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
@@ -402,6 +428,7 @@ impl<E: Egress> Decider<E> {
             Grant {
                 address: wanted,
                 lease,
+                name: asked_to_be_called(request, network, accepts_names, notes),
             },
             notes,
         )
@@ -425,18 +452,35 @@ impl<E: Egress> Decider<E> {
         grant: Grant,
         notes: &mut Vec<Note>,
     ) -> Result<Outcome> {
-        let Grant { address, lease } = grant;
+        let Grant {
+            address,
+            lease,
+            name,
+        } = grant;
 
         match self
             .store
-            .acquire_lease(&ACTOR, network, client, address, i64::from(lease.seconds()))
+            .acquire_lease(
+                &ACTOR,
+                network,
+                client,
+                address,
+                i64::from(lease.seconds()),
+                name.as_deref(),
+            )
             .await
         {
-            Ok(_) => self.send(
-                arrival,
-                request,
-                &Answer::acknowledge(request, arrival.server, address, lease),
-            ),
+            Ok(_) => {
+                let echoed = self
+                    .name_to_echo(network, address, name.as_deref(), notes)
+                    .await?;
+
+                self.send(
+                    arrival,
+                    request,
+                    &Answer::acknowledge(request, arrival.server, address, lease, echoed),
+                )
+            }
             // Another client holds it in this network. The client is
             // told so rather than left to time out, which is what
             // sends it back to a DISCOVER.
@@ -487,8 +531,12 @@ impl<E: Egress> Decider<E> {
         };
 
         let view = self.store.read().await?;
-        let lease = lease_time(network, view.network(network).await?)?;
+        let configured = view.network(network).await?;
+        let accepts_names = accepts_client_names(&configured);
+        let lease = lease_time(network, configured)?;
         drop(view);
+
+        let asked = asked_to_be_called(request, network, accepts_names, notes);
 
         // No check against the ranges or the bindings here, and none
         // is needed: a renewal requires a live lease in *this* network
@@ -498,14 +546,27 @@ impl<E: Egress> Decider<E> {
         // which is the whole point.
         match self
             .store
-            .renew_lease(&ACTOR, network, address, client, i64::from(lease.seconds()))
+            .renew_lease(
+                &ACTOR,
+                network,
+                address,
+                client,
+                i64::from(lease.seconds()),
+                asked.as_deref(),
+            )
             .await
         {
-            Ok(_) => self.send(
-                arrival,
-                request,
-                &Answer::acknowledge(request, arrival.server, address, lease),
-            ),
+            Ok(_) => {
+                let echoed = self
+                    .name_to_echo(network, address, asked.as_deref(), notes)
+                    .await?;
+
+                self.send(
+                    arrival,
+                    request,
+                    &Answer::acknowledge(request, arrival.server, address, lease, echoed),
+                )
+            }
             // The two refusals an identity can decide: no live lease,
             // because it lapsed or there never was one here, and a
             // lease another client holds.
@@ -535,7 +596,11 @@ impl<E: Egress> Decider<E> {
                             request,
                             network,
                             client,
-                            Grant { address, lease },
+                            Grant {
+                                address,
+                                lease,
+                                name: asked,
+                            },
                             notes,
                         )
                         .await;
@@ -559,6 +624,83 @@ impl<E: Egress> Decider<E> {
             }
             Err(other) => Err(other.into()),
         }
+    }
+
+    /// The name to echo in an acknowledgement, if any.
+    ///
+    /// Asked after the lease is written and answered from the store,
+    /// because what a client may be told it is called is not what it
+    /// asked for: it is what this network answers with for the
+    /// address it has just been given. The store settles that --
+    /// a record an operator wrote beats everything, a binding's name
+    /// beats any lease's, and between two leases the one that got
+    /// there first keeps it -- and this echoes the name only where
+    /// the answer is this client's own lease on this address.
+    ///
+    /// **This is where teneral diverges from the reference
+    /// implementation on purpose.** It was measured acknowledging
+    /// *both* clients of a contested name with option 12 carrying
+    /// that name, so the one it had just dispossessed was told it
+    /// held a name it no longer had, with nothing logged
+    /// (`dns-client-name-collision-dispossesses-the-incumbent`).
+    /// Teneral tells the loser nothing about a name it does not have,
+    /// and logs the fact, which is the half of that behaviour a client
+    /// can see.
+    ///
+    /// A read of its own, after the write rather than before it. The
+    /// write is what makes this client's lease the incumbent or not,
+    /// so a question asked before it would be asked about a state
+    /// that no longer holds -- and a client renewing the name it
+    /// already has would be told it had lost it.
+    async fn name_to_echo(
+        &self,
+        network: &str,
+        address: Ipv4Addr,
+        asked: Option<&str>,
+        notes: &mut Vec<Note>,
+    ) -> Result<Option<ClientName>> {
+        let Some(asked) = asked else {
+            return Ok(None);
+        };
+
+        let view = self.store.read().await?;
+        let holder = view.client_name_holder(network, asked).await?;
+        drop(view);
+
+        let held_here = holder.as_ref().is_some_and(|holder| {
+            holder.origin == NameOrigin::Lease && holder.addresses == [address]
+        });
+        if !held_here {
+            notes.push(Note::ClientNameNotGiven {
+                network: network.to_owned(),
+                name: asked.to_owned(),
+                detail: match &holder {
+                    Some(holder) => format!(
+                        "this network answers with it from a {} at {}",
+                        holder.origin,
+                        holder
+                            .addresses
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    // Nobody holds it and this client was not given
+                    // it either, which is what a network that stopped
+                    // accepting client names between the write and
+                    // this read looks like. Rare, and reported rather
+                    // than guessed at.
+                    None => "this network answers with it for nobody".to_owned(),
+                },
+            });
+
+            return Ok(None);
+        }
+
+        // The name came through the store's own grammar, so the only
+        // thing left that could refuse it here is the width of the
+        // option's length byte, which that grammar already bounds.
+        Ok(ClientName::new(asked))
     }
 
     /// Whether this network reserves `address` for this client.
@@ -746,6 +888,64 @@ impl Reported {
 
         true
     }
+}
+
+/// Whether this network accepts the name a client asks to be called.
+///
+/// A network the view cannot find is reported as not accepting one,
+/// and the absence is not an error here: the caller is about to turn
+/// the same value into a lease time, which is where a network that
+/// has been deleted between two reads is refused by name. Deciding it
+/// twice would be two places for the same fault.
+fn accepts_client_names(configured: &Option<Network>) -> bool {
+    configured
+        .as_ref()
+        .is_some_and(|network| network.accept_client_names)
+}
+
+/// The name this client asked to be called, as this network will have
+/// it, or nothing.
+///
+/// Three outcomes and each is a decision rather than a failure. A
+/// network that does not accept client names has none, with no line
+/// in the log: that is the configuration working, and a line per
+/// packet about it would bury the faults in a deployment that
+/// configures every name itself. A client that sent no name has none
+/// either. And a client that sent something that is not a name keeps
+/// its lease and loses the name, with a line -- which is the ruling
+/// the reference implementation was measured making about an option
+/// whose value will not decode
+/// (`dhcp-undecodable-option-value-still-answered`), and the one this
+/// front-end already makes about an attribute the store would not
+/// hold as a selector value.
+///
+/// The grammar is the store's ([`teneral_store::client_name`]) and is
+/// deliberately not restated here. One label, letters, digits and
+/// hyphens, no leading or trailing hyphen, at most sixty-three
+/// octets, and no dot at all -- the last being what stops a client
+/// writing itself into another zone, since the suffix is appended by
+/// whatever publishes the name rather than sent by the client.
+fn asked_to_be_called(
+    request: &Request,
+    network: &str,
+    accepts: bool,
+    notes: &mut Vec<Note>,
+) -> Option<String> {
+    let asked = request.hostname.as_deref()?;
+    if !accepts {
+        return None;
+    }
+
+    let name = teneral_store::client_name(asked);
+    if name.is_none() {
+        notes.push(Note::ClientNameNotGiven {
+            network: network.to_owned(),
+            name: asked.to_owned(),
+            detail: "it is not one label of letters, digits and hyphens".to_owned(),
+        });
+    }
+
+    name
 }
 
 /// How long this network holds the addresses it gives out.

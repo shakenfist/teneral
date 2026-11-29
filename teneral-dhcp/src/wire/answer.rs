@@ -20,6 +20,17 @@
 //! why [`ServerFacts`] is a parameter of every answer rather than
 //! something this layer holds.
 //!
+//! An acknowledgement carries a tenth option where the client asked
+//! to be called something and the network let it have the name:
+//! option 12, its own name back, after the nine. That is where and
+//! when the reference implementation was measured putting it -- in
+//! the acknowledgement and not in the offer
+//! (`dhcp-ack-echoes-the-clients-host-name`) -- and the one
+//! difference is which clients get it. It is echoed only where the
+//! name was the client's to have, because telling a client it holds a
+//! name that an operator's record or another client's lease holds is
+//! telling it something untrue.
+//!
 //! # What is deliberately not here
 //!
 //! A router or a nameserver that is not this machine, a domain name,
@@ -56,15 +67,27 @@ const OPTION_BROADCAST_ADDRESS: u8 = 28;
 const OPTION_ROUTER: u8 = 3;
 /// Option 6, the nameserver.
 const OPTION_DOMAIN_NAME_SERVER: u8 = 6;
+/// Option 12, the client's own host name, echoed back.
+const OPTION_HOST_NAME: u8 = 12;
+
+/// The most octets a client's name may occupy in an answer.
+///
+/// One DNS label, so RFC 1035 section 2.3.4's sixty-three. The
+/// grammar that produces the name already holds it to that -- it is
+/// `teneral_store::client_name` and it is the only thing in this
+/// project that decides what a client may call itself -- and this is
+/// the width the option's own length byte can describe, which is a
+/// different claim about the same number and is this layer's to make.
+const LONGEST_CLIENT_NAME: usize = 63;
 
 /// The bits an IPv4 address has, which is the longest prefix there is.
 const ADDRESS_BITS: u8 = 32;
 
 /// The options area of the largest answer this layer builds: nine
-/// options, one of them a single octet and the rest four, and the
-/// terminator. Used to size the buffer once rather than to bound
-/// anything.
-const LARGEST_OPTIONS_BYTES: usize = 3 + 8 * 6 + 1;
+/// options, one of them a single octet and the rest four, then a
+/// client's name at its longest, and the terminator. Used to size the
+/// buffer once rather than to bound anything.
+const LARGEST_OPTIONS_BYTES: usize = 3 + 8 * 6 + (2 + LONGEST_CLIENT_NAME) + 1;
 
 /// The octets a BOOTP message is padded out to.
 ///
@@ -230,6 +253,60 @@ impl LeaseSeconds {
     }
 }
 
+/// The name a client asked to be called, as an answer may echo it.
+///
+/// A type rather than a string for the reason [`LeaseSeconds`] is
+/// one: the value crosses a field whose length is a single octet, and
+/// the narrowing belongs where the width of the field is known rather
+/// than at whichever call site happened to be holding the text.
+///
+/// What is checked here is only that width. The *grammar* is not this
+/// layer's and is deliberately not restated: one label of letters,
+/// digits and hyphens is `teneral_store::client_name`, which is the
+/// one place in this project that decides what a client may call
+/// itself, and the decision layer has already been through it before
+/// a name reaches here. A second copy of that rule in this file is
+/// the thing most likely to drift, and what it would cost is a name
+/// stored in one shape and echoed in another.
+///
+/// Nothing rather than a refusal, because a name that will not fit is
+/// a name the client does not get echoed and not a reason to fail to
+/// answer it at all. That is the same ruling the parser makes about an
+/// option whose value will not decode: it costs the option and not the
+/// answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientName {
+    /// The name itself.
+    name: String,
+    /// Its length as the option's length byte carries it, computed
+    /// once here so that nothing below does arithmetic on a runtime
+    /// length while building a datagram.
+    length: u8,
+}
+
+impl ClientName {
+    /// The name, if it is one an answer can carry.
+    pub fn new(name: &str) -> Option<Self> {
+        if name.is_empty() || name.len() > LONGEST_CLIENT_NAME {
+            return None;
+        }
+        // Infallible after the bound above, and written as a
+        // conversion rather than a cast because nothing in this crate
+        // narrows a length with an operator that can wrap.
+        let length = u8::try_from(name.len()).ok()?;
+
+        Some(ClientName {
+            name: name.to_owned(),
+            length,
+        })
+    }
+
+    /// The name as it is echoed.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
 /// An answer, and the parameters the bytes are built from.
 ///
 /// Built through the constructors below rather than by setting
@@ -250,6 +327,7 @@ pub struct Answer {
     client_address: Ipv4Addr,
     server: ServerFacts,
     lease: Option<LeaseSeconds>,
+    client_name: Option<ClientName>,
 }
 
 impl Answer {
@@ -264,20 +342,34 @@ impl Answer {
         Answer::echoing(AnswerKind::Offer, request, server, address, Some(lease))
     }
 
-    /// An ACK: the client has the address, for this long.
+    /// An ACK: the client has the address, for this long, and is
+    /// called this if it asked and the name was its to have.
+    ///
+    /// `name` is a decision and not a copy of what arrived: the layer
+    /// above passes one only where the client's network accepts
+    /// client names, the name is one the store would hold, and
+    /// nothing of higher standing in that network holds it already.
+    /// Echoing a name in any other case is telling the client
+    /// something untrue about what it is called, which is the half of
+    /// the reference implementation's collision behaviour that a
+    /// client can see.
     pub fn acknowledge(
         request: &Request,
         server: ServerFacts,
         address: Ipv4Addr,
         lease: LeaseSeconds,
+        name: Option<ClientName>,
     ) -> Self {
-        Answer::echoing(
-            AnswerKind::Acknowledgement,
-            request,
-            server,
-            address,
-            Some(lease),
-        )
+        Answer {
+            client_name: name,
+            ..Answer::echoing(
+                AnswerKind::Acknowledgement,
+                request,
+                server,
+                address,
+                Some(lease),
+            )
+        }
     }
 
     /// An ACK for an INFORM: the configuration, and no lease.
@@ -333,6 +425,11 @@ impl Answer {
             client_address,
             server,
             lease,
+            // Set by the one constructor that may carry a name. An
+            // offer carries none, which is where the reference
+            // implementation was measured putting it too, and a
+            // refusal describes no configuration at all.
+            client_name: None,
         }
     }
 
@@ -418,8 +515,8 @@ impl Answer {
         frame.extend_from_slice(&MAGIC_COOKIE);
 
         // The options, in the order they were measured in. Nine for an
-        // answer that carries a lease, six for an answer to an INFORM
-        // and two for a refusal.
+        // answer that carries a lease, ten where it echoes a client's
+        // name, six for an answer to an INFORM and two for a refusal.
         push_byte(&mut frame, OPTION_MESSAGE_TYPE, self.kind.code());
         push_address(&mut frame, OPTION_SERVER_IDENTIFIER, self.server.address());
         if let Some(lease) = self.lease {
@@ -436,6 +533,12 @@ impl Answer {
             );
             push_address(&mut frame, OPTION_ROUTER, self.server.address());
             push_address(&mut frame, OPTION_DOMAIN_NAME_SERVER, self.server.address());
+        }
+        // Tenth, after the nine, which is where the reference
+        // implementation was measured putting it. Only an
+        // acknowledgement ever has one to put there.
+        if let Some(name) = &self.client_name {
+            push_name(&mut frame, OPTION_HOST_NAME, name);
         }
         frame.push(OPTION_END);
 
@@ -499,4 +602,17 @@ fn push_address(frame: &mut Vec<u8>, code: u8, value: Ipv4Addr) {
 fn push_seconds(frame: &mut Vec<u8>, code: u8, value: u32) {
     frame.extend_from_slice(&[code, 4]);
     frame.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Append an option whose value is a client's name.
+///
+/// The one option here whose length is not a literal, and the length
+/// written is the one [`ClientName`] computed when it was built rather
+/// than a conversion done here. That is the whole reason that type
+/// exists: this function cannot be handed a name whose length an octet
+/// will not describe, so there is no arithmetic to get wrong and
+/// nothing to saturate while a datagram is being assembled.
+fn push_name(frame: &mut Vec<u8>, code: u8, name: &ClientName) {
+    frame.extend_from_slice(&[code, name.length]);
+    frame.extend_from_slice(name.as_str().as_bytes());
 }

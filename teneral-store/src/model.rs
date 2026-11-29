@@ -49,6 +49,23 @@ pub struct Network {
     /// time is one no client can be answered from rather than one
     /// configured a little less.
     pub lease_seconds: i64,
+    /// Whether this network accepts the name a client asks to be
+    /// called.
+    ///
+    /// Off unless an operator turned it on, including for every
+    /// network written before the column existed. The default is the
+    /// safety argument rather than caution: the name arrives in an
+    /// unauthenticated packet, so a network that accepts one has
+    /// accepted a write into its own name space from whoever is on
+    /// the link, and a consumer that writes the name it wants into a
+    /// binding should never have that happen to it by upgrade.
+    ///
+    /// It governs both halves. Where it is off a lease is granted and
+    /// carries no name whatever the client sent; and a name stored
+    /// while it was on is not answered with while it is off, because
+    /// which name a network publishes is decided when a name is read,
+    /// so turning the switch off takes effect without a sweep.
+    pub accept_client_names: bool,
     /// Where this network's last write sits in the store's order.
     pub cursor: Cursor,
     /// Who made the write that produced this state, as the store
@@ -418,6 +435,20 @@ pub struct Lease {
     /// reader repeats. This is the fact; the field below is the fact
     /// evaluated.
     pub expires_at: i64,
+    /// The name the client asked to be called, if it asked and its
+    /// network accepts one.
+    ///
+    /// One label, as the client sent it and canonicalised: the zone's
+    /// suffix is appended by whatever publishes it rather than stored
+    /// here, which is what stops a client placing itself in another
+    /// zone. It is what the client asked for and not a statement that
+    /// the network answers with it -- a name an operator's record or a
+    /// binding holds, or one another client's lease got to first, is
+    /// recorded here and not published. Which name a network answers
+    /// with is [`ReadHandle::client_name_holder`][holder].
+    ///
+    /// [holder]: crate::ReadHandle::client_name_holder
+    pub hostname: Option<String>,
     /// Whether the instant above had passed when this answer was
     /// produced.
     ///
@@ -442,6 +473,85 @@ pub struct Lease {
     /// Who made the write that produced this state, as the store
     /// recorded it.
     pub written_by: String,
+}
+
+/// Where a name one network answers with was written.
+///
+/// The three are in precedence order, highest first, and that order is
+/// the whole of the rule: a name an operator wrote into a zone beats
+/// everything, a binding's name beats any lease's, and between two
+/// leases the one that got there first keeps it. The loser of a
+/// collision gets **no name at all** rather than a mangled one -- no
+/// suffix, no truncation -- because a client that silently became
+/// `laptop-2` is a worse outcome than a client with no name, and
+/// because inventing a name is inventing a fact about a machine.
+///
+/// The order is applied when a name is *read* and nowhere else, which
+/// is what makes it reversible: a binding configured after a lease has
+/// taken the same name takes the name back on the next query, with
+/// nothing sweeping the lease and nothing restarted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NameOrigin {
+    /// A record an operator wrote into one of the network's zones.
+    StaticRecord,
+    /// The hostname an operator gave a binding.
+    Binding,
+    /// The name a client asked to be called, on the lease that holds
+    /// it. Only ever this where the network accepts client names.
+    Lease,
+}
+
+impl NameOrigin {
+    /// The origin as a consumer and a log line see it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameOrigin::StaticRecord => "static-record",
+            NameOrigin::Binding => "binding",
+            NameOrigin::Lease => "lease",
+        }
+    }
+}
+
+impl std::fmt::Display for NameOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What one network answers for one name, and from where.
+///
+/// One value for the two questions asked about a name -- what a query
+/// for an owner name is answered with, and who holds a client's
+/// one-label name -- because the precedence that decides both is one
+/// rule and a second type for it would be a second place to get the
+/// order wrong.
+///
+/// There is one origin and several addresses rather than a list of
+/// records each with its own origin. That is the precedence saying so:
+/// the highest origin that holds the name answers the whole of it, and
+/// the several addresses are the case an operator configured
+/// deliberately -- one name on two hosts is how a service is
+/// published, and the store refuses to choose between two things
+/// somebody wrote on purpose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameAnswer {
+    /// The network the answer came out of.
+    pub network: String,
+    /// The name as it was matched, canonical and lower case: a whole
+    /// owner name for a query, or the single label for a client name.
+    pub name: String,
+    /// Which of the three sources holds it.
+    pub origin: NameOrigin,
+    /// The addresses it answers with, lowest first. More than one only
+    /// where an operator wrote more than one.
+    pub addresses: Vec<Ipv4Addr>,
+    /// Where the most recent of the writes behind this answer sits in
+    /// the store's order.
+    ///
+    /// The position of a row and not of the read, so a caller that
+    /// derives something cacheable from an answer -- a zone's serial,
+    /// say -- has the position the answer last changed at.
+    pub cursor: Cursor,
 }
 
 /// What the store would answer a client, and how it got there, with

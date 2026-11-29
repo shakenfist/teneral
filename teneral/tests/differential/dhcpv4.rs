@@ -202,10 +202,11 @@ async fn configure(store: &SqliteStore, configuration: &Configuration) -> Result
         .await
         .map_err(|why| format!("cannot create the network {network}: {why}"))?;
 
-    // The lease time is set rather than assumed, even where the case
-    // records the schema's own default: a case says what the capture
-    // was taken against, and a default that moved would otherwise
-    // silently change what every case asserts.
+    // The lease time and the client-name switch are set rather than
+    // assumed, even where the case records the schema's own defaults:
+    // a case says what the capture was taken against, and a default
+    // that moved would otherwise silently change what every case
+    // asserts.
     let read = store
         .read()
         .await
@@ -222,6 +223,7 @@ async fn configure(store: &SqliteStore, configuration: &Configuration) -> Result
             network,
             &made.cursor,
             configuration.lease_seconds,
+            configuration.accept_client_names,
         )
         .await
         .map_err(|why| format!("cannot set the lease time of {network}: {why}"))?;
@@ -252,6 +254,13 @@ async fn configure(store: &SqliteStore, configuration: &Configuration) -> Result
                 &identity,
                 held.address,
                 configuration.lease_seconds,
+                // No name on a lease the case configures. A lease
+                // that was granted by an earlier exchange in the same
+                // capture carries whatever name that exchange sent,
+                // and the exchange being compared sends its own name
+                // again -- so a name here would be a fact about the
+                // capture that the capture does not record.
+                None,
             )
             .await
             .map_err(|why| {

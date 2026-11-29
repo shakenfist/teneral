@@ -60,8 +60,8 @@ use crate::error::Result;
 use crate::history::{Digest, History, Snapshot};
 use crate::identity::{Epoch, StoreIdentity};
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, Network, RecordData, StaticRecord,
-    UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, Network, RecordData,
+    StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -267,8 +267,9 @@ pub trait BindingStore: Send + Sync {
     /// name.
     async fn create_network(&self, actor: &Actor, network: &str) -> Result<Cursor>;
 
-    /// Set how long `network` holds the addresses it gives out, in
-    /// seconds, when it is still at `expected`.
+    /// Set what `network` configures -- how long it holds the
+    /// addresses it gives out, and whether it accepts the name a
+    /// client asks to be called -- when it is still at `expected`.
     ///
     /// Serves demands 1, 3 and 4. It is the whole of what a network
     /// configures beyond its name and its children, and the reason
@@ -287,14 +288,27 @@ pub trait BindingStore: Send + Sync {
     /// number for as long as it holds its address.
     ///
     /// A network nobody has configured answers with the schema's
-    /// default, so there is no unset state for a caller to handle and
+    /// defaults, so there is no unset state for a caller to handle and
     /// no create-then-configure pair for one to get half-way through.
+    ///
+    /// Both values in one call, because together they are the whole of
+    /// what a network configures and an event carries a resource's
+    /// whole post-state: an operation per value would be an operation
+    /// per value a consumer has to apply in the right order to arrive
+    /// at the state the store is in.
+    ///
+    /// `accept_client_names` is off by default, which is the safe end
+    /// of a switch whose other end accepts a write into a network's
+    /// name space from whoever is on the link. Where it is off, a
+    /// client's name is not stored on its lease, and a name stored
+    /// while it was on is not answered with.
     async fn update_network(
         &self,
         actor: &Actor,
         network: &str,
         expected: &Cursor,
         lease_seconds: i64,
+        accept_client_names: bool,
     ) -> Result<Cursor>;
 
     /// Remove the network `network`, which must still be at `expected`.
@@ -502,6 +516,23 @@ pub trait BindingStore: Send + Sync {
     /// watching, and the lease says which identity and which lease id
     /// the address was recorded under without a second read at a
     /// later position.
+    ///
+    /// `hostname` is the name the client asked to be called. It is
+    /// stored where `network` accepts client names and dropped where
+    /// it does not -- dropped rather than refused, because the switch
+    /// is a network's policy and a caller that read it a moment
+    /// earlier should not lose a client its address to an operator
+    /// changing it in between. The lease returned says what was
+    /// stored. A value that is not a one-label name at all *is*
+    /// refused, naming what was wrong with it: a front-end drops such
+    /// a name before it gets here, which is what keeps this error path
+    /// out of a stranger's reach.
+    ///
+    /// Storing a name is not the same as answering with it. Which name
+    /// a network publishes is decided when a name is read
+    /// ([`ReadHandle::client_name_holder`]), so a name an operator's
+    /// record or another client's lease already holds is recorded here
+    /// and simply not published.
     async fn acquire_lease(
         &self,
         actor: &Actor,
@@ -509,6 +540,7 @@ pub trait BindingStore: Send + Sync {
         identity: &ClientIdentity,
         address: std::net::Ipv4Addr,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<(Cursor, Lease)>;
 
     /// Give a client presenting `identity` an address this store
@@ -529,7 +561,8 @@ pub trait BindingStore: Send + Sync {
     /// lease or a reservation by asking.
     ///
     /// Returns the position and the lease, for the reason given on
-    /// [`BindingStore::acquire_lease`].
+    /// [`BindingStore::acquire_lease`], and `hostname` means what it
+    /// means there.
     async fn allocate_lease(
         &self,
         actor: &Actor,
@@ -537,6 +570,7 @@ pub trait BindingStore: Send + Sync {
         identity: &ClientIdentity,
         requested: Option<std::net::Ipv4Addr>,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<(Cursor, Lease)>;
 
     /// Extend the lease on `address` in `network` by `duration`
@@ -553,6 +587,12 @@ pub trait BindingStore: Send + Sync {
     /// because the address was free in the interim and may have been
     /// given away. A client in that position acquires again, and
     /// acquiring is what issues a new lease id.
+    ///
+    /// `hostname` means what it means on
+    /// [`BindingStore::acquire_lease`], and a renewal carrying none
+    /// clears the name the lease held: what a client asks to be called
+    /// is a fact about the request in front of the server, so a client
+    /// that stops sending a name stops having one.
     async fn renew_lease(
         &self,
         actor: &Actor,
@@ -560,6 +600,7 @@ pub trait BindingStore: Send + Sync {
         address: std::net::Ipv4Addr,
         identity: &ClientIdentity,
         duration: i64,
+        hostname: Option<&str>,
     ) -> Result<Cursor>;
 
     /// Take the lease on `address` in `network` away, which must
@@ -1171,6 +1212,46 @@ pub trait ReadHandle: Send {
         name: &str,
         data: &RecordData,
     ) -> Result<Option<StaticRecord>>;
+
+    /// Who holds the one-label client name `name` in `network`, if
+    /// anybody.
+    ///
+    /// Serves demand 4, and it is the precedence between the three
+    /// sources of a name, applied at this handle's position: a record
+    /// an operator wrote into one of the network's zones, then a
+    /// binding with this hostname, then the live lease that got the
+    /// name first. The first that holds it is the whole answer.
+    ///
+    /// The DHCPv4 front-end asks this to decide whether to tell a
+    /// client its name was taken: an acknowledgement echoes the name
+    /// back only where the answer here is the client's own lease.
+    /// Echoing it to a client whose name another holder has is telling
+    /// the client something untrue, which is what the reference
+    /// implementation was measured doing to the client it had just
+    /// dispossessed.
+    ///
+    /// The precedence is evaluated **here, on the read**, and not
+    /// where a name is written. That is what makes it reversible: a
+    /// binding configured after a lease has taken the same name takes
+    /// the name back at the next read, with nothing sweeping the lease
+    /// and nothing restarted. A name that is not one label, or not a
+    /// name at all, is nobody's rather than a refusal, for the reason
+    /// [`ReadHandle::static_records_named`] gives.
+    async fn client_name_holder(&self, network: &str, name: &str) -> Result<Option<NameAnswer>>;
+
+    /// What `network` answers for the owner name `name`, if anything.
+    ///
+    /// Serves demand 4, and it is the forward probe a DNS front-end
+    /// asks per query: the addresses the name answers with, and which
+    /// of the three sources they came from, so that a caller can give
+    /// a record derived from a lease a different lifetime from one an
+    /// operator configured without asking a second question.
+    ///
+    /// A name outside every zone of this network is nothing held, and
+    /// so is a name that is not a name. The precedence is
+    /// [`ReadHandle::client_name_holder`]'s, this being the same rule
+    /// asked with a whole owner name rather than with a label.
+    async fn published_name(&self, network: &str, name: &str) -> Result<Option<NameAnswer>>;
 
     /// Every resolver `network` forwards to, lowest address first.
     ///

@@ -41,6 +41,12 @@ interface = "gw-n1"
 server_address = "10.0.0.1"
 prefix_length = 24
 lease_seconds = 43200
+# The server was taking client names: dnsmasq accepts them unless
+# --dhcp-ignore-names says otherwise, and this exchange's reply carries
+# one. teneral's default is the other way round, so the case has to say
+# so for the comparison to be against the configuration the capture was
+# taken under.
+accept_client_names = true
 
 [[network.ranges]]
 name = "pool"
@@ -72,6 +78,9 @@ fields = [
     "option-28",
     "option-3",
     "option-6",
+    "option-12",
+    "option-codes",
+    "payload-length",
     "ethernet-destination",
     "ip-source",
 ]
@@ -81,8 +90,6 @@ agree = [
 ]
 diverges = [
     "siaddr",
-    "option-codes",
-    "payload-length",
 ]
 asserts = """
 The client has been offered 10.0.0.128 and asks for it, naming this
@@ -102,21 +109,33 @@ defaulting to the server's own address. The reply goes below the IP
 layer to the hardware address the client holds, which is the one way an
 address nobody holds yet can be delivered to.
 
-Both messages are padded out to at least the BOOTP minimum of 300
-octets -- RFC 1542 section 2.1 has a receiver discard a shorter one
-silently -- so the length is not asserted to be equal here, because
-dnsmasq's is longer: the host name it adds takes it to 316, past the
-minimum, and section 2.1's own NOTE has a receiver accept that. The
-length is therefore declared divergent, and the divergence is the host
-name and nothing else.
+The client called itself `lbr1-lbrlab-1795723089`, and both servers
+hand that name back as option 12 after the nine: this network accepts
+client names, which is what the capture was taken under, so the name
+is stored on the lease and echoed in the acknowledgement. The option's
+value is compared and so is the whole set of option codes, which means
+the echo is asserted at its measured position rather than merely
+present. The offer that preceded this exchange carries no option 12 in
+either implementation, and the sibling case is where that half is
+asserted.
 
-Two other differences are deliberate and are asserted rather than
-removed. `siaddr` carries dnsmasq's own address, naming itself as the
-next server in a boot sequence it does not serve; teneral has no boot
-server and sends zero. And the option *codes* differ because of the
-same host name, added as option 12 after the nine -- the option values
-the two share are compared, so a wrong lease time would still fail
-here.
+The length follows from the echo and is compared too, at 316 octets
+each. Both messages are at or above the BOOTP minimum of 300 that RFC
+1542 section 2.1 has a receiver enforce -- section 2.1's own NOTE has
+a receiver accept a longer one -- and the twenty-four octets of name
+are what takes each of them past it.
+
+One difference is deliberate and is asserted rather than removed.
+`siaddr` carries dnsmasq's own address, naming itself as the next
+server in a boot sequence it does not serve; teneral has no boot
+server and sends zero.
+
+What this case does *not* assert is which clients get the echo when
+two of them ask for one name. dnsmasq was measured acknowledging both
+and taking the name from the incumbent; teneral keeps the incumbent's
+name and echoes to one client only. That is a divergence with a case
+of its own, citing
+`dns-client-name-collision-dispossesses-the-incumbent`.
 
 What is not compared at all: the IPv4 identification, the
 differentiated-services field and both checksums. For two of teneral's
