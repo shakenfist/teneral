@@ -1004,10 +1004,15 @@ than ticking it.
    dependency regardless. `ring` and `untrusted` are therefore in
    `Cargo.lock` and in no build, which was verified at
    `hickory-proto-0.26.4/Cargo.toml:99` rather than inferred.
-6. The schema version is 11, the migrations are forward-only, and
-   a store created by 0001-0009 opens, reports no zones, and
+6. The schema version is **12**, the migrations are forward-only,
+   and a store created by 0001-0009 opens, reports no zones, and
    reports client-supplied names as not accepted, without an
-   operator writing anything.
+   operator writing anything. This item said 11 until the phase ran:
+   0010 is the zones and 0011 the client names, as planned, and 0012
+   is the index that lets a binding be found by its address, which
+   arrived when decision 17 was extended after step 6e -- a reverse
+   answer has the same three sources a forward one has, and a
+   binding was reachable only by its selector.
 7. `scripts/check-store-trait.sh` passes over the new methods,
    reports each as network-scoped and cursor-returning, and a copy
    of the trait with a new write's `network` parameter removed
@@ -1798,3 +1803,34 @@ travel on, and that a projected record is never a row. `README.md`'s
 claim that nothing speaks DNS is gone, with one curated link.
 `ARCHITECTURE.md` needed only a link, every earlier step having
 corrected it as it went.
+
+**2026-11-30, AEDT. The definition of done, as run.** All
+thirty-five items were run rather than ticked. Thirty-three passed.
+
+One **failed as written and the item was wrong**: item 6 said the
+schema version is 11, and it is 12. The third migration is the index
+that lets a binding be found by its address, which arrived when
+decision 17 was extended after step 6e and which this item was never
+updated for. Corrected where it was stated.
+
+One passed **with a qualification worth stating rather than
+hiding**: item 25 asks that `teneral serve` with neither interface
+flag behave exactly as before, proved by phase 4's and phase 5's own
+daemon tests passing unchanged. Those tests do pass, and one of them
+was edited -- the assertion that the help text names the one flag
+with no default now loops over two. It still asserts the DHCP flag,
+so nothing was weakened, but "unchanged" is not literally true and
+the item should not be read as though it were.
+
+The lab items, 27 and 28, were verified from the evidence recorded at
+the time rather than re-run, because step 6h tore the lab down as it
+was told to: the two clients' own `dig` output and the five counter
+readings are in the execution notes above and in the lab
+repository's experiment 8. Re-running them means another deployment,
+which is phase 8's business.
+
+What the numbers came to: 499 tests, twenty differential cases
+across two protocols, sixty-four provenance rows of which six are
+RFC-cited, schema 12, and nothing cryptographic compiled. The three
+plan citations in code that predated this phase were removed, so a
+sweep over every crate now finds none.
