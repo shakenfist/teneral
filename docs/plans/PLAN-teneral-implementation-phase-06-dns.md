@@ -825,6 +825,30 @@ gives a forward miss. `bogus-priv` then covers only what is left:
 RFC1918, CGNAT and link-local space *outside* the prefix. Two rules
 instead of one, and neither of them leaks the addressing plan.
 
+**What the prefix does not settle is what to answer, and the store
+cannot answer it yet.** This decision, and the sketch it came from,
+treated PTR as falling out of the arrival interface -- which is true
+of whether to answer and false of what with. A reverse answer has
+the same three sources a forward one has, and only two of them can
+be reached by address: a lease by its own primary key, a static
+record by the index 6b added for exactly this, and a binding **by
+nothing at all**, because a binding is keyed by its selector and its
+address is an ordinary column with no index over it. A reservation
+whose whole purpose is to give a machine a fixed address and a name
+must answer that address's PTR with that name, so this is a gap
+rather than a scoping choice.
+
+So 6f adds migration 0012 with `binding_by_address (network,
+address)`, network-leading like every other index here, and a
+`published_address` probe on the read handle that mirrors
+`published_name`: the same precedence asked from the other side,
+returning the same `NameAnswer` so that a reverse record derived
+from a lease gets decision 13's lifetime without a second question.
+One rule, asked two ways, in the one place the rule lives. The
+alternative -- scanning every binding in the network per query --
+puts a table walk on the datapath of a protocol this phase is
+already serving from a database.
+
 ## Step plan
 
 Sequential, every step, for the reasons phase 5's table gives:
