@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -75,6 +75,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 9,
         sql: include_str!("migrations/0009_lease_time.sql"),
+    },
+    Migration {
+        version: 10,
+        sql: include_str!("migrations/0010_zones.sql"),
     },
 ];
 
@@ -232,6 +236,13 @@ mod tests {
             // addresses, because what has to survive a migration is a
             // database in use rather than a fresh one: a migration
             // that rebuilt a table would take these with it.
+            //
+            // The events carry the keys a build at the previous
+            // version wrote, which is what makes this a database in
+            // use rather than one assembled for the test. A build that
+            // knew about the network's lease time put it in the state
+            // it composed, so these rows do too, and the deletion's
+            // state is its absence.
             connection
                 .execute_batch(
                     "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
@@ -242,7 +253,8 @@ mod tests {
                      INSERT INTO event_log
                          (network, kind, resource_id, state, recorded_at, actor)
                      VALUES ('alpha', 'network', 'alpha',
-                             json_object('name', 'alpha', 'written_by', 'peer:0'),
+                             json_object('name', 'alpha', 'lease_seconds', 43200,
+                                         'written_by', 'peer:0'),
                              1700000000, 'peer:0'),
                             ('alpha', 'network', 'alpha', NULL, 1700000001, 'peer:0');",
                 )
@@ -296,15 +308,32 @@ mod tests {
             .unwrap();
         assert_eq!(lease_seconds, vec![43_200, 43_200]);
 
-        // And so can the events already in the log, which is the half
-        // a row-only migration would leave broken: a consumer applies
-        // an event as a resource's whole state, and the layer above
-        // refuses one whose keys are not the keys this build writes --
-        // so a network event from before the column would stop a watch
-        // resuming across the upgrade. Compared as text, because that
-        // is how a snapshot and an event of one write are compared,
-        // and the key has to sit where the writer puts it and not
-        // merely be present.
+        // And each of them publishes no names, which is what a
+        // database written before zones existed honestly reads as:
+        // the tables are there, so a read of them answers rather than
+        // failing, and an operator who wants a zone writes one. A
+        // migration that invented a zone for an existing network would
+        // be a migration publishing a name space nobody asked for.
+        for table in ["zone", "static_record", "upstream_resolver"] {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or_else(|error| panic!("reading {table}: {error}"));
+            assert_eq!(rows, 0, "{table}");
+        }
+
+        // And the events already in the log still say what they said.
+        // A consumer applies an event as a resource's whole state and
+        // the layer above refuses one whose keys are not the keys this
+        // build writes, so an event the upgrade had touched -- or one
+        // whose keys the upgrade should have touched and did not --
+        // would stop a watch resuming across it. Compared as text,
+        // because that is how a snapshot and an event of one write are
+        // compared, and a key has to sit where the writer puts it
+        // rather than merely be present. The migration that does
+        // rewrite these states is two versions back now; the test
+        // below starts from before it and is about that.
         let states: Vec<Option<String>> = connection
             .prepare("SELECT state FROM event_log WHERE kind = 'network' ORDER BY seq")
             .unwrap()

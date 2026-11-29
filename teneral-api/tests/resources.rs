@@ -15,13 +15,26 @@ mod support;
 
 use prost::Message;
 use support::{
-    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, TempDirectory, address, binding_in,
+    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, TempDirectory, actor, address, binding_in,
     collection_count, every_interface_request, every_scoped_request, lease_in, mac, namespace,
     presenting, refusal_in, resource_in, wire_address, wire_cursor,
 };
 use teneral_api::proto::{self, RefusalCode, request, response};
 use teneral_api::{named_network, resource};
-use teneral_store::{BindingStore, Capability, EventKind, Selector, SelectorKind, TokenScope};
+use teneral_store::{
+    BindingStore, Capability, EventKind, RecordData, Selector, SelectorKind, TokenScope,
+};
+
+/// The suffix both networks publish a zone for. The same suffix in two
+/// networks is two unrelated name spaces, which is the second axis of
+/// the property these tests are shaped around.
+const ZONE_SUFFIX: &str = "lan";
+
+/// A name both networks hold a record for, inside that zone.
+const RECORD_NAME: &str = "printer.lan";
+
+/// A resolver both networks forward to.
+const UPSTREAM: &str = "192.168.1.1";
 
 /// The network an answer says it was about, or a panic: every answer
 /// carries it, so its absence is a failure rather than a case to
@@ -48,6 +61,32 @@ async fn every_read_answers_from_the_network_it_was_asked_about() {
     daemon.two_networks().await;
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
+
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, ZONE_SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD_NAME,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(UPSTREAM))
+            .await
+            .expect("an upstream resolver");
+    }
 
     let mut connection = daemon.connect(None).await;
 
@@ -210,6 +249,32 @@ async fn every_collection_streams_its_items_and_ends_with_a_marker() {
     daemon.two_networks().await;
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
+
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, ZONE_SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD_NAME,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(UPSTREAM))
+            .await
+            .expect("an upstream resolver");
+    }
 
     let mut connection = daemon.connect(None).await;
 
@@ -452,6 +517,32 @@ async fn a_credential_scoped_to_one_network_is_refused_on_the_other_for_every_op
     daemon.two_networks().await;
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
+
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, ZONE_SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD_NAME,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(UPSTREAM))
+            .await
+            .expect("an upstream resolver");
+    }
 
     // Everything except admin, inside one network. The capabilities
     // are deliberately wide: a credential that could not read at all
@@ -1136,6 +1227,32 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
+    // The names each network publishes, which are the three kinds the
+    // fixture above does not write. Both networks get the same suffix
+    // and the same record name at different addresses, so a state read
+    // out of the wrong network would be a failed comparison rather
+    // than a thing a reader has to notice.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, ZONE_SUFFIX, 600)
+            .await
+            .expect("a zone");
+        store
+            .create_static_record(
+                &actor(),
+                network,
+                RECORD_NAME,
+                &RecordData::A(address(if network == ALPHA { BOUND } else { FREE })),
+            )
+            .await
+            .expect("a static record");
+        store
+            .create_upstream_resolver(&actor(), network, address(UPSTREAM))
+            .await
+            .expect("an upstream resolver");
+    }
+
     // Read through the store rather than over the socket, because what
     // is being compared is the two ways a resource reaches the wire: a
     // typed read and the JSON an event carries. Two spellings of one
@@ -1196,6 +1313,30 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
                     .expect("a lease")
                     .expect("the lease the snapshot named");
                 resource::of_lease(&found)
+            }
+            EventKind::Zone => {
+                let found = view
+                    .zone(ALPHA, ZONE_SUFFIX)
+                    .await
+                    .expect("a zone")
+                    .expect("the zone the snapshot named");
+                resource::of_zone(&found)
+            }
+            EventKind::StaticRecord => {
+                let found = view
+                    .static_record(ALPHA, RECORD_NAME, &RecordData::A(address(BOUND)))
+                    .await
+                    .expect("a static record")
+                    .expect("the record the snapshot named");
+                resource::of_static_record(&found)
+            }
+            EventKind::UpstreamResolver => {
+                let found = view
+                    .upstream_resolver(ALPHA, address(UPSTREAM))
+                    .await
+                    .expect("an upstream resolver")
+                    .expect("the resolver the snapshot named");
+                resource::of_upstream_resolver(&found)
             }
         };
 

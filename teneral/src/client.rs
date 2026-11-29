@@ -577,6 +577,9 @@ fn kind_from(kind: KindArg) -> ResourceKind {
         KindArg::AddressRange => ResourceKind::AddressRange,
         KindArg::Binding => ResourceKind::Binding,
         KindArg::Lease => ResourceKind::Lease,
+        KindArg::Zone => ResourceKind::Zone,
+        KindArg::StaticRecord => ResourceKind::StaticRecord,
+        KindArg::UpstreamResolver => ResourceKind::UpstreamResolver,
     }
 }
 

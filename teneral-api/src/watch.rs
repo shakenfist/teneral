@@ -1441,7 +1441,12 @@ mod tests {
         // A consumer built against a fuller vocabulary hears about the
         // mismatch instead of watching a stream that never carries
         // what it asked for.
-        let refusal = kinds(&[proto::resource_kind(EventKind::Lease) as i32, 7])
+        //
+        // Ninety-nine rather than the next number the schema holds,
+        // deliberately: a number just past the vocabulary stops being
+        // unknown the day a kind is added, and a test rewritten every
+        // time that happens is one that ends up asking nothing.
+        let refusal = kinds(&[proto::resource_kind(EventKind::Lease) as i32, 99])
             .expect_err("a kind this build cannot name is refused");
 
         assert_eq!(refusal.code, RefusalCode::UnknownResourceKind as i32);

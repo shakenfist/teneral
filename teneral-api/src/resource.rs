@@ -31,7 +31,10 @@
 //! using.
 
 use serde::Deserialize;
-use teneral_store::{AddressRange, Attachment, Binding, EventKind, Lease, Network};
+use teneral_store::{
+    AddressRange, Attachment, Binding, EventKind, Lease, Network, StaticRecord, UpstreamResolver,
+    Zone,
+};
 
 use crate::proto::{self, Cursor, Resource, resource};
 
@@ -207,6 +210,91 @@ impl LeaseState {
     }
 }
 
+/// A zone, as a read or an event supplies it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneState {
+    /// The network that publishes it.
+    pub network: String,
+    /// The suffix, canonical and without the root's trailing dot.
+    pub suffix: String,
+    /// How long a resolver may cache a record it publishes.
+    pub ttl_seconds: i64,
+    /// Who made the write that produced this state.
+    pub written_by: String,
+}
+
+impl ZoneState {
+    /// The state a read found.
+    pub fn of(zone: &Zone) -> Self {
+        Self {
+            network: zone.network.clone(),
+            suffix: zone.suffix.clone(),
+            ttl_seconds: zone.ttl_seconds,
+            written_by: zone.written_by.clone(),
+        }
+    }
+}
+
+/// A record an operator wrote into a zone, as a read or an event
+/// supplies it.
+///
+/// The type arrives as the store's own spelling of it and the data as
+/// the text the store holds, because that is the shape the event's
+/// state has: the two are the record's two columns, and a read renders
+/// into them without losing anything.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticRecordState {
+    /// The network it was configured in.
+    pub network: String,
+    /// The owner name, canonical.
+    pub name: String,
+    /// The record's type, as the store spells it.
+    #[serde(rename = "type")]
+    pub record_type: String,
+    /// The record's data, in its presentation form.
+    pub rdata: String,
+    /// Who made the write that produced this state.
+    pub written_by: String,
+}
+
+impl StaticRecordState {
+    /// The state a read found.
+    pub fn of(record: &StaticRecord) -> Self {
+        Self {
+            network: record.network.clone(),
+            name: record.name.clone(),
+            record_type: record.data.record_type().as_str().to_owned(),
+            rdata: record.data.rdata(),
+            written_by: record.written_by.clone(),
+        }
+    }
+}
+
+/// Somewhere a network forwards to, as a read or an event supplies it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamResolverState {
+    /// The network that forwards to it.
+    pub network: String,
+    /// The resolver's address.
+    pub address: u32,
+    /// Who made the write that produced this state.
+    pub written_by: String,
+}
+
+impl UpstreamResolverState {
+    /// The state a read found.
+    pub fn of(resolver: &UpstreamResolver) -> Self {
+        Self {
+            network: resolver.network.clone(),
+            address: proto::address(resolver.address),
+            written_by: resolver.written_by.clone(),
+        }
+    }
+}
+
 /// A network, as the wire carries it.
 pub fn network(state: &NetworkState, written_at: &Cursor) -> proto::Network {
     proto::Network {
@@ -283,6 +371,53 @@ pub fn lease(state: &LeaseState, written_at: &Cursor, expired: bool) -> proto::L
     }
 }
 
+/// A zone, as the wire carries it.
+pub fn zone(state: &ZoneState, written_at: &Cursor) -> proto::Zone {
+    proto::Zone {
+        network: state.network.clone(),
+        suffix: state.suffix.clone(),
+        ttl_seconds: state.ttl_seconds,
+        cursor: Some(written_at.clone()),
+        written_by: state.written_by.clone(),
+    }
+}
+
+/// A static record, as the wire carries it.
+///
+/// A type the store spells and this build cannot name reaches the wire
+/// as the unspecified value, which is the honest answer: it means the
+/// store holds a record of a type this build does not serve, and
+/// guessing at one would be telling a consumer something nobody wrote.
+/// It cannot happen while the column's constraint and the store's list
+/// agree, which is the state a test in the store holds them in.
+pub fn static_record(state: &StaticRecordState, written_at: &Cursor) -> proto::StaticRecord {
+    let record_type = proto::record_type_named(&state.record_type)
+        .map(proto::record_type)
+        .unwrap_or(proto::RecordType::Unspecified);
+
+    proto::StaticRecord {
+        network: state.network.clone(),
+        name: state.name.clone(),
+        r#type: record_type as i32,
+        rdata: state.rdata.clone(),
+        cursor: Some(written_at.clone()),
+        written_by: state.written_by.clone(),
+    }
+}
+
+/// An upstream resolver, as the wire carries it.
+pub fn upstream_resolver(
+    state: &UpstreamResolverState,
+    written_at: &Cursor,
+) -> proto::UpstreamResolver {
+    proto::UpstreamResolver {
+        network: state.network.clone(),
+        address: state.address,
+        cursor: Some(written_at.clone()),
+        written_by: state.written_by.clone(),
+    }
+}
+
 /// A network a read found, as a resource.
 pub fn of_network(found: &Network) -> Resource {
     wrap(resource::State::Network(network(
@@ -328,6 +463,30 @@ pub fn of_lease(found: &Lease) -> Resource {
         &LeaseState::of(found),
         &proto::cursor(&found.cursor),
         found.expired,
+    )))
+}
+
+/// A zone a read found, as a resource.
+pub fn of_zone(found: &Zone) -> Resource {
+    wrap(resource::State::Zone(zone(
+        &ZoneState::of(found),
+        &proto::cursor(&found.cursor),
+    )))
+}
+
+/// A static record a read found, as a resource.
+pub fn of_static_record(found: &StaticRecord) -> Resource {
+    wrap(resource::State::StaticRecord(static_record(
+        &StaticRecordState::of(found),
+        &proto::cursor(&found.cursor),
+    )))
+}
+
+/// An upstream resolver a read found, as a resource.
+pub fn of_upstream_resolver(found: &UpstreamResolver) -> Resource {
+    wrap(resource::State::UpstreamResolver(upstream_resolver(
+        &UpstreamResolverState::of(found),
+        &proto::cursor(&found.cursor),
     )))
 }
 
@@ -380,6 +539,18 @@ pub fn of_event(
 
             wrap(resource::State::Lease(lease(&state, written_at, expired)))
         }
+        EventKind::Zone => wrap(resource::State::Zone(zone(
+            &serde_json::from_str(state)?,
+            written_at,
+        ))),
+        EventKind::StaticRecord => wrap(resource::State::StaticRecord(static_record(
+            &serde_json::from_str(state)?,
+            written_at,
+        ))),
+        EventKind::UpstreamResolver => wrap(resource::State::UpstreamResolver(upstream_resolver(
+            &serde_json::from_str(state)?,
+            written_at,
+        ))),
     };
 
     Ok(resource)

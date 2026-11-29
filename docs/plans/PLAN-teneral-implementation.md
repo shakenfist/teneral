@@ -1348,6 +1348,30 @@ chosen to defer to here, so that we do not forget them.
   to carry a framework is a packaging decision and belongs with the
   rest of the deployment, so the packaging phase should make it.
 
+* **A static record can only be an address record.** The store's
+  `static_record` table CHECKs its type against a list that holds
+  `a` and nothing else, so the alias to something off-network that
+  `docs/api-design.md` gives as the example of a static record
+  cannot be written yet. The reason is the project's own: a record
+  of a type the DNS front-end cannot answer would be a configured
+  answer that is silently never given, which is the failure mode
+  this repository is organised against. Adding a type means adding
+  it in three places in one commit -- the CHECK, the `RecordData`
+  enum and the front-end's answer -- and the first consumer to ask
+  for CNAME, TXT or SRV is what should drive it. Related: a record
+  name is letters, digits and hyphens only, so an underscore label
+  such as `_tcp` is refused, which SRV would need.
+* **An upstream resolver has no port and no preference.** It is
+  keyed `(network, address)`, so a network cannot forward to two
+  resolvers at one address on different ports, and cannot say which
+  of its resolvers to prefer. Port 53 is what a home deployment
+  uses and no consumer has asked for another, which is the same
+  discipline the deferred option table is deferred under. It does
+  have one cost today rather than later: a test with a stub
+  upstream must bind a distinct loopback address on port 53 rather
+  than an ephemeral port, which works because `127.0.0.0/8` is all
+  local and the build container's unprivileged ports start at zero.
+  Adding a port means the key grows a column.
 * **There is no table of options, so a DHCPv4 answer carries
   exactly nine.** The store holds none, and phase 5 derived what it
   could -- the server identifier, mask, broadcast address, router and

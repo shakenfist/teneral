@@ -506,9 +506,12 @@ All of these need `admin` (or the owning peer).
 |-----------|------------|------------|
 | `watch` | watch | Carries its own scope; see below. Terminal. |
 
-There is deliberately no operation for a zone, a record or a content
-blob: the store does not hold them, and a message for one would be a
-guess at an interface somebody else will design.
+There is no operation yet for a zone, a static record or an upstream
+resolver, although the store holds all three and a watch delivers
+their events: the operations arrive with the front-end that answers
+from them. There is none for a content blob either, and that one is
+further off -- the store does not hold them, and a message for one
+would be a guess at an interface somebody else will design.
 
 ## The watch stream
 
@@ -534,7 +537,8 @@ resume after.
   the networks it can reach: a consumer that asked for everything and
   received one network's worth would believe there was nothing else to hear.
 - **The kinds must be written.** An empty list is refused. A kind is one of
-  `network`, `attachment`, `address_range`, `binding` and `lease`, and a kind
+  `network`, `attachment`, `address_range`, `binding`, `lease`, `zone`,
+  `static_record` and `upstream_resolver`, and a kind
   the daemon does not know is refused as `UNKNOWN_RESOURCE_KIND` rather than
   dropped, so a consumer written against a fuller vocabulary hears that it
   is talking to an older daemon instead of watching a stream that never
@@ -823,10 +827,15 @@ an argument is visible to every user on the machine in the process table.
 
 ## What is not here
 
-- **Zones, static records and projected records**, and **content blobs**. The
-  store does not hold them. Reading a blob will be a capability of its own,
-  because a blob holds credentials, and because capabilities are rows of text
-  rather than a schema, adding one is an insert and not a migration.
+- **Operations on zones, static records and upstream resolvers**, and
+  **projected records and content blobs** altogether. The store holds the
+  first three and a watch carries their events, so what is missing is the
+  operations that configure them, and they arrive with the front-end that
+  answers from them. A projected record is a view of a binding or a lease
+  that nobody writes, so it will never have a write operation at all. The
+  store does not hold content blobs; reading one will be a capability of its
+  own, because a blob holds credentials, and because capabilities are rows of
+  text rather than a schema, adding one is an insert and not a migration.
 - **Mapping an authenticated human to a scope.** Tokens, their scopes and who may
   mint one are here. Which networks an identity arriving from an authenticating
   proxy may touch is not decided yet.

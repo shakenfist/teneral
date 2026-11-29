@@ -143,6 +143,21 @@ pub(crate) const BETA_NAMESPACE: &str = "ns-beta";
 /// namespaces is two different interfaces, which is why the namespace
 /// is half of an attachment's identity.
 pub(crate) const IFNAME: &str = "eth0";
+/// The suffix both networks publish a zone for.
+///
+/// The same suffix in two networks is two unrelated name spaces, and
+/// from the moment the store holds zones that is the second collision
+/// every test here has to produce: up to then the fixture's networks
+/// collided on an address, and now they collide on a *name* too. An
+/// answer out of the wrong network's zone is worse than a wrong
+/// address, because a wrong address is noticed in minutes while a name
+/// that resolves to somebody else's host is a working connection to
+/// the wrong machine.
+pub(crate) const ZONE_SUFFIX: &str = "lan";
+/// A name both networks hold a record for, inside that zone.
+pub(crate) const SHARED_NAME: &str = "printer.lan";
+/// How long both networks' zones publish their records for.
+pub(crate) const ZONE_TTL: i64 = 600;
 
 /// A store holding two networks that use the same addresses.
 ///

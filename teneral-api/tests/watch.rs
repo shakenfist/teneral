@@ -916,8 +916,11 @@ async fn a_watch_that_names_no_scope_no_kind_or_an_unknown_kind_is_refused() {
 
     let unknown_kind = proto::WatchRequest {
         // A kind from a vocabulary this daemon does not serve, which a
-        // consumer written against a later schema would send.
-        kinds: vec![7],
+        // consumer written against a later schema would send. Well
+        // past the numbers the schema holds for later kinds, so that
+        // this stays the question the test means to ask as the
+        // vocabulary grows rather than becoming a real kind.
+        kinds: vec![99],
         ..watching(TokenScope::EveryNetwork, None)
     };
 

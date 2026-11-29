@@ -32,7 +32,10 @@
 //! a newer build wrote, carries an identity of its own, keeps an
 //! event log whose sequence numbers are never issued twice, and holds
 //! networks, the interfaces attached to them, the address ranges they
-//! own and the bindings configured in them. Over those sits the
+//! own, the bindings configured in them, and the names each of them
+//! publishes -- the zones a network is authoritative for, the records
+//! an operator wrote into those zones, and the resolvers it forwards
+//! everything else to. Over those sits the
 //! question the whole store exists to answer -- given what a client
 //! presents, in this network, which binding applies -- together with
 //! the explain operation that asks it with no packet involved, and
@@ -98,7 +101,10 @@ pub use cursor::Cursor;
 pub use error::{Error, Result};
 pub use history::{Digest, Event, EventKind, History, Retention, Snapshot};
 pub use identity::{Epoch, StoreIdentity};
-pub use model::{AddressRange, Attachment, Binding, Explanation, Lease, Network};
+pub use model::{
+    AddressRange, Attachment, Binding, Explanation, Lease, Network, RecordData, RecordType,
+    StaticRecord, UpstreamResolver, Zone,
+};
 pub use schema::SCHEMA_VERSION;
 pub use selector::{ClientIdentity, Selector, SelectorKind};
 pub use sqlite::{SnapshotView, SqliteStore};

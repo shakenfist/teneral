@@ -63,7 +63,10 @@ use crate::guard::CrossNetworkGuard;
 use crate::history::{self, EventKind, Retention};
 use crate::identity::Epoch;
 use crate::lease;
-use crate::model::{AddressRange, Attachment, Binding, Explanation, Network};
+use crate::model::{
+    AddressRange, Attachment, Binding, Explanation, Network, RecordData, StaticRecord,
+    UpstreamResolver, Zone,
+};
 use crate::selector::{ClientIdentity, Selector};
 
 /// What the store calls a network when it has to say so to a person.
@@ -76,6 +79,12 @@ pub(crate) const RANGE: &str = "address range";
 pub(crate) const BINDING: &str = "binding";
 /// What it calls a lease.
 pub(crate) const LEASE: &str = "lease";
+/// What it calls a zone.
+pub(crate) const ZONE: &str = "zone";
+/// What it calls a record an operator wrote into a zone.
+pub(crate) const STATIC_RECORD: &str = "static record";
+/// What it calls somewhere a network forwards to.
+pub(crate) const UPSTREAM_RESOLVER: &str = "upstream resolver";
 
 /// The identity an event reports a binding by: its selector, which is
 /// the whole of what makes it unique inside its network.
@@ -169,6 +178,215 @@ fn validate_name_part(what: &'static str, value: &str) -> Result<()> {
 /// An attachment's identity, as an event reports it.
 pub(crate) fn attachment_id(namespace: &str, ifname: &str) -> String {
     format!("{namespace}{ATTACHMENT_SEPARATOR}{ifname}")
+}
+
+/// The separator that joins the three parts of a static record's
+/// identity into the one string an event carries.
+const RECORD_SEPARATOR: char = '/';
+
+/// A static record's identity, as an event and an error report it:
+/// its name, its type and its data, the network being named
+/// separately by both.
+///
+/// The three are joined with a separator none of them can contain,
+/// which needs no refusal to arrange: a name has been through
+/// [`canonical_dns_name`], so it holds only letters, digits, hyphens
+/// and dots; a type comes from a column constrained to one word; and
+/// the data is rendered by the record's own type, which for an
+/// address is a dotted quad. The attachment identity above has to
+/// refuse its separator instead, because both of its halves are
+/// operator-supplied names with no grammar of their own.
+pub(crate) fn static_record_id(name: &str, data: &RecordData) -> String {
+    format!(
+        "{name}{RECORD_SEPARATOR}{}{RECORD_SEPARATOR}{}",
+        data.record_type().as_str(),
+        data.rdata()
+    )
+}
+
+/// An upstream resolver's identity as an event and an error report
+/// it: its address, the network being named separately by both.
+pub(crate) fn resolver_id(address: Ipv4Addr) -> String {
+    address.to_string()
+}
+
+/// The longest a DNS name may be, in the octets it occupies on the
+/// wire.
+///
+/// RFC 1035 section 2.3.4. A name is carried as a sequence of labels,
+/// each preceded by its own length octet and terminated by the root's
+/// zero, so the cost of a name is the sum of its labels' lengths plus
+/// one octet apiece plus one for the root -- which is what the
+/// arithmetic below counts, rather than the length of the text an
+/// operator typed.
+const DNS_NAME_LIMIT: usize = 255;
+
+/// The longest a single label may be, in octets.
+///
+/// RFC 1035 section 2.3.4 again. The two high bits of a label's
+/// length octet are reserved for the compression pointer, so a length
+/// has six bits and a longer label has nowhere to say how long it is.
+const DNS_LABEL_LIMIT: usize = 63;
+
+/// The canonical form of a DNS name, or a sentence saying what is
+/// wrong with it.
+///
+/// This is the one place the grammar is written, and it is stricter
+/// than the wire format in one respect that is worth being plain
+/// about. Everything it refuses for a length -- an empty label, a
+/// label over sixty-three octets, a name that would not fit in
+/// two hundred and fifty-five -- is a name the wire format cannot
+/// carry at all. The character rule is narrower than that: the wire
+/// format carries arbitrary octets in a label, and what is accepted
+/// here is the preferred host name syntax of RFC 1035 section 2.3.1
+/// with RFC 1123 section 2.1's relaxation that a label may begin with
+/// a digit. The narrowing is deliberate, because the only record type
+/// this store holds is a host's address, and a name that cannot be a
+/// host name would be a record configured for a query that will never
+/// arrive. The day a record type that needs an underscore arrives,
+/// the rule relaxes in the same change as the type.
+///
+/// Three things it does rather than refuses. A trailing dot is
+/// removed, because a name with one and a name without are the same
+/// name and the store holds one row for one name. The name is lowered,
+/// because a DNS name is case-insensitive (RFC 4343) while a TEXT
+/// column is not, so without this `LAN` and `lan` would be two
+/// configurations of one zone with nothing saying which a query would
+/// match. And an internationalised name is refused rather than
+/// encoded: the wire carries the encoded form, so that is what an
+/// operator configures, and a store that encoded on the way in would
+/// hand back something nobody wrote.
+fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty() {
+        return Err("it is empty".to_owned());
+    }
+
+    // The root's own trailing dot, removed before the labels are
+    // split so that `lan.` does not read as a name with an empty
+    // label on the end. A second one is a name with an empty label
+    // and is refused below, which is what `lan..` is.
+    let trimmed = value.strip_suffix('.').unwrap_or(value);
+
+    if trimmed.is_empty() {
+        return Err("it is the root, which is not a name this store can publish".to_owned());
+    }
+
+    let mut wire = 1;
+    for label in trimmed.split('.') {
+        if label.is_empty() {
+            return Err(format!(
+                "{value:?} has an empty label, so it is two names with nothing between them"
+            ));
+        }
+
+        if label.len() > DNS_LABEL_LIMIT {
+            return Err(format!(
+                "its label {label:?} is {} octets long, and a label cannot exceed \
+                 {DNS_LABEL_LIMIT}",
+                label.len()
+            ));
+        }
+
+        if let Some(offending) = label
+            .chars()
+            .find(|c| !c.is_ascii_alphanumeric() && *c != '-')
+        {
+            return Err(format!(
+                "its label {label:?} contains {offending:?}, and a name here is letters, digits \
+                 and hyphens"
+            ));
+        }
+
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("its label {label:?} begins or ends with a hyphen"));
+        }
+
+        wire += label.len() + 1;
+    }
+
+    if wire > DNS_NAME_LIMIT {
+        return Err(format!(
+            "it occupies {wire} octets on the wire, and a name cannot exceed {DNS_NAME_LIMIT}"
+        ));
+    }
+
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// The canonical form of a DNS name a caller is writing, or a refusal
+/// naming what was wrong with it.
+///
+/// Every write that takes a name goes through here, which is where
+/// `validate_hostname`'s deferral of "which characters a zone will
+/// accept" to "the zones that publish it" is answered. A name the DNS
+/// wire format cannot carry is refused at the boundary rather than
+/// stored and discovered by whatever tried to build an answer out of
+/// it.
+pub(crate) fn canonical_dns_name(what: &'static str, value: &str) -> Result<String> {
+    validate_name(what, value)?;
+
+    canonicalise_dns_name(value).map_err(|detail| Error::Invalid { what, detail })
+}
+
+/// The canonical form of a DNS name a caller is asking about, or
+/// `None` for a value that is not a name at all.
+///
+/// A read is answered rather than refused, and the asymmetry with the
+/// function above is the point. A query name arrives from the wire,
+/// chosen by whoever sent the packet, and the front-end's question is
+/// "what does this network hold for this name". A name no zone could
+/// hold is answered with nothing held, because the alternative is an
+/// unauthenticated byte on the wire reaching an error path -- and a
+/// store that returned an error there would have the front-end
+/// deciding what to do about a hostile name on its own.
+fn dns_name_read(value: &str) -> Option<String> {
+    canonicalise_dns_name(value).ok()
+}
+
+/// The largest TTL a record may be given.
+///
+/// RFC 2181 section 8: the field is 32 bits but the top bit must be
+/// zero, and a receiver is to treat a larger value as zero. So a
+/// number above this is one an operator could write, read back, and
+/// see every resolver on the internet interpret as "do not cache this
+/// at all" -- the opposite of what a large TTL asks for, which is
+/// exactly the kind of silently wrong answer this store exists to
+/// refuse.
+const TTL_SECONDS_LIMIT: i64 = i32::MAX as i64;
+
+/// Refuse a TTL that is not one a record could carry.
+///
+/// The column carries both bounds too, and this is not a duplicate of
+/// them for the reason `validate_lease_seconds` is not: the
+/// constraint is what holds if something writes the table without
+/// coming through here, and it reports a violated CHECK rather than
+/// which value was wrong and why.
+///
+/// Zero is accepted, and it is not an oversight. A record that may
+/// stop being true between one query and the next has to be able to
+/// say so, and zero is how the protocol says it.
+fn validate_ttl_seconds(value: i64) -> Result<()> {
+    if value < 0 {
+        return Err(Error::Invalid {
+            what: "record TTL",
+            detail: format!(
+                "it is {value} seconds, and a cache cannot hold something for less \
+                             than no time"
+            ),
+        });
+    }
+
+    if value > TTL_SECONDS_LIMIT {
+        return Err(Error::Invalid {
+            what: "record TTL",
+            detail: format!(
+                "it is {value} seconds, and a TTL above {TTL_SECONDS_LIMIT} is one every \
+                 resolver reads as zero"
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// The longest a network may hold an address for.
@@ -822,6 +1040,331 @@ pub(crate) fn explain(
     })
 }
 
+/// Every zone one network publishes, most specific first.
+///
+/// The order is chosen rather than incidental, and it is the order the
+/// question "which of this network's zones covers this name" is
+/// answered in. A zone whose suffix is inside another's is strictly
+/// longer than it -- `guest.lan` cannot be shorter than `lan` -- so
+/// sorting by length descending puts the narrower statement first, and
+/// the first zone whose suffix a name ends in is the most specific one
+/// by construction rather than by a comparison each caller writes
+/// again. The suffix breaks ties, so the order is total and a test
+/// sees the same list every time.
+pub(crate) fn zones(conn: &Connection, reading: &Reading<'_>) -> Result<Vec<Zone>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT suffix, ttl_seconds, network, cursor_seq, written_by FROM zone
+             WHERE network = ?1 ORDER BY length(suffix) DESC, suffix",
+        )
+        .map_err(storage("preparing a read of a network's zones"))?;
+
+    let rows = statement
+        .query_map(params![reading.network], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(storage("reading a network's zones"))?;
+
+    let mut zones = Vec::new();
+    for row in rows {
+        let (suffix, ttl_seconds, network, cursor_seq, written_by) =
+            row.map_err(storage("reading a zone"))?;
+        reading.guard(&network, ZONE, || suffix.clone())?;
+        zones.push(Zone {
+            network,
+            suffix,
+            ttl_seconds,
+            cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+            written_by,
+        });
+    }
+
+    Ok(zones)
+}
+
+/// One of a network's zones, or nothing.
+pub(crate) fn zone(conn: &Connection, reading: &Reading<'_>, suffix: &str) -> Result<Option<Zone>> {
+    let Some(suffix) = dns_name_read(suffix) else {
+        return Ok(None);
+    };
+
+    let found: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT network, ttl_seconds, cursor_seq, written_by FROM zone
+             WHERE network = ?1 AND suffix = ?2",
+            params![reading.network, suffix],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(storage("reading a zone"))?;
+
+    match found {
+        Some((network, ttl_seconds, cursor_seq, written_by)) => {
+            reading.guard(&network, ZONE, || suffix.clone())?;
+
+            Ok(Some(Zone {
+                network,
+                suffix,
+                ttl_seconds,
+                cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+                written_by,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Turn the rows of a static record read into the records themselves.
+///
+/// One function for the three reads below, so that the guard every
+/// row passes and the parsing of the two columns that make up a
+/// record's data happen in one place: a read that built a record its
+/// own way could hand back one whose type and data disagree, which is
+/// the state [`RecordData`] exists to make unrepresentable.
+fn static_records_from(
+    statement: &mut rusqlite::CachedStatement<'_>,
+    reading: &Reading<'_>,
+    parameters: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<StaticRecord>> {
+    let rows = statement
+        .query_map(parameters, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(storage("reading a network's static records"))?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (name, record_type, rdata, network, cursor_seq, written_by) =
+            row.map_err(storage("reading a static record"))?;
+        let data = RecordData::from_row(&record_type, &rdata)?;
+        reading.guard(&network, STATIC_RECORD, || static_record_id(&name, &data))?;
+        records.push(StaticRecord {
+            network,
+            name,
+            data,
+            cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+            written_by,
+        });
+    }
+
+    Ok(records)
+}
+
+/// The columns every static record read selects, in the order
+/// [`static_records_from`] reads them.
+const STATIC_RECORD_COLUMNS: &str = "name, type, rdata, network, cursor_seq, written_by";
+
+/// Every record an operator wrote into one network's zones.
+///
+/// In the order of the key, which is the name and then the type and
+/// the data, rather than in any order a lookup would walk: this is
+/// what an operator reads to see what is configured, and a name's
+/// several records are a set rather than a precedence.
+pub(crate) fn static_records(
+    conn: &Connection,
+    reading: &Reading<'_>,
+) -> Result<Vec<StaticRecord>> {
+    let mut statement = conn
+        .prepare_cached(&format!(
+            "SELECT {STATIC_RECORD_COLUMNS} FROM static_record
+             WHERE network = ?1 ORDER BY name, type, rdata"
+        ))
+        .map_err(storage("preparing a read of a network's static records"))?;
+
+    static_records_from(&mut statement, reading, params![reading.network])
+}
+
+/// Every record one network holds for one name.
+///
+/// This is the probe a forward query is answered from, and the reason
+/// it answers with a list rather than a record: one name legitimately
+/// holds several, which is what the table's key was widened to allow.
+/// A name that is not a name at all comes back empty rather than
+/// refused -- see [`dns_name_read`], because this is the read a packet
+/// from the wire reaches.
+pub(crate) fn static_records_named(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    name: &str,
+) -> Result<Vec<StaticRecord>> {
+    let Some(name) = dns_name_read(name) else {
+        return Ok(Vec::new());
+    };
+
+    let mut statement = conn
+        .prepare_cached(&format!(
+            "SELECT {STATIC_RECORD_COLUMNS} FROM static_record
+             WHERE network = ?1 AND name = ?2 ORDER BY type, rdata"
+        ))
+        .map_err(storage("preparing a read of one name's static records"))?;
+
+    static_records_from(&mut statement, reading, params![reading.network, name])
+}
+
+/// Every name one network answers for an address.
+///
+/// The probe a reverse query is answered from, and the one read of
+/// this table the key cannot serve -- the name leads the key, and a
+/// reverse query has the address. The index that serves it leads with
+/// the network, as every index in this schema does, and the statement
+/// names the network too: an index on the data alone would answer
+/// which network holds an address, and two networks legitimately hold
+/// the same one.
+///
+/// It asks about an address record specifically, because an address is
+/// what reverses. The type and the rendering are taken from a
+/// [`RecordData`] built here rather than written out, so the probe
+/// compares the same text the write stored.
+pub(crate) fn static_records_for_address(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    address: Ipv4Addr,
+) -> Result<Vec<StaticRecord>> {
+    let data = RecordData::A(address);
+
+    let mut statement = conn
+        .prepare_cached(&format!(
+            "SELECT {STATIC_RECORD_COLUMNS} FROM static_record
+             WHERE network = ?1 AND type = ?2 AND rdata = ?3 ORDER BY name"
+        ))
+        .map_err(storage("preparing a read of the names an address answers"))?;
+
+    static_records_from(
+        &mut statement,
+        reading,
+        params![reading.network, data.record_type().as_str(), data.rdata()],
+    )
+}
+
+/// One static record of one network, or nothing.
+///
+/// The whole of the record's identity is the question, because the
+/// whole of it is its identity: there is no part of a static record
+/// that can be changed, so a caller holding one is holding the thing
+/// itself and this read is how it finds out whether the store still
+/// does.
+pub(crate) fn static_record(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    name: &str,
+    data: &RecordData,
+) -> Result<Option<StaticRecord>> {
+    let Some(name) = dns_name_read(name) else {
+        return Ok(None);
+    };
+
+    let mut statement = conn
+        .prepare_cached(&format!(
+            "SELECT {STATIC_RECORD_COLUMNS} FROM static_record
+             WHERE network = ?1 AND name = ?2 AND type = ?3 AND rdata = ?4"
+        ))
+        .map_err(storage("preparing a read of a static record"))?;
+
+    let mut found = static_records_from(
+        &mut statement,
+        reading,
+        params![
+            reading.network,
+            name,
+            data.record_type().as_str(),
+            data.rdata()
+        ],
+    )?;
+
+    Ok(found.pop())
+}
+
+/// Every resolver one network forwards to, lowest address first.
+///
+/// An empty list is the configuration that does not forward, and it is
+/// a complete answer rather than a failure: a network that is
+/// authoritative for its own names and nothing else needs no switch,
+/// just no rows here.
+pub(crate) fn upstream_resolvers(
+    conn: &Connection,
+    reading: &Reading<'_>,
+) -> Result<Vec<UpstreamResolver>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT address, network, cursor_seq, written_by FROM upstream_resolver
+             WHERE network = ?1 ORDER BY address",
+        )
+        .map_err(storage(
+            "preparing a read of a network's upstream resolvers",
+        ))?;
+
+    let rows = statement
+        .query_map(params![reading.network], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(storage("reading a network's upstream resolvers"))?;
+
+    let mut resolvers = Vec::new();
+    for row in rows {
+        let (address, network, cursor_seq, written_by) =
+            row.map_err(storage("reading an upstream resolver"))?;
+        let address = address_from_row(address)?;
+        reading.guard(&network, UPSTREAM_RESOLVER, || resolver_id(address))?;
+        resolvers.push(UpstreamResolver {
+            network,
+            address,
+            cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+            written_by,
+        });
+    }
+
+    Ok(resolvers)
+}
+
+/// One of a network's upstream resolvers, or nothing.
+pub(crate) fn upstream_resolver(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    address: Ipv4Addr,
+) -> Result<Option<UpstreamResolver>> {
+    let found: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT network, cursor_seq, written_by FROM upstream_resolver
+             WHERE network = ?1 AND address = ?2",
+            params![reading.network, u32::from(address)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage("reading an upstream resolver"))?;
+
+    match found {
+        Some((network, cursor_seq, written_by)) => {
+            reading.guard(&network, UPSTREAM_RESOLVER, || resolver_id(address))?;
+
+            Ok(Some(UpstreamResolver {
+                network,
+                address,
+                cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+                written_by,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The event log.
 //
@@ -975,6 +1518,108 @@ fn event_binding_written(
             ],
         )
         .map_err(storage("recording a binding"))?;
+
+    history::appended(transaction, writing.retention, now)
+}
+
+/// Append the event for a zone that now stands like this.
+///
+/// One function for the create and the change, as a network's is, an
+/// event carrying the whole post-state of a resource rather than a
+/// delta.
+fn event_zone_written(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    suffix: &str,
+    ttl_seconds: i64,
+    now: i64,
+) -> Result<i64> {
+    transaction
+        .execute(
+            "INSERT INTO event_log (network, kind, resource_id, state, recorded_at, actor)
+             VALUES (?1, ?2, ?3,
+                     json_object('network', ?1, 'suffix', ?3, 'ttl_seconds', ?4,
+                                 'written_by', ?6), ?5, ?6)",
+            params![
+                network,
+                EventKind::Zone.as_str(),
+                suffix,
+                ttl_seconds,
+                now,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("recording the state a zone was left in"))?;
+
+    history::appended(transaction, writing.retention, now)
+}
+
+/// Append the event for a static record that now exists.
+///
+/// The record's data appears twice in the payload, once inside the
+/// identity and once as the two columns it is stored as, for the same
+/// reason a binding's selector does: a consumer applying events needs
+/// the identity to know which resource moved and the parts to avoid
+/// parsing that identity back apart.
+fn event_static_record_written(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    data: &RecordData,
+    now: i64,
+) -> Result<i64> {
+    transaction
+        .execute(
+            "INSERT INTO event_log (network, kind, resource_id, state, recorded_at, actor)
+             VALUES (?1, ?2, ?3,
+                     json_object('network', ?1, 'name', ?4, 'type', ?5, 'rdata', ?6,
+                                 'written_by', ?8), ?7, ?8)",
+            params![
+                network,
+                EventKind::StaticRecord.as_str(),
+                static_record_id(name, data),
+                name,
+                data.record_type().as_str(),
+                data.rdata(),
+                now,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("recording a static record"))?;
+
+    history::appended(transaction, writing.retention, now)
+}
+
+/// Append the event for a resolver a network now forwards to.
+///
+/// The address goes into the state as the integer the row holds
+/// rather than as a dotted quad, as a range's ends do: the state is
+/// the post-state of the row, and rendering an address for something
+/// to read belongs to whatever is doing the reading.
+fn event_upstream_resolver_written(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    address: Ipv4Addr,
+    now: i64,
+) -> Result<i64> {
+    transaction
+        .execute(
+            "INSERT INTO event_log (network, kind, resource_id, state, recorded_at, actor)
+             VALUES (?1, ?2, ?3,
+                     json_object('network', ?1, 'address', ?4, 'written_by', ?6), ?5, ?6)",
+            params![
+                network,
+                EventKind::UpstreamResolver.as_str(),
+                resolver_id(address),
+                u32::from(address),
+                now,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("recording an upstream resolver"))?;
 
     history::appended(transaction, writing.retention, now)
 }
@@ -1941,6 +2586,508 @@ pub(crate) fn delete_binding(
     ))
 }
 
+// ---------------------------------------------------------------------
+// The names a network publishes.
+//
+// Three resources, and between them two rules that are not expressible
+// as constraints on a single row and so are checked in the transaction
+// that does the write.
+//
+// A record has to fall inside one of its network's zones, because a
+// record outside every zone is one an operator configured and that no
+// query will ever be answered from -- the same "silently never given"
+// failure the constrained type column guards against, arriving by a
+// different route.
+//
+// And a zone that still has records inside it refuses to be removed,
+// which is the same shape as a network with bindings refusing to be
+// deleted. It is here rather than in the schema because a record is
+// not a child row of a zone: which zone a record belongs to is derived
+// from its name, so there is no foreign key for the database to
+// enforce, and the alternative to this check is a record that was
+// legal when it was written becoming unanswerable without anything
+// saying so.
+// ---------------------------------------------------------------------
+
+/// The zone a name belongs to, where the name is the parameter: the
+/// network's zone whose suffix the name ends in, most specific first.
+///
+/// A name is inside a zone if it *is* the suffix -- the zone's apex --
+/// or if it ends in a dot and the suffix. The dot is what stops
+/// `notprinter.lan` being read as inside the zone `printer.lan`, which
+/// a plain "ends with" would accept, and it is why this is not a
+/// `LIKE` on its own.
+///
+/// The pattern is built from a stored suffix and the parameter from a
+/// canonical name, and neither can hold a `LIKE` wildcard: both have
+/// been through [`canonical_dns_name`], so they hold only letters,
+/// digits, hyphens and dots, and `_` and `%` are impossible in them.
+const ZONE_FOR_NAME: &str = "SELECT suffix FROM zone
+     WHERE network = ?1 AND (?2 = suffix OR ?2 LIKE '%.' || suffix)
+     ORDER BY length(suffix) DESC LIMIT 1";
+
+/// A record inside a zone, where the *zone* is the parameter: the
+/// same comparison as above with the two sides swapped, because this
+/// caller has the zone and wants a record rather than the other way
+/// round.
+const RECORD_INSIDE_ZONE: &str = "SELECT name FROM static_record
+     WHERE network = ?1 AND (name = ?2 OR name LIKE '%.' || ?2)
+     ORDER BY name LIMIT 1";
+
+/// Refuse a record whose name falls inside none of its network's
+/// zones.
+fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) -> Result<()> {
+    let found: Option<String> = transaction
+        .query_row(ZONE_FOR_NAME, params![network, name], |row| row.get(0))
+        .optional()
+        .map_err(storage("looking for the zone a record belongs to"))?;
+
+    if found.is_none() {
+        return Err(Error::Invalid {
+            what: "static record",
+            detail: format!(
+                "the name {name} falls inside none of the network {network}'s zones, so no query \
+                 would ever be answered from it; configure the zone first"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Give a network a zone.
+pub(crate) fn create_zone(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    suffix: &str,
+    ttl_seconds: i64,
+) -> Result<Cursor> {
+    let suffix = canonical_dns_name("zone suffix", suffix)?;
+    validate_ttl_seconds(ttl_seconds)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to create a zone"))?;
+
+    require_network(&transaction, network)?;
+
+    let sequence = event_zone_written(&transaction, writing, network, &suffix, ttl_seconds, now)?;
+
+    transaction
+        .execute(
+            "INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                network,
+                suffix,
+                ttl_seconds,
+                sequence,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(|error| {
+            if is_constraint(&error) {
+                Error::Conflict {
+                    kind: ZONE,
+                    id: suffix.clone(),
+                    held_by: format!(
+                        "the network {network} already publishes {suffix}; change that zone \
+                         rather than adding a second answer for one suffix"
+                    ),
+                }
+            } else {
+                Error::storage("creating a zone", error)
+            }
+        })?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing a new zone"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Change how long a zone's records may be cached, where the zone is
+/// still where the caller read it.
+///
+/// The suffix cannot be changed, being the zone's identity: a zone
+/// whose suffix moved is a different zone, and a consumer watching the
+/// history has to be told that one resource went away and another
+/// arrived rather than that one changed shape. It is also the only
+/// changeable thing a zone has, which is what makes this the whole of
+/// the operation.
+pub(crate) fn update_zone(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    suffix: &str,
+    expected: &Cursor,
+    ttl_seconds: i64,
+) -> Result<Cursor> {
+    let suffix = canonical_dns_name("zone suffix", suffix)?;
+    validate_ttl_seconds(ttl_seconds)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to change a zone"))?;
+
+    let current =
+        zone(&transaction, &writing.reading(network), &suffix)?.ok_or_else(|| Error::NotFound {
+            kind: ZONE,
+            id: format!("{suffix} in the network {network}"),
+        })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(ZONE, &suffix, expected, &current.cursor));
+    }
+
+    let sequence = event_zone_written(&transaction, writing, network, &suffix, ttl_seconds, now)?;
+
+    transaction
+        .execute(
+            "UPDATE zone SET ttl_seconds = ?3, cursor_seq = ?4, written_by = ?5
+              WHERE network = ?1 AND suffix = ?2",
+            params![
+                network,
+                suffix,
+                ttl_seconds,
+                sequence,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("changing a zone"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing a changed zone"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Remove a zone that is still where the caller read it.
+///
+/// Refused while a record inside it is still configured, naming one,
+/// for the reason this section's comment gives: the record would stay
+/// in the store, answer nothing, and say nothing about why.
+pub(crate) fn delete_zone(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    suffix: &str,
+    expected: &Cursor,
+) -> Result<Cursor> {
+    let suffix = canonical_dns_name("zone suffix", suffix)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to remove a zone"))?;
+
+    let current =
+        zone(&transaction, &writing.reading(network), &suffix)?.ok_or_else(|| Error::NotFound {
+            kind: ZONE,
+            id: format!("{suffix} in the network {network}"),
+        })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(ZONE, &suffix, expected, &current.cursor));
+    }
+
+    let inhabited: Option<String> = transaction
+        .query_row(RECORD_INSIDE_ZONE, params![network, suffix], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage("looking for the records inside a zone"))?;
+
+    if let Some(name) = inhabited {
+        return Err(Error::Conflict {
+            kind: ZONE,
+            id: suffix.clone(),
+            held_by: format!(
+                "the record {name} is inside it, and a record outside every zone answers \
+                 nothing; remove the records first"
+            ),
+        });
+    }
+
+    let sequence = event_deleted(
+        &transaction,
+        writing,
+        network,
+        EventKind::Zone,
+        &suffix,
+        now,
+    )?;
+
+    transaction
+        .execute(
+            "DELETE FROM zone WHERE network = ?1 AND suffix = ?2",
+            params![network, suffix],
+        )
+        .map_err(storage("removing a zone"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing the removal of a zone"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Write a record into one of a network's zones.
+///
+/// The create is a compare-and-set against the record not existing,
+/// and because the whole of a record is its identity that is the only
+/// compare-and-set it has: there is no update operation, so a record
+/// this network already holds is refused rather than overwritten with
+/// itself.
+///
+/// The same record in another network is not a conflict and never
+/// was. A name means nothing outside a network -- `printer.lan` in two
+/// networks is two unrelated machines -- which is the second axis of
+/// the property this store exists to get right, and the first one
+/// where what collides is a name rather than an address.
+pub(crate) fn create_static_record(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    data: &RecordData,
+) -> Result<Cursor> {
+    let name = canonical_dns_name("record name", name)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to write a static record"))?;
+
+    require_network(&transaction, network)?;
+    require_zone_for(&transaction, network, &name)?;
+
+    let sequence = event_static_record_written(&transaction, writing, network, &name, data, now)?;
+
+    transaction
+        .execute(
+            "INSERT INTO static_record
+                 (network, name, type, rdata, cursor_seq, written_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                network,
+                name,
+                data.record_type().as_str(),
+                data.rdata(),
+                sequence,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(|error| {
+            if is_constraint(&error) {
+                Error::Conflict {
+                    kind: STATIC_RECORD,
+                    id: static_record_id(&name, data),
+                    held_by: format!("the network {network} already holds that record"),
+                }
+            } else {
+                Error::storage("writing a static record", error)
+            }
+        })?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing a static record"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Remove a static record that is still where the caller read it.
+pub(crate) fn delete_static_record(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    data: &RecordData,
+    expected: &Cursor,
+) -> Result<Cursor> {
+    let name = canonical_dns_name("record name", name)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to remove a static record"))?;
+
+    let current =
+        static_record(&transaction, &writing.reading(network), &name, data)?.ok_or_else(|| {
+            Error::NotFound {
+                kind: STATIC_RECORD,
+                id: format!("{} in the network {network}", static_record_id(&name, data)),
+            }
+        })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(
+            STATIC_RECORD,
+            static_record_id(&name, data),
+            expected,
+            &current.cursor,
+        ));
+    }
+
+    let sequence = event_deleted(
+        &transaction,
+        writing,
+        network,
+        EventKind::StaticRecord,
+        &static_record_id(&name, data),
+        now,
+    )?;
+
+    transaction
+        .execute(
+            "DELETE FROM static_record
+             WHERE network = ?1 AND name = ?2 AND type = ?3 AND rdata = ?4",
+            params![network, name, data.record_type().as_str(), data.rdata()],
+        )
+        .map_err(storage("removing a static record"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing the removal of a static record"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Give a network somewhere to forward to.
+///
+/// The create is a compare-and-set against the resolver not already
+/// being configured: an address this network already forwards to is
+/// refused rather than written twice, because a resolver listed twice
+/// is one a forwarder would consult twice and nothing would say why.
+pub(crate) fn create_upstream_resolver(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    address: Ipv4Addr,
+) -> Result<Cursor> {
+    let now = writing.clock.unix_seconds();
+    let transaction = conn.transaction().map_err(storage(
+        "starting a transaction to configure an upstream resolver",
+    ))?;
+
+    require_network(&transaction, network)?;
+
+    let sequence = event_upstream_resolver_written(&transaction, writing, network, address, now)?;
+
+    transaction
+        .execute(
+            "INSERT INTO upstream_resolver (network, address, cursor_seq, written_by)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                network,
+                u32::from(address),
+                sequence,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(|error| {
+            if is_constraint(&error) {
+                Error::Conflict {
+                    kind: UPSTREAM_RESOLVER,
+                    id: resolver_id(address),
+                    held_by: format!("the network {network} already forwards to {address}"),
+                }
+            } else {
+                Error::storage("configuring an upstream resolver", error)
+            }
+        })?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing an upstream resolver"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Take a resolver away from a network, where it is still where the
+/// caller read it.
+///
+/// There is no update, for the same reason a static record has none:
+/// the whole of this resource is its identity, so a resolver whose
+/// address moved is a different resolver. Removing the last one is how
+/// a network stops forwarding, and it is not a special case of
+/// anything -- the absence of these rows is the configuration that
+/// does not forward.
+pub(crate) fn delete_upstream_resolver(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    address: Ipv4Addr,
+    expected: &Cursor,
+) -> Result<Cursor> {
+    let now = writing.clock.unix_seconds();
+    let transaction = conn.transaction().map_err(storage(
+        "starting a transaction to remove an upstream resolver",
+    ))?;
+
+    let current =
+        upstream_resolver(&transaction, &writing.reading(network), address)?.ok_or_else(|| {
+            Error::NotFound {
+                kind: UPSTREAM_RESOLVER,
+                id: format!("{address} in the network {network}"),
+            }
+        })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(
+            UPSTREAM_RESOLVER,
+            resolver_id(address),
+            expected,
+            &current.cursor,
+        ));
+    }
+
+    let sequence = event_deleted(
+        &transaction,
+        writing,
+        network,
+        EventKind::UpstreamResolver,
+        &resolver_id(address),
+        now,
+    )?;
+
+    transaction
+        .execute(
+            "DELETE FROM upstream_resolver WHERE network = ?1 AND address = ?2",
+            params![network, u32::from(address)],
+        )
+        .map_err(storage("removing an upstream resolver"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing the removal of an upstream resolver"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
 /// The position a snapshot reads at.
 ///
 /// The highest sequence number the store has ever issued, as of
@@ -1975,8 +3122,67 @@ pub(crate) fn sequence_as_position(sequence: i64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_id, validate_name, validate_name_part};
+    use super::{attachment_id, canonical_dns_name, validate_name, validate_name_part};
     use crate::error::Error;
+
+    #[test]
+    fn a_name_is_canonicalised_rather_than_taken_as_written() {
+        // The three things the grammar does rather than refuses, each
+        // because the two spellings are the same name: case, because a
+        // DNS name is case-insensitive while a TEXT column is not; the
+        // root's trailing dot; and the two together.
+        for (written, canonical) in [
+            ("lan", "lan"),
+            ("LAN", "lan"),
+            ("lan.", "lan"),
+            ("Printer.LAN.", "printer.lan"),
+            ("a-b.c0.lan", "a-b.c0.lan"),
+            ("0leading-digit.lan", "0leading-digit.lan"),
+        ] {
+            assert_eq!(
+                canonical_dns_name("zone suffix", written).unwrap(),
+                canonical,
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_the_wire_format_could_not_carry_is_refused() {
+        // A name occupies a length octet per label plus the root's
+        // zero, so what the limit bounds is not the length of the text
+        // an operator typed. This one is 255 characters -- inside the
+        // limit every other name in the store is held to -- and 257
+        // octets on the wire, which is the case that makes the
+        // arithmetic worth doing rather than counting the text.
+        let deep = ["a"; 128].join(".");
+        assert_eq!(deep.len(), 255);
+
+        for refused in [
+            "",
+            ".",
+            "a..b",
+            "..",
+            &"a".repeat(64),
+            &deep,
+            "under_score.lan",
+            "-leading.lan",
+            "trailing-.lan",
+            "pr\u{00ed}nter.lan",
+        ] {
+            assert!(
+                matches!(
+                    canonical_dns_name("record name", refused),
+                    Err(Error::Invalid { .. })
+                ),
+                "{refused:?} was accepted"
+            );
+        }
+
+        // And the boundary is where it says it is: sixty-three octets
+        // is a label and sixty-four is not.
+        assert!(canonical_dns_name("record name", &"a".repeat(63)).is_ok());
+    }
 
     #[test]
     fn a_name_with_a_newline_in_it_is_refused() {

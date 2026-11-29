@@ -59,7 +59,10 @@ use crate::cursor::Cursor;
 use crate::error::Result;
 use crate::history::{Digest, History, Snapshot};
 use crate::identity::{Epoch, StoreIdentity};
-use crate::model::{AddressRange, Attachment, Binding, Explanation, Lease, Network};
+use crate::model::{
+    AddressRange, Attachment, Binding, Explanation, Lease, Network, RecordData, StaticRecord,
+    UpstreamResolver, Zone,
+};
 use crate::selector::{ClientIdentity, Selector};
 
 /// The binding store: everything that changes it, and the two reads
@@ -603,6 +606,143 @@ pub trait BindingStore: Send + Sync {
         network: &str,
     ) -> Result<(Option<Cursor>, Vec<Lease>)>;
 
+    /// Make `network` authoritative for `suffix`, publishing the
+    /// records in it with a TTL of `ttl_seconds`.
+    ///
+    /// Serves demands 1, 3 and 4. The create is a compare-and-set
+    /// against the zone not existing: a suffix this network already
+    /// publishes is refused rather than overwritten, two configured
+    /// answers for one suffix being a question the operator has to
+    /// settle.
+    ///
+    /// The same suffix in another network is not a conflict and is the
+    /// ordinary case. This is the second axis of the property the
+    /// store exists to get right, and the newer one: two networks may
+    /// share an address, and from here they may share a *name*. An
+    /// answer from the wrong network's zone is worse than a wrong
+    /// address, because an address that does not work is noticed in
+    /// minutes while a name that resolves to somebody else's host is a
+    /// working connection to the wrong machine.
+    ///
+    /// The suffix is stored in the lower-case form a lookup compares,
+    /// and a suffix the DNS wire format could not carry is refused
+    /// here rather than stored and discovered by whatever tried to
+    /// answer from it.
+    async fn create_zone(
+        &self,
+        actor: &Actor,
+        network: &str,
+        suffix: &str,
+        ttl_seconds: i64,
+    ) -> Result<Cursor>;
+
+    /// Change how long `network`'s zone `suffix` publishes its records
+    /// for, where the zone is still at `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. The TTL is the only changeable thing
+    /// a zone has: the suffix is its identity, so a zone whose suffix
+    /// moved is a different zone and a consumer has to be told that
+    /// one went away and another arrived.
+    async fn update_zone(
+        &self,
+        actor: &Actor,
+        network: &str,
+        suffix: &str,
+        expected: &Cursor,
+        ttl_seconds: i64,
+    ) -> Result<Cursor>;
+
+    /// Remove `network`'s zone `suffix`, which must still be at
+    /// `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. A zone with records still inside it
+    /// is refused rather than emptied, and the refusal names one of
+    /// them, for the reason a network with interfaces attached is: a
+    /// record whose zone has gone stays in the store, answers nothing,
+    /// and says nothing about why.
+    async fn delete_zone(
+        &self,
+        actor: &Actor,
+        network: &str,
+        suffix: &str,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
+    /// Write `data` for `name` into whichever of `network`'s zones the
+    /// name falls inside.
+    ///
+    /// Serves demands 1, 3 and 4. The create is a compare-and-set
+    /// against the record not existing, and it is the only
+    /// compare-and-set a static record has: every part of one is part
+    /// of its identity, so there is nothing to change and no update
+    /// operation to change it with.
+    ///
+    /// One name may hold several records and that is the case the
+    /// identity was widened for -- two addresses for one name is how a
+    /// service on two hosts is published -- so a second record for a
+    /// name is a write and not a conflict. A name falling inside none
+    /// of the network's zones *is* refused, because a record no query
+    /// could reach is a configured answer that is silently never
+    /// given.
+    async fn create_static_record(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        data: &RecordData,
+    ) -> Result<Cursor>;
+
+    /// Remove `network`'s record of `data` for `name`, which must
+    /// still be at `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. The whole identity is named because
+    /// the whole identity is what a record is: removing "the record
+    /// for this name" would be removing several, and which several
+    /// would depend on what else had been configured since the caller
+    /// read it.
+    async fn delete_static_record(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        data: &RecordData,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
+    /// Have `network` forward the queries it is not authoritative for
+    /// to the resolver at `address`.
+    ///
+    /// Serves demands 1, 3 and 4. Forwarding is per network and is
+    /// opt-in by configuring this: a network with none of these
+    /// forwards nowhere, which is both the safe default and exactly
+    /// what an authoritative-only deployment wants. There is no switch
+    /// beside the collection, because the collection already says it
+    /// and a flag would be a second place for one fact to be wrong.
+    ///
+    /// An address this network already forwards to is refused rather
+    /// than written twice.
+    async fn create_upstream_resolver(
+        &self,
+        actor: &Actor,
+        network: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Cursor>;
+
+    /// Stop `network` forwarding to `address`, which must still be at
+    /// `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. No update, for the reason a static
+    /// record has none: the whole of this resource is its identity.
+    /// Removing the last one is how a network stops forwarding at all,
+    /// and that is not a special case of anything.
+    async fn delete_upstream_resolver(
+        &self,
+        actor: &Actor,
+        network: &str,
+        address: std::net::Ipv4Addr,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
     /// Give this store a new epoch, and say where the new order
     /// starts.
     ///
@@ -966,6 +1106,86 @@ pub trait ReadHandle: Send {
     /// a consumer could most easily invent a relationship between
     /// them.
     async fn history_everywhere(&self, after: &Cursor) -> Result<History>;
+
+    /// Every zone `network` publishes, most specific first.
+    ///
+    /// Serves demand 4. The order is the one the question "which of
+    /// this network's zones covers this name" is answered in: a zone
+    /// whose suffix is inside another's is strictly longer than it, so
+    /// the first zone whose suffix a name ends in is the most specific
+    /// by construction rather than by a comparison each caller writes
+    /// again.
+    async fn zones(&self, network: &str) -> Result<Vec<Zone>>;
+
+    /// `network`'s zone for `suffix`, or `None`.
+    ///
+    /// The same suffix in another network is a different zone and is
+    /// not returned here, which is the whole of why a suffix is a
+    /// parameter beside a network and not an identity on its own.
+    async fn zone(&self, network: &str, suffix: &str) -> Result<Option<Zone>>;
+
+    /// Every record an operator wrote into `network`'s zones, in the
+    /// order of the key.
+    ///
+    /// Serves demand 4, and in the key's order rather than any order a
+    /// lookup walks: a listing is what an operator reads to see what
+    /// is configured, and a name's several records are a set rather
+    /// than a precedence.
+    async fn static_records(&self, network: &str) -> Result<Vec<StaticRecord>>;
+
+    /// Every record `network` holds for `name`.
+    ///
+    /// Serves demand 4, and it is the probe a forward query is
+    /// answered from. A list rather than a record, because one name
+    /// legitimately holds several.
+    ///
+    /// A `name` that is not a DNS name at all is answered with
+    /// nothing held rather than refused, and the asymmetry with the
+    /// writes above is deliberate: this is the read a query from the
+    /// wire reaches, the name in it was chosen by whoever sent the
+    /// packet, and a store that returned an error there would let an
+    /// unauthenticated byte reach an error path.
+    async fn static_records_named(&self, network: &str, name: &str) -> Result<Vec<StaticRecord>>;
+
+    /// Every name `network` answers for `address`.
+    ///
+    /// Serves demand 4, and it is the probe a reverse query is
+    /// answered from -- the one read of the records that the resource's
+    /// own identity cannot serve, the name leading it. Several names
+    /// may point at one address, so this is a list too.
+    async fn static_records_for_address(
+        &self,
+        network: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Vec<StaticRecord>>;
+
+    /// `network`'s record of `data` for `name`, or `None`.
+    ///
+    /// The whole identity is the question, because the whole of a
+    /// static record is its identity: a caller holding one holds the
+    /// thing itself, and this is how it learns whether the store still
+    /// does.
+    async fn static_record(
+        &self,
+        network: &str,
+        name: &str,
+        data: &RecordData,
+    ) -> Result<Option<StaticRecord>>;
+
+    /// Every resolver `network` forwards to, lowest address first.
+    ///
+    /// Serves demand 4. An empty list is a complete answer and the
+    /// configuration that does not forward: a network authoritative
+    /// for its own names and nothing else needs no switch, just no
+    /// resolvers.
+    async fn upstream_resolvers(&self, network: &str) -> Result<Vec<UpstreamResolver>>;
+
+    /// `network`'s resolver at `address`, or `None`.
+    async fn upstream_resolver(
+        &self,
+        network: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<UpstreamResolver>>;
 
     /// One value for `network`'s configuration, at this position.
     ///

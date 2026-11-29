@@ -23,6 +23,7 @@
 use std::net::Ipv4Addr;
 
 use crate::cursor::Cursor;
+use crate::error::{Error, Result};
 use crate::selector::Selector;
 
 /// A network: the scope everything else in the store lives inside.
@@ -138,6 +139,224 @@ pub struct Binding {
     /// the operator gave it one.
     pub hostname: Option<String>,
     /// Where the binding's last write sits in the store's order.
+    pub cursor: Cursor,
+    /// Who made the write that produced this state, as the store
+    /// recorded it.
+    pub written_by: String,
+}
+
+/// A suffix one network is authoritative for, and how long the
+/// records configured in it may be cached.
+///
+/// The suffix is the zone's identity inside its network and nothing
+/// outside one: two networks publishing the same suffix is the
+/// ordinary case rather than a conflict, so there is no table in
+/// which a suffix exists on its own and no identifier the store could
+/// hand out that would let somebody ask about a zone without naming a
+/// network.
+///
+/// It is held in the form a lookup compares, which is lower case,
+/// because a DNS name is case-insensitive and a query arrives in
+/// whatever case the client sent it. Two rows differing only in case
+/// would be two configurations of one zone with nothing saying which
+/// a query would match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Zone {
+    /// The network that publishes it.
+    pub network: String,
+    /// The suffix, written without a trailing dot and in lower case,
+    /// which with the network is the zone's identity.
+    pub suffix: String,
+    /// How long, in seconds, a resolver may cache a record this zone
+    /// publishes.
+    ///
+    /// The only thing a zone configures beyond its suffix. Everything
+    /// else an answer from it carries is derived -- the SOA's names
+    /// from the suffix, its serial from the position of the most
+    /// recent change affecting the zone, its timers from fixed values
+    /// -- because nothing consumes a refresh or a retry here and a
+    /// column nobody reads is a column that can be wrong without
+    /// anybody noticing.
+    ///
+    /// Zero is legal and is not a sentinel for "unset": it is the
+    /// honest TTL for a record that may stop being true between one
+    /// query and the next.
+    pub ttl_seconds: i64,
+    /// Where the zone's last write sits in the store's order.
+    pub cursor: Cursor,
+    /// Who made the write that produced this state, as the store
+    /// recorded it.
+    pub written_by: String,
+}
+
+/// A kind of record a zone can publish.
+///
+/// One variant, and the list is short for a reason rather than by
+/// accident: a type in this enum is a type an operator can configure
+/// and that a query can be answered from, so a type here that nothing
+/// answers would be a configured answer that is silently never given.
+/// A second type arrives in the same change as the code that serves
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordType {
+    /// An address record: one IPv4 address for a name.
+    A,
+}
+
+impl RecordType {
+    /// Every type, so that a caller can enumerate them rather than
+    /// guess at the strings.
+    pub const ALL: [RecordType; 1] = [RecordType::A];
+
+    /// The type as it is stored and as a consumer sees it.
+    ///
+    /// Lower case rather than the DNS presentation form's `A`, for the
+    /// same reason a selector kind is hyphenated lower case: the value
+    /// is in a database column and in an event payload, and the
+    /// rendering a person reads in a zone file is the front-end's to
+    /// produce.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordType::A => "a",
+        }
+    }
+
+    /// The type a stored string names.
+    ///
+    /// A value the store wrote always parses, the column being
+    /// constrained to exactly these. One that does not means
+    /// something other than this code has been writing the table,
+    /// which is worth saying rather than reporting as a record of
+    /// some unknown type that every consumer would then have to
+    /// decide what to do with.
+    pub(crate) fn from_stored(value: &str) -> Result<Self> {
+        RecordType::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| Error::Malformed {
+                detail: format!("it holds a record of the type {value:?}"),
+            })
+    }
+}
+
+impl std::fmt::Display for RecordType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a record says: its type and its data, which cannot disagree.
+///
+/// One value rather than a type beside a string, although the two
+/// columns the store holds are exactly that. The reason is that a type
+/// of `a` with data that is not an address is a row no answer can be
+/// built from, and a pair of fields makes it representable -- so it
+/// would have to be refused on the way in, on the way out, and
+/// wherever else somebody built one. As an enum it cannot be written
+/// at all, and the rendering the column holds is derived from the
+/// value rather than checked against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordData {
+    /// An address record's data: the address the name answers with.
+    A(Ipv4Addr),
+}
+
+impl RecordData {
+    /// Which type of record this is.
+    ///
+    /// An exhaustive match rather than a field, so that a variant
+    /// added without a type to go with it does not compile.
+    pub fn record_type(self) -> RecordType {
+        match self {
+            RecordData::A(_) => RecordType::A,
+        }
+    }
+
+    /// The data as the store holds it and as a consumer sees it: the
+    /// record's presentation form.
+    ///
+    /// The one place in the store where an address is rendered into
+    /// text to be stored. It is sound because the rendering is
+    /// canonical -- there is exactly one of them per address, so two
+    /// spellings of one record cannot become two rows -- and because
+    /// nothing ever asks this column the questions that make text
+    /// wrong for an address: a record's data is compared for equality
+    /// and never for order or containment.
+    pub fn rdata(self) -> String {
+        match self {
+            RecordData::A(address) => address.to_string(),
+        }
+    }
+
+    /// The record the two stored columns describe.
+    pub(crate) fn from_row(record_type: &str, rdata: &str) -> Result<Self> {
+        match RecordType::from_stored(record_type)? {
+            RecordType::A => {
+                let address = rdata.parse().map_err(|_| Error::Malformed {
+                    detail: format!("it holds {rdata:?} as an address record's data"),
+                })?;
+
+                Ok(RecordData::A(address))
+            }
+        }
+    }
+}
+
+/// A name an operator wrote into one of a network's zones.
+///
+/// The whole of this resource is its identity: the network, the name,
+/// the type and the data together, with nothing left over. That is
+/// deliberate and it is what the API's resource model specifies --
+/// one name legitimately holds several records, so a key without the
+/// data would make the second of two configured answers overwrite the
+/// first. The consequence is that there is no way to change a static
+/// record, because a record whose data moved is a different record,
+/// and saying so as a removal and a write is what a consumer applying
+/// the events has to be told in any case.
+///
+/// The name is the whole owner name rather than a label relative to a
+/// zone -- `printer.lan` and not `printer` -- and it is held in the
+/// lower-case form a lookup compares, for the reason [`Zone::suffix`]
+/// is. Which zone it belongs to is not stored: it is the network's
+/// zone whose suffix the name ends in, and deriving it rather than
+/// recording it is what keeps a record from pointing at a zone that
+/// has since been removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticRecord {
+    /// The network the record was configured in.
+    pub network: String,
+    /// The owner name, in full and in lower case.
+    pub name: String,
+    /// What the record says, which is the rest of its identity.
+    pub data: RecordData,
+    /// Where the record's last write sits in the store's order.
+    pub cursor: Cursor,
+    /// Who made the write that produced this state, as the store
+    /// recorded it.
+    pub written_by: String,
+}
+
+/// Somewhere one network sends the queries it is not authoritative
+/// for.
+///
+/// A network with none of these does not forward, which is the whole
+/// of the switch: an empty collection already says it, and a flag
+/// beside it would be a second place for one fact to be wrong. A
+/// resolver is per network rather than per daemon because two
+/// networks legitimately want different ones -- a home network's
+/// uplink resolver and a tenant network's nothing at all -- and
+/// because the alternative, inheriting whatever the host resolves
+/// with, would make every network a resolver for whatever the host
+/// can reach, configured by nobody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamResolver {
+    /// The network that forwards to it.
+    pub network: String,
+    /// The resolver's address, which with the network is its
+    /// identity. It is reached on the protocol's own port; there is
+    /// nothing here to say otherwise.
+    pub address: Ipv4Addr,
+    /// Where this resolver's write sits in the store's order.
     pub cursor: Cursor,
     /// Who made the write that produced this state, as the store
     /// recorded it.

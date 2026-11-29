@@ -175,8 +175,9 @@ message ClientIdentity {
 
 // The kinds of resource a watch can ask for and an event can describe.
 //
-// Five, because five is what the store holds. 6 onwards is held for
-// the kinds a later phase adds -- zones, static records, projected
+// Eight, because eight is what the store holds: the five it began
+// with, and the three that are the names a network publishes. 9
+// onwards is held for the kinds a later phase adds -- projected
 // records and content blobs -- and until then a request naming an
 // unknown kind is refused rather than quietly dropped from the
 // subscription.
@@ -187,6 +188,21 @@ enum ResourceKind {
   RESOURCE_KIND_ADDRESS_RANGE = 3;
   RESOURCE_KIND_BINDING = 4;
   RESOURCE_KIND_LEASE = 5;
+  RESOURCE_KIND_ZONE = 6;
+  RESOURCE_KIND_STATIC_RECORD = 7;
+  RESOURCE_KIND_UPSTREAM_RESOLVER = 8;
+}
+
+// The kinds of record a zone can publish.
+//
+// One, because one is what a query can be answered from: a type here
+// that nothing answers would be a record an operator could configure
+// and that no query would ever reach. 2 onwards is held for the types
+// a later phase serves, and a value this daemon does not know is
+// refused rather than stored.
+enum RecordType {
+  RECORD_TYPE_UNSPECIFIED = 0;
+  RECORD_TYPE_A = 1;
 }
 
 // ---------------------------------------------------------------------
@@ -629,12 +645,100 @@ message Resource {
     AddressRange address_range = 3;
     Binding binding = 4;
     Lease lease = 5;
+    Zone zone = 6;
+    StaticRecord static_record = 7;
+    UpstreamResolver upstream_resolver = 8;
   }
 
-  // 6-12: held for the resources a later phase designs -- zones,
-  // static and projected records, and content blobs. Nothing stands in
-  // for them here: a message reserved for an interface that has not
-  // been designed is a guess a consumer could compile against.
+  // 9-12: held for the resources a later phase designs -- projected
+  // records and content blobs. Nothing stands in for them here: a
+  // message reserved for an interface that has not been designed is a
+  // guess a consumer could compile against.
+}
+
+// A suffix one network is authoritative for.
+//
+// The same suffix in another network is a different zone and the
+// ordinary case rather than a conflict. That is the second axis of the
+// property this daemon exists to get right: two networks may share an
+// address, and they may equally share a *name*, and an answer out of
+// the wrong network's zone is a working connection to somebody else's
+// machine rather than one that fails.
+message Zone {
+  string network = 1;
+
+  // Written without the root's trailing dot and in lower case, which
+  // is the form a query is compared against: a DNS name is
+  // case-insensitive and a query arrives in whatever case the client
+  // sent it, so the daemon holds one spelling for one zone.
+  string suffix = 2;
+
+  // How long a resolver may cache a record this zone publishes. Zero
+  // is a TTL rather than a sentinel: it is how a record that may stop
+  // being true between one query and the next says so.
+  int64 ttl_seconds = 3;
+
+  Cursor cursor = 4;
+  string written_by = 5;
+
+  // 6-13: held for the SOA fields a secondary would consume. None of
+  // them is here, because nothing consumes them: zone transfer is
+  // refused, so a refresh and a retry would be numbers nobody reads.
+}
+
+// A name an operator wrote into one of a network's zones.
+//
+// The whole of this message except its bookkeeping is the resource's
+// identity -- the network, the name, the type and the data -- because
+// one name legitimately holds several records, so a record without its
+// data in its identity would make the second of two configured
+// answers overwrite the first. The consequence is that a static record
+// has no changeable part and so no update operation.
+message StaticRecord {
+  string network = 1;
+
+  // The whole owner name rather than a label relative to a zone, in
+  // the same canonical form a zone's suffix is held in. Which zone it
+  // belongs to is derived from it rather than stored, so a record
+  // cannot point at a zone that has since been removed.
+  string name = 2;
+
+  RecordType type = 3;
+
+  // The record's data in its presentation form -- for an address
+  // record, the dotted quad. Text rather than the number an address
+  // field carries elsewhere, because this field has to be able to hold
+  // whatever a later record type's data is and because nothing
+  // compares it for order or containment.
+  string rdata = 4;
+
+  Cursor cursor = 5;
+  string written_by = 6;
+
+  // 7-14: held for the record types a later phase serves, whose data
+  // may want structure rather than text.
+}
+
+// Somewhere one network sends the queries it is not authoritative for.
+//
+// A network with none of these forwards nowhere, which is both the
+// safe default and exactly what an authoritative-only deployment
+// wants. There is no switch beside the collection, because the
+// collection already says it and a flag would be a second place for
+// one fact to be wrong.
+message UpstreamResolver {
+  string network = 1;
+
+  // The resolver's address. It is reached on the protocol's own port;
+  // there is no field here saying otherwise, and the deployment that
+  // needs one is the one that will ask for it.
+  fixed32 address = 2;
+
+  Cursor cursor = 3;
+  string written_by = 4;
+
+  // 5-12: held for what a forwarder may come to need per upstream -- a
+  // port, and a preference between resolvers.
 }
 
 // A credential, without its secret.

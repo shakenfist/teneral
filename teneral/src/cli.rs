@@ -557,4 +557,7 @@ pub enum KindArg {
     AddressRange,
     Binding,
     Lease,
+    Zone,
+    StaticRecord,
+    UpstreamResolver,
 }

@@ -114,6 +114,7 @@ use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::identity::Epoch;
 use crate::lease;
+use crate::model::RecordData;
 use crate::ops::{self, Reading};
 use crate::selector::Selector;
 
@@ -138,17 +139,26 @@ pub enum EventKind {
     Binding,
     /// A lease was taken, renewed, revoked or swept.
     Lease,
+    /// A zone was created, had its TTL changed, or was removed.
+    Zone,
+    /// A record was written into a zone or removed from one.
+    StaticRecord,
+    /// A network gained or lost somewhere to forward to.
+    UpstreamResolver,
 }
 
 impl EventKind {
     /// Every kind, so that a caller filtering a stream can enumerate
     /// them rather than guess at the strings.
-    pub const ALL: [EventKind; 5] = [
+    pub const ALL: [EventKind; 8] = [
         EventKind::Network,
         EventKind::Attachment,
         EventKind::AddressRange,
         EventKind::Binding,
         EventKind::Lease,
+        EventKind::Zone,
+        EventKind::StaticRecord,
+        EventKind::UpstreamResolver,
     ];
 
     /// The kind as it is stored and as a consumer sees it.
@@ -164,6 +174,9 @@ impl EventKind {
             EventKind::AddressRange => "address-range",
             EventKind::Binding => "binding",
             EventKind::Lease => "lease",
+            EventKind::Zone => "zone",
+            EventKind::StaticRecord => "static-record",
+            EventKind::UpstreamResolver => "upstream-resolver",
         }
     }
 
@@ -191,6 +204,9 @@ impl EventKind {
             EventKind::AddressRange => ops::RANGE,
             EventKind::Binding => ops::BINDING,
             EventKind::Lease => ops::LEASE,
+            EventKind::Zone => ops::ZONE,
+            EventKind::StaticRecord => ops::STATIC_RECORD,
+            EventKind::UpstreamResolver => ops::UPSTREAM_RESOLVER,
         }
     }
 }
@@ -353,8 +369,9 @@ pub enum History {
 /// Two things about it are worth knowing before it is relied on.
 ///
 /// It covers what an operator **configured** in the network -- the
-/// network itself, the interfaces attached to it, its address ranges
-/// and its bindings -- and deliberately not its leases. A lease
+/// network itself, the interfaces attached to it, its address ranges,
+/// its bindings, its zones, the records in them and the resolvers it
+/// forwards to -- and deliberately not its leases. A lease
 /// changes whenever a client appears, so a digest including them would
 /// change constantly and would answer "has anything happened" rather
 /// than "do we agree about the configuration", which is the question
@@ -852,6 +869,28 @@ const SNAPSHOT_LEASES: &str =
             cursor_seq, network, written_by, address
      FROM lease WHERE network = ?1";
 
+/// The zones it publishes.
+const SNAPSHOT_ZONES: &str =
+    "SELECT json_object('network', network, 'suffix', suffix, 'ttl_seconds', ttl_seconds,
+                        'written_by', written_by),
+            cursor_seq, network, written_by, suffix
+     FROM zone WHERE network = ?1";
+
+/// The records an operator wrote into those zones.
+const SNAPSHOT_STATIC_RECORDS: &str =
+    "SELECT json_object('network', network, 'name', name, 'type', type, 'rdata', rdata,
+                        'written_by', written_by),
+            cursor_seq, network, written_by, name, type, rdata
+     FROM static_record WHERE network = ?1";
+
+/// The resolvers it forwards to, if any. None is the configuration
+/// that does not forward, and it reaches a consumer as the absence of
+/// these rows rather than as a value.
+const SNAPSHOT_UPSTREAM_RESOLVERS: &str =
+    "SELECT json_object('network', network, 'address', address, 'written_by', written_by),
+            cursor_seq, network, written_by, address
+     FROM upstream_resolver WHERE network = ?1";
+
 /// One network's whole state, at the position the connection reads at.
 pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) -> Result<Snapshot> {
     let mut events = Vec::new();
@@ -906,6 +945,30 @@ pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) ->
         EventKind::Lease,
         SNAPSHOT_LEASES,
         identify_lease,
+        &mut events,
+    )?;
+    collect(
+        conn,
+        reading,
+        EventKind::Zone,
+        SNAPSHOT_ZONES,
+        identify_by_name,
+        &mut events,
+    )?;
+    collect(
+        conn,
+        reading,
+        EventKind::StaticRecord,
+        SNAPSHOT_STATIC_RECORDS,
+        identify_static_record,
+        &mut events,
+    )?;
+    collect(
+        conn,
+        reading,
+        EventKind::UpstreamResolver,
+        SNAPSHOT_UPSTREAM_RESOLVERS,
+        identify_upstream_resolver,
         &mut events,
     )?;
 
@@ -1002,12 +1065,40 @@ fn identify_lease(row: &rusqlite::Row<'_>) -> Result<String> {
     Ok(lease::lease_id(ops::address_from_row(address)?))
 }
 
+/// A static record, identified by the three columns that with its
+/// network are the whole of it, through the same function the write
+/// path stamps into its event.
+fn identify_static_record(row: &rusqlite::Row<'_>) -> Result<String> {
+    let name: String = column(row, 4)?;
+    let record_type: String = column(row, 5)?;
+    let rdata: String = column(row, 6)?;
+
+    Ok(ops::static_record_id(
+        &name,
+        &RecordData::from_row(&record_type, &rdata)?,
+    ))
+}
+
+/// An upstream resolver, identified by its address.
+fn identify_upstream_resolver(row: &rusqlite::Row<'_>) -> Result<String> {
+    let address: i64 = column(row, 4)?;
+
+    Ok(ops::resolver_id(ops::address_from_row(address)?))
+}
+
 // ---------------------------------------------------------------------
 // The digest.
 // ---------------------------------------------------------------------
 
 /// The configured rows of one network, as the highest position any of
 /// them was written at and how many there are.
+///
+/// Every table an operator writes is in it, which now includes the
+/// zones, the records in them and the resolvers the network forwards
+/// to. A digest that covered only some of what an operator configured
+/// would answer "do we agree" with a yes for a mirror that had missed
+/// a whole zone, which is worse than having no digest: the consumer
+/// would be told its copy was correct.
 ///
 /// Both halves are needed and neither alone would do. The position
 /// alone would not move when a row was removed, and the count alone
@@ -1022,6 +1113,9 @@ const DIGEST: &str = "SELECT coalesce(max(cursor_seq), 0), count(*) FROM (
          UNION ALL SELECT cursor_seq FROM attachment WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM address_range WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM binding WHERE network = ?1
+         UNION ALL SELECT cursor_seq FROM zone WHERE network = ?1
+         UNION ALL SELECT cursor_seq FROM static_record WHERE network = ?1
+         UNION ALL SELECT cursor_seq FROM upstream_resolver WHERE network = ?1
      )";
 
 /// One network's digest, at the position the connection reads at.
@@ -1085,8 +1179,13 @@ mod tests {
             assert_eq!(EventKind::from_stored(kind.as_str()).unwrap(), kind);
         }
 
+        // And a kind this schema does not hold, which is how the test
+        // says that the list above is the whole list rather than a
+        // prefix of one. `content-blob` is the next resource the
+        // resource model names and the store does not have; the day it
+        // arrives, this line names whatever is still missing.
         assert!(matches!(
-            EventKind::from_stored("zone"),
+            EventKind::from_stored("content-blob"),
             Err(Error::Malformed { .. })
         ));
     }

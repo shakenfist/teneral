@@ -44,12 +44,14 @@ first commit rather than acquiring that key later.
 It exists, as the `teneral-store` crate: SQLite behind an
 asynchronous trait, holding networks, attachments, address ranges,
 bindings and leases, with the event log that gives the control
-plane's cursor a total order. It also holds the tokens a consumer
-authenticates with, and every write names the actor that made it --
-a token, a local peer, or a named part of the daemon -- on both the
-event and the row. Zones and records, content blobs and protocol
-options are all deferred to the layers that will consume them: the
-store holds no option of any kind today. See
+plane's cursor a total order. It also holds the zones a network
+publishes, the records configured in them and the resolvers it
+forwards to, which arrived with the DNS front-end that consumes
+them -- and the tokens a consumer authenticates with. Every write
+names the actor that made it -- a token, a local peer, or a named
+part of the daemon -- on both the event and the row. Content blobs
+and protocol options are still deferred to the layers that will
+consume them: the store holds no option of any kind today. See
 [docs/binding-store.md](docs/binding-store.md).
 
 **The front-ends** each turn a wire request into a lookup and a
@@ -100,13 +102,14 @@ interchangeable clients of the same API, and the API is the only
 way into the store. It exists, as the `teneral-api` crate: a
 protobuf schema, a server over any binding store, and the client a
 consumer links, speaking length-delimited messages over one Unix
-socket. It serves the five resources the store holds, the three ways
-a consumer learns an address, the watch primitive with its snapshot,
-resume and named resyncs, the diagnostics, and the operator's own
-operations -- tokens and minting an epoch. It does not serve zones,
-records or content blobs, which the store does not hold, and it
-listens on no TCP port. The `teneral` binary is a thin daemon around
-it. See [docs/control-api.md](docs/control-api.md).
+socket. It serves the five resources it has operations for, the
+three ways a consumer learns an address, the watch primitive with
+its snapshot, resume and named resyncs, the diagnostics, and the
+operator's own operations -- tokens and minting an epoch. Its watch
+also delivers the zones, records and resolvers the store has since
+acquired, which have no operations of their own yet. It does not
+serve content blobs, which the store does not hold, and it listens
+on no TCP port. The `teneral` binary is a thin daemon around it. See [docs/control-api.md](docs/control-api.md).
 
 No front-end serves a browser from this repository. This repository
 is teneral's core libraries; the home IPAM is a separate product in
