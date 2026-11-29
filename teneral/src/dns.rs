@@ -37,8 +37,8 @@
 //! namespace may both hold `10.0.0.1`, and two sockets on one address
 //! and port are a conflict unless each names a different interface.
 //! Without that the second interface's bind fails with `EADDRINUSE`
-//! and the daemon refuses to start, which is what step 6h measured in
-//! the lab before this existed. Naming the interface fixes the egress
+//! and the daemon refuses to start, which the lab measured before
+//! this existed. Naming the interface fixes the egress
 //! too: with two equally specific routes for one prefix, a reply sent
 //! from an unbound socket leaves by whichever route the kernel reached
 //! first, which for one of the two networks is the wrong link

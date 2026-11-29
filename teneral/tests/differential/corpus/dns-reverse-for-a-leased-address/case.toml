@@ -109,7 +109,7 @@ one query and the next and a resolver holding a cached answer for a
 revoked lease is the silently wrong answer this project is organised
 around. Two implementations agreeing on a number for two different
 reasons is still agreement about the bytes, and the two cases together
-are what make decision 13's split visible: the operator-written record
+are what make teneral's lifetime split visible: the operator-written record
 diverges at 600 and the lease-projected one matches at 0.
 
 The three divergences are the ones every case here has. `ra` and the

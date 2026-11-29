@@ -538,20 +538,55 @@ redeploys it.
   registered from DHCP leases, and the equivalents of
   `domain-needed`, `bogus-priv` and `local=`. DNSSEC stays off.
 
-  Being planned, and its own file is the record. Three things this
-  sketch takes for granted that the tree does not provide, each
-  found by the phase's survey and each most of a step. The store
-  holds no zones and no records: `docs/api-design.md` specifies
-  them and phase 3 deferred them here deliberately, so the phase
-  file is written against that document rather than against this
-  paragraph. Records "registered from DHCP leases" cannot happen
-  as written, because a lease has no name -- only a binding does,
-  and the name a client asks for is parsed into
-  `teneral-dhcp`'s request type and then discarded, which phase 5
-  neither used nor recorded as a deferral. And nobody has measured
-  the reference implementation's DNS side at all, so the phase
-  measures before it implements rather than after, which is the
-  reverse of phase 5's order.
+  Now built, and its own file is the record. In summary: the
+  `teneral-dns` crate, a `ZoneHandler` over the binding store rather
+  than a zone kept in memory, so a query is a store read and there is
+  no cache in the front-end to go stale; one catalog per network, with
+  the socket a datagram arrived on as what picks it and one forwarder
+  and one resolver cache per network, never shared. The store gained
+  zones, static records and upstream resolvers, and the control API
+  the thirteen operations over them; a DHCP client may now ask to be
+  named, where its network says so; and the differential rig speaks a
+  second protocol. It serves UDP and TCP on the interfaces `teneral
+  serve --dns-interface` names, as an unprivileged uid holding
+  `CAP_NET_BIND_SERVICE` alone, which is one capability less than the
+  DHCPv4 front-end needs. The lab ran it for two overlapping networks
+  from one process, each client getting its own network's answer.
+
+  The order was the reverse of phase 5's, and that is what the phase
+  turned on: nothing about the reference implementation's DNS side had
+  ever been measured, so the lab came first and produced nineteen
+  rows -- and then contradicted three of this phase's decisions. The
+  reference gives a contested client name to the newcomer and
+  dispossesses the incumbent silently, which is a name-hijack
+  primitive, so teneral keeps the incumbent's name and the rig asserts
+  the difference. A denial from a domain the reference merely serves
+  locally carries neither the `aa` bit nor an SOA, which teneral does
+  not copy, because a teneral zone is a declared zone. And the TTL
+  split -- nothing cacheable for a name projected from a lease, the
+  zone's TTL for one an operator wrote -- turns out to be supported by
+  no measurement at all, so it is documented as teneral's own policy
+  with the revocation argument that justifies it. Other findings:
+  three store tables and three migrations where the sketch assumed
+  records already existed; a reverse index the store had no way to
+  answer a reservation's PTR without; a serial that is derived and so
+  can go backwards; an Extended DNS Error the library cannot emit; and
+  the defect that made the whole phase not work, which only the lab
+  could find -- two served interfaces holding the same address need
+  `SO_BINDTODEVICE` before they bind, and the build container has one
+  interface.
+
+  Four things it deliberately did not do. DNSSEC, which is absent from
+  the dependency tree rather than switched off, and with it DNS over
+  TLS, DNS over HTTPS and QUIC, so no TLS stack or crypto provider
+  entered the tree. AAAA and `ip6.arpa`, per open question 6 -- but an
+  AAAA query for a name a zone holds is answered NODATA rather than
+  NXDOMAIN, which is a test rather than an omission. Zone transfer, in
+  either direction. And a cache in front of the store, which the
+  measurement supports: 5025 queries a second for a static record and
+  2113 for the miss that walks the whole precedence, on two shared
+  vCPUs. `docs/dns.md` describes it without a plan in hand, including
+  the limits and the one defect it shipped with.
 - **Phase 7: Home IPAM v1.** A single binary, a systemd unit,
   packaging, and the first real deployment on the operator's own
   network. The milestone at which this becomes useful rather than
@@ -1111,17 +1146,24 @@ We should list obvious extensions, known issues, unrelated bugs we
 encountered, and anything else we should one day do but have
 chosen to defer to here, so that we do not forget them.
 
-* **Nobody has measured dnsmasq's DNS side.** Phase 1 measured
-  DHCP only, so `docs/provenance.md` has no DNS rows at all: the
-  hosts-file quirks, what `--local`, `domain-needed` and
-  `bogus-priv` actually do to a query, which DNS files a SIGHUP
-  re-reads, and the shape of a reply for a name the server does
-  not hold are all unmeasured. Phase 6 needs them, and the
-  cheapest time to take them is in a Linux-bridge lab rather than
-  from a crate's behaviour after the fact. The lab must be
-  **redeployed**: the deployment phase 5 left running on purpose
-  so that a re-measurement would be two commands did not survive
-  to be re-measured, and the entry below says so.
+* **Done: dnsmasq's DNS side is measured.** Phase 6 redeployed
+  `playbooks/linux-bridge-lab-debian-13.yml` on 2026-11-29 and took
+  all ten measurements the entry asked for, before writing any of the
+  front-end: `docs/provenance.md` now carries nineteen `dns-` rows, on
+  dnsmasq 2.91-1+deb13u2 and kernel `6.12.118+deb13-amd64`, scoped to
+  that deployment and separate from the two earlier ones. Twenty-nine
+  captures were copied off the instance before it was torn down,
+  beside their digests. What was measured includes everything the
+  entry named -- which DNS files a SIGHUP re-reads and which it does
+  not, what `domain-needed` and `bogus-priv` do to a query, and the
+  shape of a reply for a name the server does not hold, which turns
+  out to differ between a domain the reference merely serves locally
+  and a zone it has been declared authoritative for. Taking them first
+  was worth it: three of the phase's decisions met evidence that did
+  not match them, and one row records a reverse-query leak in the
+  default configuration that nobody had looked for. Nothing came back
+  unmeasured. What the lab still cannot show is what it boots no guest
+  for, which is PXE and the boot options.
 * **A network namespace holding more than one interface was
   never tested.** Phase 1c found `SO_BINDTODEVICE` and
   `IP_PKTINFO` unnecessary on the receive path, but only because
@@ -1131,6 +1173,22 @@ chosen to defer to here, so that we do not forget them.
   `IP_PKTINFO` and the reply has to name its egress per message.
   Phase 8 should run that configuration before it trusts the
   per-socket answer.
+
+  **Partly answered, on the send side and for DNS only.** The DNS
+  front-end was run with two served interfaces in *one* namespace,
+  both holding `10.0.0.1/24`, which is the configuration this entry is
+  about. Two findings came out of it, both in
+  `sock-same-address-port-needs-bindtodevice`: two sockets cannot hold
+  one address and port unless each names its interface with
+  `SO_BINDTODEVICE`, so the daemon would not start at all without it;
+  and naming the interface is also what decides the egress, two
+  equally specific routes covering the shared prefix. So the reply
+  path is settled for a socket that names its device. What is still
+  untested is the DHCPv4 receive path in that configuration -- whether
+  the arrival interface has to come from `IP_PKTINFO` where one socket
+  could see two interfaces' datagrams -- and nothing in the
+  repository's own tests can reach either question, the build
+  container having one interface.
 * **Done: the lab was redeployed, and the differential rig now
   compares.** Phase 5 redeployed
   `playbooks/linux-bridge-lab-debian-13.yml` in
@@ -1409,6 +1467,58 @@ chosen to defer to here, so that we do not forget them.
   on every write anywhere, so a secondary would re-transfer every
   zone whenever an unrelated lease moved. Deciding between them
   wants the consumer that cares.
+* **The DNS front-end's per-network footprint has not been measured,
+  and it is the largest per-network cost in the daemon.** A served
+  interface holds a catalog, and a catalog holds one zone handler per
+  zone, one reverse handler, one forwarder with a resolver and its
+  cache inside it, and -- the number worth noticing -- eighty-three
+  handlers for the private, shared and link-local reverse spaces,
+  because a reverse zone can only be cut at an octet and `172.16/12`
+  and `100.64/10` are sixteen and sixty-four zones respectively. For a
+  home deployment serving one network that is nothing. For the
+  hypervisor case, which is hundreds of networks in one process, it is
+  hundreds of resolver caches and some tens of thousands of catalog
+  entries, none of it measured and all of it built at startup. The
+  namespace phase is where it should be measured, since it is the
+  phase that multiplies it; the obvious lever if it hurts is sharing
+  one immutable set of private reverse handlers across catalogs, which
+  is safe precisely because those handlers read nothing and answer the
+  same denial for every network. The forwarders may not be shared, for
+  the reason `docs/dns.md` gives.
+* **A DNS query costs a store read, and the figure says no cache is
+  needed yet.** Measured in the lab on two vCPUs shared with the
+  daemon, so every number is a floor: 5025 queries a second for a
+  static record, 4018 for a binding's name, 3334 for a PTR, 2113 for a
+  miss inside a zone -- which walks the whole name precedence and then
+  builds an SOA -- and 181943 for an answer out of the forwarder's own
+  cache. The honest reading is that the question is closed for the
+  deployments this project has: five thousand a second is ample for a
+  home or a hypervisor network, and the design that keeps the answer
+  fresh is worth more than the throughput. What the thirty-six-fold
+  gap says is that the store read *is* the cost, so if anything ever
+  serves tens of thousands of queries a second the lever is the
+  per-network cache the DNS phase declined -- invalidated by the cursor
+  the watch primitive already delivers -- and the in-zone-miss figure
+  is the one to watch, being both the cheapest query to send and the
+  most expensive to answer.
+* **Nothing tells a consumer that a client's name has changed hands,
+  and a renewal that omits option 12 takes a name away.** The
+  collision rules themselves are settled and tested: the precedence
+  lives on the read path, so a binding configured after a lease took
+  the same name takes it back with nothing swept, and a lease that
+  lapses releases its name to whoever is next in line at the following
+  query. Two questions behind them are not. A projected record has no
+  event of its own, so a consumer watching bindings and leases sees
+  the row change but is never told that `laptop.lan` now answers with
+  a different address -- which is correct by construction and still
+  means a user interface wanting to show "this name moved" has to
+  compute it. And a renewal carrying no option 12 clears the name, so
+  a client whose implementation sends the option on a first grant and
+  omits it on renewal silently leaves DNS mid-lease. That was accepted
+  deliberately, because clearing the name produces a resolution
+  failure somebody notices while keeping a stale name produces an
+  answer that is quietly wrong, and both measured clients send the
+  option on renewal. Revisit if a client is found that does not.
 * **`ring` is in `Cargo.lock` and in no build, and a future
   advisory against it could still fail CI.** `hickory-proto`'s
   `std` feature carries the weak reference `"ring?/std"`, which
@@ -1501,9 +1611,14 @@ chosen to defer to here, so that we do not forget them.
   crate where the risk is -- the option records and their
   concatenation rules, where the `hlen` defect lived -- and would
   need the malformed corpus to carry the weight the library's own
-  tests now share. Revisit when phase 6 settles which `hickory`
-  crates it takes, because if it needs `hickory-proto` regardless the
-  saving disappears.
+  tests now share. **The saving has since disappeared, which is the
+  answer rather than a deferral.** The DNS front-end takes
+  `hickory-server` with the one feature its forwarder needs, which
+  depends on `hickory-proto` and resolves to the same version, so that
+  subtree is in the tree whether or not the DHCPv4 decoder uses it:
+  replacing `dhcproto` by hand would now save two crates rather than
+  fifty-four. Do it only for the parsing risk, not for the dependency
+  count.
 * **The test directory and clock helpers exist in three places.**
   The sweeper added a third hand-rolled copy of the temporary
   directory and the injectable test clock, beside the store's and the

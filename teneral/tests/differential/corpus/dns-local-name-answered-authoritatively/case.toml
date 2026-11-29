@@ -123,7 +123,7 @@ the implementation plan's future work, and this field must stay in
 the divergent list -- not the agreed one -- so that the day the bit
 becomes settable, the case fails and says so.
 
-`answer-ttls` is decision 13. The reference answers a locally-served
+`answer-ttls` is the lifetime split. The reference answers a locally-served
 name with TTL 0 because `--local-ttl` was unset, and answers a declared
 authoritative zone's records with 600 -- it has one TTL per
 configuration rather than one per record origin. Teneral has both: a

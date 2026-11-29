@@ -120,7 +120,7 @@ that is deliberate too: the divergence is *one address*, and a case
 that compared nothing else could not show that. The identifier, the
 opcode, NOERROR, `qr`, `aa`, the echoed `rd`, all four counts, the
 answer's lifetime -- TTL 0 in both, because this is a lease-projected
-name and decision 13 publishes those at zero -- and the bare EDNS OPT
+name, which teneral publishes with no cacheable lifetime -- and the bare EDNS OPT
 all match. `answer-names-the-question` holds of both replies, so each
 is answering the name it was asked about.
 

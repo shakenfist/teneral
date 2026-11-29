@@ -1747,3 +1747,54 @@ The lab is torn down and confirmed gone, and the twenty-nine packet
 captures were copied off it first -- experiment 7's are cited by the
 corpus and would have died with the instance, which is the mistake
 phase 5 made with the lab itself.
+
+**2026-11-30, AEDT. Step 6i: the documentation, and what it found
+still wrong.** `docs/dns.md` exists and is written for somebody with
+no plan in hand, including the parts that are not flattering: the
+serial's flaw, the lifetime split being teneral's own with no
+measurement behind it, and a table of twelve limits ending at the
+recursion-available bit and the socket that can die unnoticed. The
+step ran at opus rather than the sonnet this row specified, which was
+this session's call: the page is the one a reader will use instead of
+the plan, and the fold-back is judgement rather than transcription.
+
+It found `docs/development.md` describing a repository that no longer
+exists -- four crates, no remote, no CI lane ever run, a review bot
+that could not run and no file reviewed -- when there are five
+crates, four merged pull requests, two bot pushes and twelve of a
+hundred and sixty-two files marked reviewed. That page is the one a
+newcomer reads first, and it had been stale since phase 2 wrote it
+against a repository that had not been created yet. Corrected against
+what the tree proves, with the exported configuration snapshot named
+as the record and the two rows it contradicts flagged rather than
+guessed at.
+
+It also found plan citations in shipped code and documentation, which
+`PUSH-AUDIT.md` has a check for. The ones this phase wrote -- in
+`teneral/src/dns.rs`, three corpus cases and `docs/differential-rig.md`
+-- it fixed. Three more it reported rather than touched, correctly,
+because they predate the phase: this session confirmed with
+`git log -L` that two came from phase 5's `172cc45` and one from
+phase 4's `a0ed536`, then fixed them anyway, on the grounds that
+three comment lines in files this phase had already rewritten are
+cheaper to correct now than to carry to the push audit as an issue.
+A sweep over every crate finds none left.
+
+Three *Future work* entries this plan's own 6i row had asked for were
+missing, and the step wrote them: the per-network footprint, the
+store-read-per-query figures with what they imply, and the
+client-name questions that remain open. Two entries were closed --
+the one saying nobody had measured the reference's DNS side, which
+this phase did, and the `dhcproto` subtree note asking what hickory
+would eventually cost, which is now two crates rather than the
+fifty-four it feared -- and the multi-interface-namespace entry was
+amended rather than closed, because the lab answered its send side
+and left the DHCP receive side open.
+
+`AGENTS.md` gained two conventions and nothing else: that a test
+touching names uses two networks publishing the same suffix *and* the
+same name, which is this project's central property on the axis names
+travel on, and that a projected record is never a row. `README.md`'s
+claim that nothing speaks DNS is gone, with one curated link.
+`ARCHITECTURE.md` needed only a link, every earlier step having
+corrected it as it went.

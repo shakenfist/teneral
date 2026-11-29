@@ -230,10 +230,10 @@ rows came back in -- which is the same ruling an interface holding two
 addresses gets, and for the same reason. Answering inconsistently is
 worse than not answering.
 
-This is deliberately not what the DNS front-end does with several
-zones. There a label is published under every zone the network has,
-because every one of them can be answered; here only one suffix can be
-sent. The two rules differ because the questions do.
+This is deliberately not what [the DNS front-end](dns.md) does with
+several zones. There a label is published under every zone the network
+has, because every one of them can be answered; here only one suffix
+can be sent. The two rules differ because the questions do.
 
 **Which it is, is logged once per network at startup**, on the line
 naming the served interface, rather than once per packet: a line per

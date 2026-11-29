@@ -1,14 +1,18 @@
 # The differential rig
 
 Teneral's bytes beside a real dnsmasq's, case by case, from a corpus
-of exchanges captured in a lab.
+of exchanges captured in a lab. It speaks two protocols: a case is a
+DHCPv4 exchange or a DNS one, and says which, and the harness refuses
+a case naming a protocol nothing in this repository answers.
 
 The rig exists because of a licence. dnsmasq is GPL-2/3 and teneral
 is Apache-2.0, so dnsmasq's source may be read to work out *what* to
 build and never copied from. For the behaviour the RFCs specify that
 costs nothing: the RFC is the better source anyway. For the behaviour
 no RFC specifies -- tag-matching precedence, the `dhcp-range` mode
-keywords, the hosts-file quirks, the lease-file format -- the only
+keywords, the hosts-file quirks, the lease-file format, which denials
+carry an authority section and which queries never leave the box --
+the only
 lawful way to learn what dnsmasq does is to run it and record what it
 did. The recording is the citation, and this rig is where the
 recordings live. See [the provenance record](provenance.md), which
@@ -36,12 +40,17 @@ captures what it needs, and adds the measurements it takes to the
 provenance record as rows. There is no second rig to write.
 
 A redeployment is not the same lab, and the write-up says so: the
-rows citing experiments 2 to 5 were taken on one deployment and those
-citing experiment 6 on another, with its own dnsmasq package version
-and its own kernel. Where the second reproduced a configuration the
-first had used -- the same range and the same lease time on `gw-n1` --
-the write-up says that too, because it is what lets a case captured on
-one deployment be compared with a measurement taken on the other.
+rows citing experiments 2 to 5 were taken on one deployment, those
+citing experiment 6 on another, and every `dns-` row -- experiments 7
+and 8 -- on a third, each with its own dnsmasq package version and its
+own kernel. Where a later deployment reproduced a configuration an
+earlier one had used -- the same range and the same lease time on
+`gw-n1` -- the write-up says that too, because it is what lets a case
+captured on one deployment be compared with a measurement taken on
+another. [provenance.md](provenance.md) scopes each row to the
+deployment it came from, and two rows sharing a package version and a
+kernel but not a deployment are two deployments rather than two runs
+on one.
 
 ## How a captured pair gets into the corpus lawfully
 
@@ -293,8 +302,10 @@ Two notes on the DNS set. The records and the TTLs are separate
 because two implementations legitimately publish one record at two
 lifetimes, and a comparison that could not say "the same record, a
 different TTL" would have to call that a different record -- which is
-exactly what decision 13 of the DNS phase does with a record projected
-from a lease. And an owner name is compared as a *name*: compression is
+exactly the case for a record teneral projects from a lease, published
+with no cacheable lifetime where the reference gives its own
+configuration's ([dns.md](dns.md#the-lifetimes)). And an owner name is
+compared as a *name*: compression is
 followed on the way in, so a name written out in full and the same name
 written as a pointer read the same, with the encoding showing up in
 `message-length` instead. The last is not pedantry -- see *A length

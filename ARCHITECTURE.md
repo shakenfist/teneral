@@ -88,7 +88,8 @@ a held name does not carry. It forwards what no zone of the network
 covers to that network's own upstream resolvers, refuses the rest
 where a network has none, and answers PTR for the arrival interface's
 own prefix without ever forwarding one. It depends on the store and
-not on the control plane. TFTP and the metadata service are not built.
+not on the control plane. See [docs/dns.md](docs/dns.md). TFTP and the
+metadata service are not built.
 
 The daemon opens that front-end's sockets: one UDP socket and one TCP
 listener per interface an operator named, bound to that interface's
@@ -210,6 +211,10 @@ language, not the reason for the project.
 - [docs/dhcpv4.md](docs/dhcpv4.md) -- the DHCPv4 front-end as
   built: which messages are answered, where each option comes from,
   how to run it, and what its parser refuses and why.
+- [docs/dns.md](docs/dns.md) -- the DNS front-end as built: what is
+  answered authoritatively and what is forwarded, the zone and what is
+  derived from it, the lifetimes and why they differ, how to run it,
+  and the limits.
 - [docs/provenance.md](docs/provenance.md) -- where each behaviour
   came from, and the licence reason that matters.
 - [docs/differential-rig.md](docs/differential-rig.md) -- how a

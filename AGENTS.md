@@ -54,7 +54,16 @@ and each of them has already been decided:
 - **A test that touches lookup or the binding store uses two
   networks holding the same address.** This is the project's
   central correctness property, and one network proves nothing
-  about it.
+  about it. A test that touches names uses two networks publishing
+  the same suffix *and* the same name, which is the same property on
+  the axis names travel on.
+- **A name derived from a binding or a lease is a projection, never
+  a row.** It is computed when a query asks for it, so it has no
+  table, no write operation, no resource kind and no event of its
+  own -- its event is the event of the binding or the lease it comes
+  from. Adding any of those would let an operator state a fact about
+  a client that the client's own binding is the source of, and would
+  offer a consumer a subscription that never delivers anything.
 - **No test binds a listening socket in a test process that also
   starts child processes.** Tests are threads of one process and
   `Command::spawn` forks and execs inside one call, so for the

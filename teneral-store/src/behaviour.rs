@@ -4496,8 +4496,8 @@ async fn a_removed_token_stops_authenticating_and_still_names_its_writes() {
 
 #[tokio::test]
 async fn minting_a_token_leaves_no_event_in_any_networks_history() {
-    // The claim decision 7 of this design rests on, asserted rather
-    // than described: a token has no network to log an event against,
+    // The claim the token design rests on, asserted rather than
+    // described: a token has no network to log an event against,
     // so it logs none, and the store's order does not move for it.
     let fixture = TwoNetworks::new("token-no-event").await;
 

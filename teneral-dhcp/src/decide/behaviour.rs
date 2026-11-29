@@ -151,8 +151,9 @@ fn informing(held: Ipv4Addr) -> Request {
 
 #[tokio::test]
 async fn a_discover_is_offered_each_networks_own_reserved_address() {
-    // The round trip decision 15 turns on, for the hardware address,
-    // and the DISCOVER row of the table at the same time. The binding
+    // The round trip from a value an operator typed to the bytes a
+    // packet carries, for the hardware address, and the DISCOVER case
+    // at the same time. The binding
     // is configured with the value an *operator* would type -- in two
     // of the three written forms the store accepts, neither of them
     // the form the packet renders -- and the packet has to match it
@@ -1186,7 +1187,8 @@ async fn a_vendor_class_that_is_not_text_costs_that_attribute_and_not_the_lease(
 
 #[tokio::test]
 async fn a_vendor_class_the_operator_typed_matches_the_packet_that_carried_it() {
-    // The third of decision 15's forms, round tripped the same way:
+    // The third written form a selector accepts, round tripped the
+    // same way:
     // the option's bytes as text, configured as text, matched against
     // the packet. Two networks, each with its own value for the same
     // class.
