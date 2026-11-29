@@ -56,17 +56,6 @@
         "verified": true
       }
     },
-    ".github/workflows/renovate.yml": {
-      "sha": "d545d6072a11ee5ecdcaf01cb23aba1879b241d4",
-      "date": "2026-11-16",
-      "imported": {
-        "repo": "shakenfist/development",
-        "reviewer": "mikal",
-        "path": ".github/workflows/renovate.yml",
-        "commit": "28ebac12ef1aa4d9a05d6400e073602aa8f4ecdf",
-        "verified": true
-      }
-    },
     "renovate.json": {
       "sha": "34bc3ba88cc9475eb7bc7f9ca99d05d0be6a828b",
       "date": "2026-11-17",
