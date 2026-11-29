@@ -44,9 +44,13 @@
 # the trait is reported too, because a stale exception is an exception
 # nobody is checking.
 #
-# Re-runnable, and run by hand rather than from pre-commit: it parses
-# Rust with awk, which is adequate for a declaration-only trait and is
-# not a thing to put in front of every commit in the repository.
+# Re-runnable, and run from pre-commit -- and so from CI, which runs
+# `pre-commit run --all-files` -- gated on the one file it reads. It
+# parses Rust with awk, which is adequate for a declaration-only trait
+# and is not a thing to put in front of every commit in the
+# repository; the gate is what keeps it off the commits that do not
+# touch the traits. It takes its paths as positional arguments rather
+# than from a staged file list, so the hook passes it no filenames.
 #
 # Usage: scripts/check-store-trait.sh [path/to/store.rs]
 

@@ -12,20 +12,24 @@ use std::net::Ipv4Addr;
 use teneral_api::client::Connection;
 use teneral_api::proto::{
     self, AttachInterfaceRequest, Capability, ClientIdentity, CreateAddressRangeRequest,
-    CreateBindingRequest, CreateNetworkRequest, DeleteAddressRangeRequest, DeleteBindingRequest,
-    DeleteNetworkRequest, DeleteTokenRequest, DetachInterfaceRequest, DiagnosticsRequest,
+    CreateBindingRequest, CreateNetworkRequest, CreateStaticRecordRequest,
+    CreateUpstreamResolverRequest, CreateZoneRequest, DeleteAddressRangeRequest,
+    DeleteBindingRequest, DeleteNetworkRequest, DeleteStaticRecordRequest, DeleteTokenRequest,
+    DeleteUpstreamResolverRequest, DeleteZoneRequest, DetachInterfaceRequest, DiagnosticsRequest,
     DigestRequest, EveryNetwork, ExplainRequest, GetAddressRangeRequest, GetAttachmentRequest,
-    GetBindingRequest, GetLeaseRequest, GetNetworkRequest, InterfaceOwnerRequest,
-    LeasesHeldByRequest, ListAddressRangesRequest, ListAttachmentsRequest, ListBindingsRequest,
-    ListLeasesRequest, ListNetworksRequest, ListTokensRequest, LookupBindingOnInterfaceRequest,
-    LookupBindingRequest, MintEpochRequest, MintTokenRequest, NetworkNames, ResourceKind, Response,
-    RevokeLeaseRequest, Scope, Selector, UpdateAddressRangeRequest, UpdateBindingRequest,
-    UpdateNetworkRequest, WatchRequest, request, response, scope, watch_event,
+    GetBindingRequest, GetLeaseRequest, GetNetworkRequest, GetStaticRecordRequest,
+    GetUpstreamResolverRequest, GetZoneRequest, InterfaceOwnerRequest, LeasesHeldByRequest,
+    ListAddressRangesRequest, ListAttachmentsRequest, ListBindingsRequest, ListLeasesRequest,
+    ListNetworksRequest, ListStaticRecordsRequest, ListTokensRequest, ListUpstreamResolversRequest,
+    ListZonesRequest, LookupBindingOnInterfaceRequest, LookupBindingRequest, MintEpochRequest,
+    MintTokenRequest, NetworkNames, ResourceKind, Response, RevokeLeaseRequest, Scope, Selector,
+    UpdateAddressRangeRequest, UpdateBindingRequest, UpdateNetworkRequest, UpdateZoneRequest,
+    WatchRequest, request, response, scope, watch_event,
 };
 
 use crate::cli::{
     CapabilityArg, ClientArgs, ClientCommand, Collection, KindArg, PresentsArgs, Query, ReachArgs,
-    Resource,
+    RecordArgs, Resource,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -265,6 +269,109 @@ fn asked(command: ClientCommand) -> Result<(ClientArgs, Asked), Failure> {
                 expected: Some(cursor_from(&position.expected)?),
             })),
         ),
+        ClientCommand::CreateZone {
+            connection,
+            network,
+            suffix,
+            ttl_seconds,
+        } => (
+            connection,
+            Asked::One(request::Kind::CreateZone(CreateZoneRequest {
+                network,
+                suffix,
+                ttl_seconds,
+            })),
+        ),
+        ClientCommand::UpdateZone {
+            connection,
+            network,
+            suffix,
+            ttl_seconds,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::UpdateZone(UpdateZoneRequest {
+                network,
+                suffix,
+                expected: Some(cursor_from(&position.expected)?),
+                ttl_seconds,
+            })),
+        ),
+        ClientCommand::DeleteZone {
+            connection,
+            network,
+            suffix,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::DeleteZone(DeleteZoneRequest {
+                network,
+                suffix,
+                expected: Some(cursor_from(&position.expected)?),
+            })),
+        ),
+        ClientCommand::CreateStaticRecord {
+            connection,
+            network,
+            name,
+            record,
+        } => (
+            connection,
+            Asked::One(request::Kind::CreateStaticRecord(
+                CreateStaticRecordRequest {
+                    network,
+                    name,
+                    r#type: record_type(&record)?,
+                    rdata: record.rdata,
+                },
+            )),
+        ),
+        ClientCommand::DeleteStaticRecord {
+            connection,
+            network,
+            name,
+            record,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::DeleteStaticRecord(
+                DeleteStaticRecordRequest {
+                    network,
+                    name,
+                    r#type: record_type(&record)?,
+                    rdata: record.rdata,
+                    expected: Some(cursor_from(&position.expected)?),
+                },
+            )),
+        ),
+        ClientCommand::CreateUpstreamResolver {
+            connection,
+            network,
+            address: resolver,
+        } => (
+            connection,
+            Asked::One(request::Kind::CreateUpstreamResolver(
+                CreateUpstreamResolverRequest {
+                    network,
+                    address: address(&resolver)?,
+                },
+            )),
+        ),
+        ClientCommand::DeleteUpstreamResolver {
+            connection,
+            network,
+            address: resolver,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::DeleteUpstreamResolver(
+                DeleteUpstreamResolverRequest {
+                    network,
+                    address: address(&resolver)?,
+                    expected: Some(cursor_from(&position.expected)?),
+                },
+            )),
+        ),
         ClientCommand::RevokeLease {
             connection,
             network,
@@ -444,6 +551,26 @@ fn get(resource: Resource) -> Result<request::Kind, Failure> {
             network,
             address: address(&held)?,
         }),
+        Resource::Zone { network, suffix } => {
+            request::Kind::GetZone(GetZoneRequest { network, suffix })
+        }
+        Resource::StaticRecord {
+            network,
+            name,
+            record,
+        } => request::Kind::GetStaticRecord(GetStaticRecordRequest {
+            network,
+            name,
+            r#type: record_type(&record)?,
+            rdata: record.rdata,
+        }),
+        Resource::UpstreamResolver {
+            network,
+            address: resolver,
+        } => request::Kind::GetUpstreamResolver(GetUpstreamResolverRequest {
+            network,
+            address: address(&resolver)?,
+        }),
     })
 }
 
@@ -462,6 +589,13 @@ fn list(collection: Collection) -> request::Kind {
             request::Kind::ListBindings(ListBindingsRequest { network })
         }
         Collection::Leases { network } => request::Kind::ListLeases(ListLeasesRequest { network }),
+        Collection::Zones { network } => request::Kind::ListZones(ListZonesRequest { network }),
+        Collection::StaticRecords { network } => {
+            request::Kind::ListStaticRecords(ListStaticRecordsRequest { network })
+        }
+        Collection::UpstreamResolvers { network } => {
+            request::Kind::ListUpstreamResolvers(ListUpstreamResolversRequest { network })
+        }
         Collection::Tokens => request::Kind::ListTokens(ListTokensRequest {}),
     }
 }
@@ -541,6 +675,19 @@ fn selector(kind: &str, value: &str) -> Result<Selector, Failure> {
         kind: proto::selector_kind(kind) as i32,
         value: value.to_owned(),
     })
+}
+
+/// A record's type as a person writes it, as the wire carries it.
+///
+/// Through the store's own list of spellings rather than a second
+/// table here, for the reason a selector kind goes through one: a
+/// spelling this client accepted and the daemon did not would be a
+/// command that fails on the socket instead of on the command line.
+fn record_type(record: &RecordArgs) -> Result<i32, Failure> {
+    let kind = proto::record_type_named(&record.record_type)
+        .ok_or_else(|| format!("{:?} is not a record type; use a", record.record_type))?;
+
+    Ok(proto::record_type(kind) as i32)
 }
 
 fn selector_from_pair(text: &str) -> Result<Selector, Failure> {
@@ -839,6 +986,91 @@ mod tests {
             "watch",
             &["teneral", "watch", "--every-network", "--kind", "lease"],
         ),
+        ("list_zones", &["teneral", "list", "zones", "n1"]),
+        ("get_zone", &["teneral", "get", "zone", "n1", "lan"]),
+        (
+            "create_zone",
+            &["teneral", "create-zone", "n1", "lan", "600"],
+        ),
+        (
+            "update_zone",
+            &[
+                "teneral",
+                "update-zone",
+                "n1",
+                "lan",
+                "1200",
+                "--expected",
+                "e:1",
+            ],
+        ),
+        (
+            "delete_zone",
+            &["teneral", "delete-zone", "n1", "lan", "--expected", "e:1"],
+        ),
+        (
+            "list_static_records",
+            &["teneral", "list", "static-records", "n1"],
+        ),
+        (
+            "get_static_record",
+            &[
+                "teneral",
+                "get",
+                "static-record",
+                "n1",
+                "printer.lan",
+                "a",
+                "10.0.0.5",
+            ],
+        ),
+        (
+            "create_static_record",
+            &[
+                "teneral",
+                "create-static-record",
+                "n1",
+                "printer.lan",
+                "a",
+                "10.0.0.5",
+            ],
+        ),
+        (
+            "delete_static_record",
+            &[
+                "teneral",
+                "delete-static-record",
+                "n1",
+                "printer.lan",
+                "a",
+                "10.0.0.5",
+                "--expected",
+                "e:1",
+            ],
+        ),
+        (
+            "list_upstream_resolvers",
+            &["teneral", "list", "upstream-resolvers", "n1"],
+        ),
+        (
+            "get_upstream_resolver",
+            &["teneral", "get", "upstream-resolver", "n1", "192.168.1.1"],
+        ),
+        (
+            "create_upstream_resolver",
+            &["teneral", "create-upstream-resolver", "n1", "192.168.1.1"],
+        ),
+        (
+            "delete_upstream_resolver",
+            &[
+                "teneral",
+                "delete-upstream-resolver",
+                "n1",
+                "192.168.1.1",
+                "--expected",
+                "e:1",
+            ],
+        ),
     ];
 
     /// The schema's name for an operation.
@@ -883,6 +1115,19 @@ mod tests {
             request::Kind::ListTokens(_) => "list_tokens",
             request::Kind::MintEpoch(_) => "mint_epoch",
             request::Kind::Watch(_) => "watch",
+            request::Kind::ListZones(_) => "list_zones",
+            request::Kind::GetZone(_) => "get_zone",
+            request::Kind::CreateZone(_) => "create_zone",
+            request::Kind::UpdateZone(_) => "update_zone",
+            request::Kind::DeleteZone(_) => "delete_zone",
+            request::Kind::ListStaticRecords(_) => "list_static_records",
+            request::Kind::GetStaticRecord(_) => "get_static_record",
+            request::Kind::CreateStaticRecord(_) => "create_static_record",
+            request::Kind::DeleteStaticRecord(_) => "delete_static_record",
+            request::Kind::ListUpstreamResolvers(_) => "list_upstream_resolvers",
+            request::Kind::GetUpstreamResolver(_) => "get_upstream_resolver",
+            request::Kind::CreateUpstreamResolver(_) => "create_upstream_resolver",
+            request::Kind::DeleteUpstreamResolver(_) => "delete_upstream_resolver",
         }
     }
 
@@ -942,7 +1187,7 @@ mod tests {
             // The one operation no `request::Kind` is built for here,
             // the client library wrapping a watch because a stream is
             // terminal. Named rather than skipped, so that the
-            // schema's `watch` is covered like the other thirty-three.
+            // schema's `watch` is covered like every other one.
             Asked::Stream(_) => "watch".to_owned(),
         }
     }
@@ -953,7 +1198,7 @@ mod tests {
 
         assert_eq!(
             operations.len(),
-            34,
+            47,
             "the schema's operations parsed as {operations:?}"
         );
 
@@ -1006,6 +1251,9 @@ mod tests {
         for line in [
             &["teneral", "list", "networks"][..],
             &["teneral", "list", "leases", "n1"][..],
+            &["teneral", "list", "zones", "n1"][..],
+            &["teneral", "list", "static-records", "n1"][..],
+            &["teneral", "list", "upstream-resolvers", "n1"][..],
             &[
                 "teneral",
                 "lookup",
@@ -1022,6 +1270,25 @@ mod tests {
                 "{line:?} would be read as one answer and leave the marker on the connection"
             );
         }
+    }
+
+    #[test]
+    fn a_record_type_this_build_does_not_serve_is_refused_before_anything_is_opened() {
+        // The spelling comes from the store's own list, so a type this
+        // client would accept and the daemon would refuse cannot be
+        // written here. Refused on the command line rather than on the
+        // socket, which is where every other malformed argument is
+        // refused.
+        let command = client_command(&[
+            "teneral",
+            "create-static-record",
+            "n1",
+            "printer.lan",
+            "aaaa",
+            "10.0.0.5",
+        ]);
+
+        assert!(asked(command).is_err());
     }
 
     #[test]

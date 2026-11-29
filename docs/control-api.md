@@ -491,6 +491,107 @@ is where the precedence is described. It is not writable through this
 API: a lease is produced by the daemon answering a client, and the name
 on it is part of that answer.
 
+### Zones
+
+A zone is a suffix one network is authoritative for, and a TTL for the
+records inside it. The same suffix in another network is a different
+zone and the ordinary case rather than a conflict: that is the axis
+names travel on, and it is the one that matters most here, because an
+answer out of the wrong network's zone is a working connection to
+somebody else's machine rather than one that fails.
+
+Everything else an answer from a zone carries is derived rather than
+configured -- the SOA's names from the suffix, its serial from the
+position of the most recent change affecting the zone, its timers from
+fixed values -- because nothing consumes a refresh or a retry here and
+a column nobody reads is a column that can be wrong without anybody
+noticing. The TTL is the exception because a resolver acts on it.
+
+| Operation | Capability | Scope rule |
+|-----------|------------|------------|
+| `list_zones` | read | Named network. Most specific suffix first, which is the order "which zone covers this name" is answered in. |
+| `get_zone` | read | Named network. |
+| `create_zone` | write | Named network. A suffix the network already publishes is a conflict rather than an overwrite. |
+| `update_zone` | write | Named network. Needs the expected cursor. The TTL only: the suffix is the zone's identity. |
+| `delete_zone` | write | Named network. Needs the expected cursor. A zone with records still inside it is refused, naming one of them. |
+
+`update_zone` changes the TTL and nothing else, because the TTL is the
+only part of a zone that is not its identity -- a zone whose suffix
+moved is a different zone, and a consumer watching has to be told that
+one resource went away and another arrived rather than that one changed
+shape. Deleting a zone that still holds records is refused for the
+reason deleting a network with interfaces attached is: a record whose
+zone has gone stays in the store, answers nothing, and says nothing
+about why.
+
+### Static records
+
+A name an operator wrote into one of a network's zones. The whole of
+one except its bookkeeping is its identity -- the network, the name,
+the type and the data -- because one name legitimately holds several,
+and a record without its data in its identity would make the second of
+two configured answers overwrite the first. Which zone it belongs to is
+derived from the name rather than stored, so a record cannot point at a
+zone that has since been removed.
+
+| Operation | Capability | Scope rule |
+|-----------|------------|------------|
+| `list_static_records` | read | Named network. In the key's order, a name's several records being a set rather than a precedence. |
+| `get_static_record` | read | Named network. Names the whole identity, type and data included. |
+| `create_static_record` | write | Named network. A name inside none of the network's zones is refused. |
+| `delete_static_record` | write | Named network. Needs the expected cursor, and the whole identity. |
+
+**There is no `update_static_record`, and that is the resource rather
+than an omission.** Every non-bookkeeping column of a record is in its
+key, so there is nothing to change: a changed record is a different
+record, and the pair of writes says so to everything watching. A record
+is refused if its name falls inside none of the network's zones, because
+a record no query could reach is a configured answer that is silently
+never given -- which is the failure this project is arranged against,
+expressed as configuration.
+
+A record's type is `a`, which is the only type a zone publishes today
+and the only one this daemon can be asked for: a type here that nothing
+answers would be a record an operator could configure and no query
+would ever reach, so a type this build does not serve is refused rather
+than stored.
+
+**A name derived from a binding or a lease has no operations at all**,
+and never will. The forward and reverse records for a client are a
+projection of the row they come from, computed when a query asks for
+them: there is no row to create, nothing to update and nothing to
+delete, and an operation that wrote one would let an operator state a
+fact about a client that the client's own binding is the source of.
+Which also means such a record has no event of its own -- its event is
+the event of the binding or the lease it derives from, which is what
+being a projection means. A consumer that wants to know when a name
+changes watches bindings and leases.
+
+### Upstream resolvers
+
+Somewhere one network sends the queries it is not authoritative for.
+They are per network because two networks legitimately want different
+ones -- a home network's uplink resolver and a tenant network's nothing
+at all -- and because the alternative, inheriting whatever the host
+resolves with, would make every network a resolver for whatever the host
+can reach, configured by nobody.
+
+| Operation | Capability | Scope rule |
+|-----------|------------|------------|
+| `list_upstream_resolvers` | read | Named network. Lowest address first. An empty collection is a complete answer. |
+| `get_upstream_resolver` | read | Named network. |
+| `create_upstream_resolver` | write | Named network. An address the network already forwards to is a conflict. |
+| `delete_upstream_resolver` | write | Named network. Needs the expected cursor. |
+
+A network with none of these forwards nowhere, and that is the whole of
+the switch: there is no flag beside the collection, because the
+collection already says it and a flag would be a second place for one
+fact to be wrong. Removing the last resolver is how a network stops
+forwarding at all, and it is not a special case of anything. There is
+no update for the same reason a record has none, and no port: a resolver
+is reached on the protocol's own port, and the deployment that needs
+otherwise is the one that will ask for it.
+
 ### Diagnostics
 
 | Operation | Capability | Scope rule |
@@ -536,12 +637,9 @@ All of these need `admin` (or the owning peer).
 |-----------|------------|------------|
 | `watch` | watch | Carries its own scope; see below. Terminal. |
 
-There is no operation yet for a zone, a static record or an upstream
-resolver, although the store holds all three and a watch delivers
-their events: the operations arrive with the front-end that answers
-from them. There is none for a content blob either, and that one is
-further off -- the store does not hold them, and a message for one
-would be a guess at an interface somebody else will design.
+There is no operation for a content blob, and that one is further off
+-- the store does not hold them, and a message for one would be a guess
+at an interface somebody else will design.
 
 ## The watch stream
 
@@ -782,6 +880,8 @@ reports:
 | `epoch_minted_by`, `epoch_minted_at` | Who replaced the store's epoch and when, or the recorded word for an epoch nobody has replaced (with no instant). How an operator tells a store that has been minted since a restore from one that has not. |
 | `live_views` and `max_live_views` | Two numbers rather than one because they count different things; see below. |
 | `cross_network_answers` | **The counter that should always be zero.** |
+| `dns_queries_answered_authoritatively`, `dns_queries_forwarded`, `dns_queries_refused` | What the DNS front-end has done with the queries that reached it. |
+| `dns_cross_network_answers` | **The second counter that should always be zero**, on the axis names travel on. |
 
 The epoch and the current position arrive in the envelope the answer travels
 in, as every answer's position does.
@@ -795,6 +895,23 @@ non-zero, treat it as a defect in teneral, not as a misconfiguration. The one
 thing that can move it from the wire is `lookup_binding_on_interface`, naming a
 network that disagrees with the interface's owner: it moves for any caller, and
 what the caller is *told* depends on its scope.
+
+The four DNS counters are here rather than exported by the DNS library,
+whose own metrics feature is deliberately not enabled: a counter read by
+nothing would be a dependency with no consumer, and this operation is
+where an operator already asks a running daemon anything. Each counts
+what a *serving* daemon has answered, so zero means nothing has been
+served rather than nothing has gone wrong -- a daemon started with no
+DNS interface reports zero for all four and is working exactly as asked.
+
+`dns_cross_network_answers` is `cross_network_answers` on the names'
+axis: answers the DNS front-end refused for having come from the wrong
+network. It is the same alarm shape and the same instruction -- if it is
+ever non-zero, treat it as a defect in teneral rather than as a
+misconfiguration -- and the cost of the failure it watches for is higher.
+A wrong address is noticed in minutes because it does not work; a name
+that resolves to somebody else's host is a working connection to the
+wrong machine.
 
 `max_live_views` is the bound this daemon enforces on the views it opened. A view
 is a read transaction on a thread of its own for as long as it is held, so the
@@ -857,15 +974,13 @@ an argument is visible to every user on the machine in the process table.
 
 ## What is not here
 
-- **Operations on zones, static records and upstream resolvers**, and
-  **projected records and content blobs** altogether. The store holds the
-  first three and a watch carries their events, so what is missing is the
-  operations that configure them, and they arrive with the front-end that
-  answers from them. A projected record is a view of a binding or a lease
-  that nobody writes, so it will never have a write operation at all. The
-  store does not hold content blobs; reading one will be a capability of its
-  own, because a blob holds credentials, and because capabilities are rows of
-  text rather than a schema, adding one is an insert and not a migration.
+- **Projected records and content blobs.** A projected record is a view
+  of a binding or a lease that nobody writes, so it will never have a
+  write operation at all, and it has no resource kind either: its event
+  is the event of the row it derives from. The store does not hold
+  content blobs; reading one will be a capability of its own, because a
+  blob holds credentials, and because capabilities are rows of text
+  rather than a schema, adding one is an insert and not a migration.
 - **Mapping an authenticated human to a scope.** Tokens, their scopes and who may
   mint one are here. Which networks an identity arriving from an authenticating
   proxy may touch is not decided yet.

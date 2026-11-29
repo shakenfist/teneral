@@ -35,10 +35,14 @@
 # therefore load-bearing; if it is renamed this script reports that it
 # found no operations there, rather than passing.
 #
-# Re-runnable, and run by hand rather than from pre-commit, like
-# `check-store-trait.sh`: it parses a schema and a page with awk, which
+# Re-runnable, and run from pre-commit -- and so from CI, which runs
+# `pre-commit run --all-files` -- gated on the two files it reads, like
+# `check-store-trait.sh`. It parses a schema and a page with awk, which
 # is adequate for these two files and is not a thing to put in front of
-# every commit in the repository.
+# every commit in the repository; the gate is what keeps it off the
+# commits that touch neither. The two paths are positional arguments
+# and in a fixed order, so the hook passes it no filenames: handed a
+# staged page alone, it would read that page as the schema.
 #
 # Usage: scripts/check-api-docs.sh [path/to/teneral.v1.proto [path/to/control-api.md]]
 

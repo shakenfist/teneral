@@ -76,10 +76,10 @@ reruns the script when the schema changes, so editing the schema and
 running `make build` or `make test` is all that regenerates it; a
 second copy in the tree would be a copy that can disagree with the
 first. After changing the Dockerfile, `make image` rebuilds the
-image. To check that the reference page still lists every operation
-in the schema, and no others, run `scripts/check-api-docs.sh`; like
-`scripts/check-store-trait.sh` it is run by hand rather than from
-pre-commit.
+image. That the reference page lists every operation in the schema,
+and no others, is checked by `scripts/check-api-docs.sh`, which is a
+hook gated on the schema and the page; it can be run by hand over
+copies of either, which is how its own failure is checked.
 
 `unwrap_used` is `deny` in `[workspace.lints.clippy]`, and every
 crate inherits it with `[lints] workspace = true`. A root
@@ -119,6 +119,8 @@ The hooks today:
 | `rust-check` | The workspace, when a `.rs` file changed: `cargo fmt --all --check`, then `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `cargo-deny` | `Cargo.toml`, `Cargo.lock` and `deny.toml`, for licences, bans and sources -- so a change to the policy is checked by the policy. |
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
+| `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
+| `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -145,18 +147,25 @@ gap in it. A line that aligns something inside a literal on purpose
 and trips the check anyway says `aligned-on-purpose` in a comment on
 the same line.
 
-One check is run by hand rather than hooked.
-`scripts/check-store-trait.sh` reads the binding store's traits and
-asserts the two things about their shape that fail silently when they
-are broken: that every method names the network it applies to unless
-the trait's own doc comment enumerates it as store-global, and that
-every mutating method returns the position it was assigned rather than
-nothing. It reads the enumerated exceptions out of the doc comment
-itself, so the list a reader sees and the list the script trusts
-cannot drift apart, and it reports an enumerated name that is no
-longer a method there. It parses Rust with `awk`, which is adequate
-for a trait of declarations and is not a thing to put in front of
-every commit in the repository; run it when the traits change.
+`store-trait` reads the binding store's traits and asserts the two
+things about their shape that fail silently when they are broken: that
+every method names the network it applies to unless the trait's own doc
+comment enumerates it as store-global, and that every mutating method
+returns the position it was assigned rather than nothing. It reads the
+enumerated exceptions out of the doc comment itself, so the list a
+reader sees and the list the script trusts cannot drift apart, and it
+reports an enumerated name that is no longer a method there.
+
+`store-trait` and `api-docs` are the two hooks that parse a file with
+`awk` rather than with the tool that owns it, which is adequate for a
+trait of declarations and for one table on one page and is not a thing
+to put in front of every commit: both are gated on exactly the files
+they read, so a commit that touches neither does not start them. Both
+take their paths as positional arguments in a fixed order, so neither
+is handed the staged file list -- `api-docs` given a page alone would
+read that page as the schema. That is also how each one's own failure
+is checked: point it at a copy with a method's network parameter or a
+table's row removed, and it reports that one name.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a

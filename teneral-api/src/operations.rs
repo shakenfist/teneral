@@ -44,7 +44,7 @@ use std::net::Ipv4Addr;
 
 use teneral_store::{
     BindingStore, Capability as StoreCapability, ClientIdentity, Cursor as StoreCursor,
-    Error as StoreError, ReadHandle, Selector as StoreSelector, TokenId, TokenStore,
+    Error as StoreError, ReadHandle, RecordData, Selector as StoreSelector, TokenId, TokenStore,
 };
 
 use crate::PROTOCOL_VERSION;
@@ -68,6 +68,12 @@ const RANGE: &str = "address range";
 const BINDING: &str = "binding";
 /// What a refusal calls a lease.
 const LEASE: &str = "lease";
+/// What a refusal calls a zone.
+const ZONE: &str = "zone";
+/// What a refusal calls a record an operator wrote.
+const STATIC_RECORD: &str = "static record";
+/// What a refusal calls somewhere a network forwards to.
+const UPSTREAM_RESOLVER: &str = "upstream resolver";
 
 /// What a handler produces: the answers to write, or the one refusal
 /// to write instead of them.
@@ -169,6 +175,30 @@ async fn dispatch(context: &Context<'_>, request: &request::Kind) -> Answered {
         request::Kind::GetLease(request) => get_lease(context, request).await,
         request::Kind::LeasesHeldBy(request) => leases_held_by(context, request).await,
         request::Kind::RevokeLease(request) => revoke_lease(context, request).await,
+
+        request::Kind::ListZones(request) => list_zones(context, request).await,
+        request::Kind::GetZone(request) => get_zone(context, request).await,
+        request::Kind::CreateZone(request) => create_zone(context, request).await,
+        request::Kind::UpdateZone(request) => update_zone(context, request).await,
+        request::Kind::DeleteZone(request) => delete_zone(context, request).await,
+
+        request::Kind::ListStaticRecords(request) => list_static_records(context, request).await,
+        request::Kind::GetStaticRecord(request) => get_static_record(context, request).await,
+        request::Kind::CreateStaticRecord(request) => create_static_record(context, request).await,
+        request::Kind::DeleteStaticRecord(request) => delete_static_record(context, request).await,
+
+        request::Kind::ListUpstreamResolvers(request) => {
+            list_upstream_resolvers(context, request).await
+        }
+        request::Kind::GetUpstreamResolver(request) => {
+            get_upstream_resolver(context, request).await
+        }
+        request::Kind::CreateUpstreamResolver(request) => {
+            create_upstream_resolver(context, request).await
+        }
+        request::Kind::DeleteUpstreamResolver(request) => {
+            delete_upstream_resolver(context, request).await
+        }
 
         request::Kind::Digest(request) => digest(context, request).await,
         request::Kind::Explain(request) => explain(context, request).await,
@@ -833,6 +863,301 @@ async fn revoke_lease(context: &Context<'_>, request: &proto::RevokeLeaseRequest
 }
 
 // ---------------------------------------------------------------------
+// The names a network publishes.
+//
+// Three resources and no fourth. A forward or reverse record for a
+// client is a projection of its binding or its lease, computed when a
+// query asks for it, so there is nothing here that writes one: a query
+// that could write would let an unauthenticated byte on the wire
+// change what another client is told, and an operation that could
+// write would let an operator state a fact about a client that the
+// client's own binding is the source of. A consumer that wants to know
+// when such a name changes watches bindings and leases, which is where
+// the change happens.
+// ---------------------------------------------------------------------
+
+/// Every zone a network publishes.
+async fn list_zones(context: &Context<'_>, request: &proto::ListZonesRequest) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let zones = view.zones(&request.network).await.map_err(refuse)?;
+    let answers = zones
+        .iter()
+        .map(|zone| {
+            answered(
+                &position,
+                Some(&request.network),
+                response::Answer::Resource(resource::of_zone(zone)),
+            )
+        })
+        .collect();
+
+    Ok(ended(answers, &position, Some(&request.network)))
+}
+
+/// One zone, by the suffix that is its identity inside its network.
+async fn get_zone(context: &Context<'_>, request: &proto::GetZoneRequest) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let found = view
+        .zone(&request.network, &request.suffix)
+        .await
+        .map_err(refuse)?;
+
+    match found {
+        Some(zone) => Ok(vec![answered(
+            &position,
+            Some(&request.network),
+            response::Answer::Resource(resource::of_zone(&zone)),
+        )]),
+        None => Err(missing(ZONE, &request.suffix)),
+    }
+}
+
+/// Make a network authoritative for a suffix.
+async fn create_zone(context: &Context<'_>, request: &proto::CreateZoneRequest) -> Answered {
+    let position = context
+        .store
+        .create_zone(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.suffix,
+            request.ttl_seconds,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Change how long a zone's records may be cached, the zone still
+/// being where the caller read it.
+async fn update_zone(context: &Context<'_>, request: &proto::UpdateZoneRequest) -> Answered {
+    let expected = expected(request.expected.as_ref(), ZONE)?;
+    let position = context
+        .store
+        .update_zone(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.suffix,
+            &expected,
+            request.ttl_seconds,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Stop a network being authoritative for a suffix.
+async fn delete_zone(context: &Context<'_>, request: &proto::DeleteZoneRequest) -> Answered {
+    let expected = expected(request.expected.as_ref(), ZONE)?;
+    let position = context
+        .store
+        .delete_zone(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.suffix,
+            &expected,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Every record an operator wrote into a network's zones.
+async fn list_static_records(
+    context: &Context<'_>,
+    request: &proto::ListStaticRecordsRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let records = view
+        .static_records(&request.network)
+        .await
+        .map_err(refuse)?;
+    let answers = records
+        .iter()
+        .map(|record| {
+            answered(
+                &position,
+                Some(&request.network),
+                response::Answer::Resource(resource::of_static_record(record)),
+            )
+        })
+        .collect();
+
+    Ok(ended(answers, &position, Some(&request.network)))
+}
+
+/// One record, by the whole of its identity.
+///
+/// The type and the data are part of the asking because they are part
+/// of the record: one name legitimately holds several, so a request
+/// naming only the name would be naming a set.
+async fn get_static_record(
+    context: &Context<'_>,
+    request: &proto::GetStaticRecordRequest,
+) -> Answered {
+    let data = record_data(request.r#type, &request.rdata)?;
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let found = view
+        .static_record(&request.network, &request.name, &data)
+        .await
+        .map_err(refuse)?;
+
+    match found {
+        Some(record) => Ok(vec![answered(
+            &position,
+            Some(&request.network),
+            response::Answer::Resource(resource::of_static_record(&record)),
+        )]),
+        None => Err(missing(STATIC_RECORD, &record_id(&request.name, &data))),
+    }
+}
+
+/// Write a record into whichever of a network's zones its name falls
+/// inside.
+async fn create_static_record(
+    context: &Context<'_>,
+    request: &proto::CreateStaticRecordRequest,
+) -> Answered {
+    let data = record_data(request.r#type, &request.rdata)?;
+    let position = context
+        .store
+        .create_static_record(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.name,
+            &data,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Remove one record, which must still be where the caller read it.
+async fn delete_static_record(
+    context: &Context<'_>,
+    request: &proto::DeleteStaticRecordRequest,
+) -> Answered {
+    let data = record_data(request.r#type, &request.rdata)?;
+    let expected = expected(request.expected.as_ref(), STATIC_RECORD)?;
+    let position = context
+        .store
+        .delete_static_record(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.name,
+            &data,
+            &expected,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Every resolver a network forwards to.
+async fn list_upstream_resolvers(
+    context: &Context<'_>,
+    request: &proto::ListUpstreamResolversRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let resolvers = view
+        .upstream_resolvers(&request.network)
+        .await
+        .map_err(refuse)?;
+    let answers = resolvers
+        .iter()
+        .map(|resolver| {
+            answered(
+                &position,
+                Some(&request.network),
+                response::Answer::Resource(resource::of_upstream_resolver(resolver)),
+            )
+        })
+        .collect();
+
+    Ok(ended(answers, &position, Some(&request.network)))
+}
+
+/// One resolver, by the address that is its identity inside its
+/// network.
+async fn get_upstream_resolver(
+    context: &Context<'_>,
+    request: &proto::GetUpstreamResolverRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let found = view
+        .upstream_resolver(&request.network, address(request.address))
+        .await
+        .map_err(refuse)?;
+
+    match found {
+        Some(resolver) => Ok(vec![answered(
+            &position,
+            Some(&request.network),
+            response::Answer::Resource(resource::of_upstream_resolver(&resolver)),
+        )]),
+        None => Err(missing(
+            UPSTREAM_RESOLVER,
+            &address(request.address).to_string(),
+        )),
+    }
+}
+
+/// Have a network forward what it is not authoritative for to a
+/// resolver.
+async fn create_upstream_resolver(
+    context: &Context<'_>,
+    request: &proto::CreateUpstreamResolverRequest,
+) -> Answered {
+    let position = context
+        .store
+        .create_upstream_resolver(
+            &context.caller.as_actor(),
+            &request.network,
+            address(request.address),
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Stop a network forwarding to a resolver.
+async fn delete_upstream_resolver(
+    context: &Context<'_>,
+    request: &proto::DeleteUpstreamResolverRequest,
+) -> Answered {
+    let expected = expected(request.expected.as_ref(), UPSTREAM_RESOLVER)?;
+    let position = context
+        .store
+        .delete_upstream_resolver(
+            &context.caller.as_actor(),
+            &request.network,
+            address(request.address),
+            &expected,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+// ---------------------------------------------------------------------
 // The diagnostics.
 // ---------------------------------------------------------------------
 
@@ -910,6 +1235,18 @@ async fn diagnostics(context: &Context<'_>) -> Answered {
             live_views: counted(context.store.live_views()),
             max_live_views: counted(context.views.bound()),
             cross_network_answers: context.store.cross_network_answers(),
+
+            // The DNS counters, which count what a serving daemon has
+            // answered. Nothing moves them yet: there is no DNS
+            // front-end to answer a query, so zero here means nothing
+            // has been served rather than nothing has gone wrong. The
+            // fields are on the wire ahead of the front-end on
+            // purpose, because the alarm they carry is the reason the
+            // library's own metrics feature is not in this tree.
+            dns_queries_answered_authoritatively: 0,
+            dns_queries_forwarded: 0,
+            dns_queries_refused: 0,
+            dns_cross_network_answers: 0,
         }),
     )])
 }
@@ -1224,6 +1561,46 @@ fn refuse(error: StoreError) -> Refused {
 /// An interface's identity, as the store renders it.
 fn attachment_id(namespace: &str, ifname: &str) -> String {
     format!("{namespace}/{ifname}")
+}
+
+/// A static record's identity, as the store renders it: the name, the
+/// type and the data, the network being named separately by both.
+///
+/// Rendered here as well as in the store for the reason
+/// [`attachment_id`] is: the store's own renderer is private to it,
+/// and a refusal this layer builds should read the same as the one a
+/// write is refused with. The three parts need no separator to be
+/// refused, a name holding only letters, digits, hyphens and dots.
+fn record_id(name: &str, data: &RecordData) -> String {
+    format!("{name}/{}/{}", data.record_type().as_str(), data.rdata())
+}
+
+/// The record a request's type and data describe, or a refusal saying
+/// what was wrong with them.
+///
+/// Through an exhaustive match on the type, so that a type this build
+/// serves and cannot read the data of does not compile. A type nobody
+/// set and one this build does not know are the same refusal: a record
+/// stored under a guessed type would be an answer an operator
+/// configured and no query would ever reach.
+fn record_data(value: i32, rdata: &str) -> Result<RecordData, Refused> {
+    let record_type = proto::RecordType::try_from(value)
+        .ok()
+        .and_then(proto::record_type_from_wire);
+
+    let Some(record_type) = record_type else {
+        return Err(invalid(
+            "that record names a type this daemon does not serve, and a record type is not a \
+             thing to guess at",
+        ));
+    };
+
+    proto::record_data_from_wire(record_type, rdata).ok_or_else(|| {
+        invalid(&format!(
+            "{rdata:?} is not the data a record of the type {} carries",
+            record_type.as_str()
+        ))
+    })
 }
 
 /// What a refusal calls a client that presented these attributes.

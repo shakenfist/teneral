@@ -20,8 +20,8 @@ use std::net::Ipv4Addr;
 
 use teneral_store::{
     Capability as StoreCapability, Cursor as StoreCursor, EventKind as StoreEventKind,
-    RecordType as StoreRecordType, Selector as StoreSelector, SelectorKind as StoreSelectorKind,
-    Token as StoreToken, TokenScope,
+    RecordData as StoreRecordData, RecordType as StoreRecordType, Selector as StoreSelector,
+    SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
 };
 
 /// The store's position, as the wire carries it.
@@ -194,6 +194,21 @@ pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
     match value {
         RecordType::A => Some(StoreRecordType::A),
         RecordType::Unspecified => None,
+    }
+}
+
+/// The record a type and a presentation-form payload describe, or
+/// `None` for a payload that type cannot carry.
+///
+/// The one place a record arrives from the wire as two fields and
+/// leaves as one value, which is what makes a type and a payload that
+/// disagree unrepresentable rather than merely refused: the store
+/// holds `RecordData`, so there is no way to write a record whose data
+/// is not of its type. Exhaustive on the type, so a type this build
+/// comes to serve and has no reading for does not compile.
+pub fn record_data_from_wire(kind: StoreRecordType, rdata: &str) -> Option<StoreRecordData> {
+    match kind {
+        StoreRecordType::A => rdata.parse().ok().map(StoreRecordData::A),
     }
 }
 

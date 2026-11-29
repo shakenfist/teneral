@@ -102,14 +102,17 @@ interchangeable clients of the same API, and the API is the only
 way into the store. It exists, as the `teneral-api` crate: a
 protobuf schema, a server over any binding store, and the client a
 consumer links, speaking length-delimited messages over one Unix
-socket. It serves the five resources it has operations for, the
-three ways a consumer learns an address, the watch primitive with
-its snapshot, resume and named resyncs, the diagnostics, and the
-operator's own operations -- tokens and minting an epoch. Its watch
-also delivers the zones, records and resolvers the store has since
-acquired, which have no operations of their own yet. It does not
-serve content blobs, which the store does not hold, and it listens
-on no TCP port. The `teneral` binary is a thin daemon around it. See [docs/control-api.md](docs/control-api.md).
+socket. It serves the eight resources the store holds -- the five it
+began with and the zones, records and resolvers that are the names a
+network publishes -- the three ways a consumer learns an address, the
+watch primitive with its snapshot, resume and named resyncs, the
+diagnostics, and the operator's own operations -- tokens and minting
+an epoch. It does not serve content blobs, which the store does not
+hold, nor the forward and reverse records a binding or a lease
+projects, which are computed per query and so have nothing to write
+and no event of their own. It listens on no TCP port. The `teneral`
+binary is a thin daemon around it.
+See [docs/control-api.md](docs/control-api.md).
 
 No front-end serves a browser from this repository. This repository
 is teneral's core libraries; the home IPAM is a separate product in

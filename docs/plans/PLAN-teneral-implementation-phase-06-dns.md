@@ -357,9 +357,12 @@ or the lease it derives from -- that is what being a projection
 means -- so a kind of its own would be a subscription a consumer
 could ask for and never receive anything on, which is worse than
 not offering it. Step 6b took the three kinds the store actually
-holds and left 9 onward reserved for projected records and content
-blobs; `docs/control-api.md` says plainly that a projected record
-will never have a write operation at all. A consumer that wants to
+holds and left 9 onward reserved -- for content blobs, and for
+nothing else: a reservation for a projected record would contradict
+the "never" above, which is the contradiction step 6d found in this
+very paragraph's first draft and corrected in the schema.
+`docs/control-api.md` says plainly that a projected record will
+never have a write operation at all. A consumer that wants to
 know when a name changes watches bindings and leases, which is
 where the change happens.
 
@@ -1309,3 +1312,55 @@ while keeping a stale name produces an answer that is quietly wrong
 -- and this project is organised around the second being worse than
 the first. Both measured clients carry the option on renewal, which
 is why the renewal case can compare it at all.
+
+**2026-11-29, AEDT. Step 6d: the names are configurable over the
+wire, and two gates that were running on nothing now run on every
+commit.** Thirteen operations -- create, delete, list and get for
+each of the three resources, plus update for a zone's TTL, since
+every other column of a record and a resolver is in its key. All
+thirteen are network-scoped, so the scope check runs before the
+operation does. 420 tests pass, up from 416.
+
+Two things in this step are better than what was asked for. The
+projected-record refusal is not one test but a classification: an
+exhaustive `against_a_published_name` over all forty-seven
+operations, with no default arm, so an operation that wrote a
+projection would have to be classified as doing so before it would
+compile. That turns decision 3 from a rule a reviewer has to
+remember into one the compiler enforces. And the capability refusals
+are built from credentials holding everything *except* the one
+capability under test, then followed by a successful call on the
+same connection -- so a refusal cannot pass by being a dead socket,
+which is the way that kind of test usually rots.
+
+`scripts/check-store-trait.sh` and `scripts/check-api-docs.sh` are
+now `pre-commit` hooks, each with a `files:` pattern narrow enough
+that it does not run on every commit, which makes them CI-enforced
+because `ci.yml` runs `pre-commit run --all-files`. This session
+checked that they fire rather than that they pass: deleting the
+`create_zone` row from `docs/control-api.md` made `pre-commit run
+api-docs` exit 1 naming the operation, and the page was restored
+from a copy taken first. Finding them unwired was the survey's
+twelfth finding and this closes it; `docs/development.md` had two
+passages saying both scripts are run by hand, which are corrected
+here.
+
+The step found a contradiction in this plan's own decision 3, in the
+paragraph this session had written while reviewing step 6b, and was
+right to. The decision says a projected record will *never* have a
+resource kind; the sentence describing what 6b did said 9 onward was
+reserved "for projected records and content blobs", which reserves a
+number for the thing that will never need one. The schema's comments
+are narrowed to content blobs and the plan's sentence is corrected
+to match, rather than the other way round: the normative claim is
+the decision, not the description of what a previous step happened
+to write.
+
+`Diagnostics` takes fields 16 to 19 for the DNS counters, with 20 to
+27 newly held for the other front-ends. Nothing populates them yet,
+and each carries a comment saying it counts what a serving daemon
+has answered -- so zero means nothing has been served rather than
+nothing has gone wrong, which is the one way these differ from
+`cross_network_answers`, whose zero is the alarm. `ARCHITECTURE.md`
+is corrected again for the same reason as in 6b; its claim about
+listening on no TCP port is the one sentence left for 6g.

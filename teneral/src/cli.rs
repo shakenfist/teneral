@@ -344,6 +344,99 @@ pub enum ClientCommand {
         position: ExpectedArgs,
     },
 
+    /// Make a network authoritative for a suffix, publishing the
+    /// records inside it with one TTL.
+    CreateZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The suffix, without a trailing dot. The same suffix in
+        /// another network is a different zone and the ordinary case.
+        suffix: String,
+        /// How long a resolver may cache a record this zone publishes,
+        /// in seconds. Zero is a TTL and not an unset value: it is the
+        /// honest answer for a record that may stop being true between
+        /// one query and the next.
+        #[arg(value_name = "SECONDS")]
+        ttl_seconds: i64,
+    },
+
+    /// Change how long a zone's records may be cached. It is the only
+    /// part of a zone that is not its identity, so it is the only
+    /// update any of these three resources has.
+    UpdateZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        suffix: String,
+        #[arg(value_name = "SECONDS")]
+        ttl_seconds: i64,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Stop a network being authoritative for a suffix. A zone with
+    /// records still inside it is refused rather than emptied, and the
+    /// refusal names one of them.
+    DeleteZone {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        suffix: String,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Write a name into whichever of a network's zones it falls
+    /// inside. A name inside none of them is refused, because a record
+    /// no query could reach is an answer that is silently never given.
+    CreateStaticRecord {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The whole owner name, not a label relative to a zone.
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+    },
+
+    /// Remove one record. The whole of its identity is named because
+    /// the whole of a record is its identity: one name legitimately
+    /// holds several, and "the record for this name" would be several.
+    DeleteStaticRecord {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Have a network forward the queries it is not authoritative for
+    /// to a resolver. A network with none of these forwards nowhere,
+    /// which is the whole of the switch.
+    CreateUpstreamResolver {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The resolver's address. It is reached on the protocol's own
+        /// port; there is nothing here that says otherwise.
+        address: String,
+    },
+
+    /// Stop a network forwarding to a resolver. Removing the last one
+    /// is how a network stops forwarding at all.
+    DeleteUpstreamResolver {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        address: String,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
     /// Take a lease away from the client holding it. It is the only
     /// write to a lease there is: a lease is made by the daemon
     /// answering a client, so one cannot be invented here.
@@ -458,6 +551,24 @@ pub struct HostnameArgs {
     pub hostname: Option<String>,
 }
 
+/// What a record says, which is the rest of its identity beside its
+/// name.
+///
+/// The two travel together on every command that names a record,
+/// because a type without its data names a set of records rather than
+/// one: a name legitimately holds several.
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    /// The record's type. `a`, which is the only one a zone publishes.
+    #[arg(value_name = "TYPE")]
+    pub record_type: String,
+
+    /// The record's data in the form it is written: for an address
+    /// record, the dotted quad.
+    #[arg(value_name = "RDATA")]
+    pub rdata: String,
+}
+
 /// The collections `list` reads.
 ///
 /// Each is a sequence of answers ended by a marker rather than one
@@ -477,6 +588,13 @@ pub enum Collection {
     /// Every lease in a network, the expired ones included; each says
     /// whether it had expired when it was read.
     Leases { network: String },
+    /// Every zone a network publishes, most specific first.
+    Zones { network: String },
+    /// Every record an operator wrote into a network's zones.
+    StaticRecords { network: String },
+    /// Every resolver a network forwards to. None of them is the
+    /// configuration that does not forward.
+    UpstreamResolvers { network: String },
     /// Every token whose scope lies inside the caller's. Never carries
     /// a secret.
     Tokens,
@@ -549,6 +667,17 @@ pub enum Resource {
     },
     /// The lease on an address.
     Lease { network: String, address: String },
+    /// A zone, by the suffix that is its identity in its network.
+    Zone { network: String, suffix: String },
+    /// One record an operator wrote, by the whole of its identity.
+    StaticRecord {
+        network: String,
+        name: String,
+        #[command(flatten)]
+        record: RecordArgs,
+    },
+    /// One resolver a network forwards to.
+    UpstreamResolver { network: String, address: String },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

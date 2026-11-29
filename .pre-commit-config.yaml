@@ -46,6 +46,36 @@ repos:
         language: script
         files: \.rs$
 
+      # The shape of the store's two traits: every method names the
+      # network it applies to unless the trait's own documentation
+      # enumerates it as store-global, and every mutating method
+      # returns the position it was assigned. Both rules are broken by
+      # adding a method rather than by changing one, and both fail
+      # silently -- a method that lets the implementation scope by
+      # network passes every single-network test ever written. Pure
+      # text, so it needs no container, and gated on the one file it
+      # reads plus itself.
+      - id: store-trait
+        name: the store's traits name their network and return a position
+        entry: ./scripts/check-store-trait.sh
+        language: script
+        pass_filenames: false
+        files: ^(teneral-store/src/store\.rs|scripts/check-store-trait\.sh)$
+
+      # The schema and the reference page agreeing about which
+      # operations exist, in both directions: an operation the page
+      # does not enumerate is one whose reader will conclude it is not
+      # there, and an operation only the page has tells a consumer to
+      # send a request the daemon refuses as unknown. Gated on the two
+      # files it reads plus itself; it takes them as positional
+      # arguments, so it must not be handed the staged file list.
+      - id: api-docs
+        name: every API operation is documented and every documented one exists
+        entry: ./scripts/check-api-docs.sh
+        language: script
+        pass_filenames: false
+        files: ^(teneral-api/proto/teneral\.v1\.proto|docs/control-api\.md|scripts/check-api-docs\.sh)$
+
   # GitHub Actions workflow linter. The config declares the self-hosted
   # runner labels these workflows use, so a label that does not exist
   # on the fleet fails here rather than leaving a job queued for a
