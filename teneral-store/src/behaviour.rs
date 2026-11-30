@@ -21,7 +21,10 @@ use crate::cursor::Cursor;
 use crate::error::Error;
 use crate::history::{Event, EventKind, History, Retention};
 use crate::identity::Epoch;
-use crate::model::{Binding, Lease, NameAnswer, NameOrigin, RecordData, RecordType, StaticRecord};
+use crate::model::{
+    Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionValue, Lease, NameAnswer,
+    NameOrigin, RecordData, RecordType, StaticRecord,
+};
 use crate::selector::{ClientIdentity, Selector, SelectorKind};
 use crate::store::BindingStore;
 use crate::test_support::{
@@ -3283,6 +3286,17 @@ async fn a_snapshots_events_say_what_the_live_events_said() {
     fixture
         .store
         .create_upstream_resolver(&OPERATOR, ALPHA, Ipv4Addr::new(192, 168, 1, 1))
+        .await
+        .unwrap();
+    fixture
+        .store
+        .set_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            "192.168.1.8",
+            None,
+        )
         .await
         .unwrap();
 
@@ -7194,4 +7208,730 @@ async fn the_reverse_read_of_a_reservation_uses_the_index_and_not_a_table_walk()
         plan.contains("binding_by_address"),
         "the reverse read of a binding is planned as {plan}"
     );
+}
+
+// ---------------------------------------------------------------------
+// The option values a network answers with.
+//
+// Every test here configures the same code in both of the fixture's
+// networks with different values, which is the shape this store's
+// central property needs: two networks legitimately advertise
+// different routers and different resolvers over the same addresses,
+// and one network's option value reaching the other's client is a host
+// sending its traffic to somebody else's gateway.
+//
+// A value arrives as the text an operator wrote and is parsed here,
+// according to its code, so most of these tests are about what is
+// refused. That is deliberate and it is the whole of what this table
+// buys: the function that writes an answer's bytes is infallible, so
+// everything it could not have written has to be refused where an
+// operator is standing.
+// ---------------------------------------------------------------------
+
+/// The resolvers the first network advertises -- neither of them its
+/// own address, which is the configuration the derived answer cannot
+/// express.
+const ALPHA_RESOLVERS: &str = "192.168.1.8,192.168.1.9";
+/// The one the second network advertises, so that a value read out of
+/// the wrong network is a failed comparison rather than a thing a
+/// reader has to notice.
+const BETA_RESOLVERS: &str = "192.168.2.8";
+
+/// The search list the home LAN really carries, with both names
+/// written out.
+const SEARCH_LIST: &str = "home.stillhq.com,stillhq.com";
+
+/// The default route the home LAN really carries: a prefix of zero,
+/// which contributes no destination octets at all.
+const DEFAULT_ROUTE: &str = "0,0.0.0.0,192.168.1.3";
+
+/// Configure a code and read back what the network now holds for it.
+async fn set_option(
+    fixture: &TwoNetworks,
+    network: &str,
+    code: DhcpOptionCode,
+    value: &str,
+) -> DhcpOption {
+    fixture
+        .store
+        .set_dhcp_option(&OPERATOR, network, code, value, None)
+        .await
+        .unwrap_or_else(|error| panic!("the option {code} in {network}: {error}"));
+
+    held_option(fixture, network, code)
+        .await
+        .expect("the value that was just configured")
+}
+
+/// What a network holds for one code, read through the collection,
+/// which is the only read this resource has.
+async fn held_option(
+    fixture: &TwoNetworks,
+    network: &str,
+    code: DhcpOptionCode,
+) -> Option<DhcpOption> {
+    let view = fixture.store.read().await.unwrap();
+
+    view.dhcp_options(network)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|option| option.code == code)
+}
+
+#[tokio::test]
+async fn two_networks_answer_the_same_code_with_their_own_value() {
+    let fixture = TwoNetworks::new("options-two-networks").await;
+
+    // A network with nothing configured answers every code as the
+    // front-end derives it, and the absence of these rows is the whole
+    // of that configuration rather than a flag beside it.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.dhcp_options(network).await.unwrap().is_empty());
+    }
+    drop(view);
+
+    let configured = [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)];
+    for (network, value) in configured {
+        let option = set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await;
+
+        assert_eq!(option.network, network);
+        assert_eq!(option.code, DhcpOptionCode::DomainNameServer);
+        assert_eq!(option.value.rendered(), value);
+        assert_eq!(option.written_by, OPERATOR.as_recorded());
+    }
+
+    // And each network reads back its own and only its own, which is
+    // what one network's value reaching the other's client would look
+    // like here.
+    let view = fixture.store.read().await.unwrap();
+    for (network, value) in configured {
+        let held = view.dhcp_options(network).await.unwrap();
+
+        assert_eq!(held.len(), 1, "one configured code in {network}");
+        assert_eq!(held[0].value.rendered(), value, "in {network}");
+        assert_eq!(
+            held[0].value,
+            DhcpOptionValue::Addresses(
+                value
+                    .split(',')
+                    .map(|address| address.parse().unwrap())
+                    .collect()
+            ),
+            "in {network}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_configured_code_is_changed_rather_than_configured_twice() {
+    let fixture = TwoNetworks::new("options-change").await;
+
+    for (network, value) in [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)] {
+        let first = set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await;
+
+        // A second write with no position is a conflict naming the
+        // value that is already there, rather than an overwrite: a
+        // caller that had not read the network is told rather than
+        // silently replacing somebody else's answer.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.1",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, Error::Conflict { kind, id, held_by }
+                     if *kind == "DHCP option" && id == "6" && held_by.contains(value)),
+            "{refusal:?}"
+        );
+
+        // From the position it was read at, the value changes -- and
+        // the code keeps answering throughout, which a removal and a
+        // write would not.
+        fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.1",
+                Some(&first.cursor),
+            )
+            .await
+            .expect("a change from the position it was read at");
+
+        let changed = held_option(&fixture, network, DhcpOptionCode::DomainNameServer)
+            .await
+            .expect("the value after the change");
+        assert_eq!(changed.value.rendered(), "10.0.0.1");
+        assert_ne!(changed.cursor, first.cursor);
+
+        // And the stale position is refused, which is the whole reason
+        // the position is a parameter.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.2",
+                Some(&first.cursor),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refusal, Error::Changed { .. }), "{refusal:?}");
+
+        // A position for a code with no value is not found rather than
+        // written: the caller read something this network does not
+        // have.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::Router,
+                "10.0.0.3",
+                Some(&changed.cursor),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, Error::NotFound { kind, .. } if *kind == "DHCP option"),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_a_value_leaves_the_code_to_the_front_end_in_one_network_only() {
+    let fixture = TwoNetworks::new("options-remove").await;
+
+    let mut held = Vec::new();
+    for (network, value) in [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)] {
+        held.push(set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await);
+    }
+
+    // Removed in one network, which leaves that code to whatever the
+    // front-end derives -- and leaves the other network's value
+    // exactly where it was.
+    let alpha = &held[0];
+    fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .expect("the removal of a configured value");
+
+    let view = fixture.store.read().await.unwrap();
+    assert!(view.dhcp_options(ALPHA).await.unwrap().is_empty());
+    assert_eq!(
+        view.dhcp_options(BETA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|option| option.value.rendered())
+            .collect::<Vec<String>>(),
+        vec![BETA_RESOLVERS.to_owned()]
+    );
+    drop(view);
+
+    // And the same removal again is not found rather than quietly
+    // doing nothing.
+    let refusal = fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::NotFound { kind, .. } if *kind == "DHCP option"),
+        "{refusal:?}"
+    );
+
+    // A removal of the other network's value from the position this
+    // one was read at is refused too, which is the position doing its
+    // work across networks rather than within one.
+    let refusal = fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            BETA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refusal, Error::Changed { .. }), "{refusal:?}");
+}
+
+#[tokio::test]
+async fn a_value_is_stored_in_one_rendering_however_it_was_written() {
+    let fixture = TwoNetworks::new("options-canonical").await;
+
+    // Each of these is written twice over, in a spelling a person
+    // would use and in the one the store keeps. The column's equality
+    // is what makes a value one configuration rather than two, so a
+    // value that went in with spaces, upper case or a trailing dot has
+    // to come back as the one rendering of itself.
+    let written = [
+        (
+            DhcpOptionCode::DomainNameServer,
+            " 192.168.1.8 ,  192.168.1.9 ",
+            "192.168.1.8,192.168.1.9",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            "Home.StillHQ.com., stillhq.com.",
+            SEARCH_LIST,
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "0, 0.0.0.0, 192.168.1.3 ; 24, 10.0.0.0, 192.168.1.4",
+            "0,0.0.0.0,192.168.1.3;24,10.0.0.0,192.168.1.4",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, typed, canonical) in written {
+            let option = set_option(&fixture, network, code, typed).await;
+
+            assert_eq!(option.value.rendered(), canonical, "{code} in {network}");
+        }
+    }
+
+    // And the canonical form of a value is itself, which is what
+    // "canonical" has to mean for the column's equality to be sound.
+    for network in [ALPHA, BETA] {
+        for (code, _, canonical) in written {
+            let held = held_option(&fixture, network, code)
+                .await
+                .expect("a configured value");
+
+            fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, code, canonical, Some(&held.cursor))
+                .await
+                .expect("the canonical form of a value it already holds");
+
+            assert_eq!(
+                held_option(&fixture, network, code)
+                    .await
+                    .expect("a configured value")
+                    .value
+                    .rendered(),
+                canonical,
+                "{code} in {network}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_code_refuses_a_value_it_could_not_encode() {
+    let fixture = TwoNetworks::new("options-refused").await;
+
+    // One refusal per code, because the parsing is per code and a
+    // table that took a value under one code and refused it under
+    // another would be a value configured and never written into an
+    // answer. Each refusal names the code and says what was wrong,
+    // which is what an operator reading it has to act on.
+    let refused = [
+        (DhcpOptionCode::Router, "192.168.1", "not an IPv4 address"),
+        (DhcpOptionCode::TimeServer, "", "empty"),
+        (
+            DhcpOptionCode::DomainNameServer,
+            "192.168.1.8,,192.168.1.9",
+            "empty entry",
+        ),
+        (DhcpOptionCode::NtpServer, "ntp.lan", "not an IPv4 address"),
+        (
+            DhcpOptionCode::NetbiosNameServer,
+            "192.168.1.8;192.168.1.9",
+            "not an IPv4 address",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            "home.stillhq.com,192.168.1.8/24",
+            "letters, digits",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "0.0.0.0/0,192.168.1.3",
+            "prefix length, a destination and a router",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, says) in refused {
+            let refusal = fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, code, value, None)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&refusal, Error::Invalid { what, .. } if *what == "DHCP option value"),
+                "{code} in {network}: {refusal:?}"
+            );
+
+            let message = refusal.to_string();
+            assert!(
+                message.contains(code.as_str()) && message.contains(says),
+                "{code} in {network} was refused as {message}"
+            );
+        }
+
+        // And nothing was written for any of them. A refused write
+        // emits no event either, the event and the row being one
+        // transaction, which the history assertion below is about.
+        let view = fixture.store.read().await.unwrap();
+        assert!(view.dhcp_options(network).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_bounds_of_an_option_value_are_refused_one_octet_past_what_fits() {
+    let fixture = TwoNetworks::new("options-bounds").await;
+
+    // Each of these is the largest value its shape can carry and the
+    // smallest one it cannot, so what is asserted is the boundary
+    // rather than that something somewhere is refused. The length is
+    // the option's value alone: the code and the length octet are not
+    // in it, and the length travels in one octet, so 255 is the last
+    // value the format can describe.
+    let sixty_three = (1..=63)
+        .map(|last| format!("10.0.0.{last}"))
+        .collect::<Vec<String>>()
+        .join(",");
+    let sixty_four = format!("{sixty_three},10.0.1.1");
+
+    // A label of sixty-three octets is the longest a name can hold,
+    // the two high bits of a length octet being reserved for the
+    // compression pointer.
+    let longest_label = "a".repeat(63);
+    let too_long_label = "a".repeat(64);
+
+    // A name of two hundred and fifty-five octets on the wire is the
+    // longest there is, and it is also the longest a search list can
+    // be, so the two bounds meet at one value here. Four labels, each
+    // costing its own length octet, so the text is four characters
+    // shorter than the octets it occupies: 63, 63, 62 and 62 make
+    // 250 characters and 255 octets.
+    let name_of = |labels: [usize; 4]| {
+        labels
+            .iter()
+            .map(|label| "a".repeat(*label))
+            .collect::<Vec<String>>()
+            .join(".")
+    };
+    let longest_name = name_of([63, 63, 62, 62]);
+    let over_long_name = name_of([63, 63, 63, 62]);
+
+    let accepted = [
+        (DhcpOptionCode::DomainNameServer, sixty_three.clone(), 252),
+        (DhcpOptionCode::DomainSearch, longest_label.clone(), 65),
+        (DhcpOptionCode::DomainSearch, longest_name.clone(), 255),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            DEFAULT_ROUTE.to_owned(),
+            5,
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "32,10.0.0.1,192.168.1.3".to_owned(),
+            9,
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, octets) in &accepted {
+            let held = held_option(&fixture, network, *code).await;
+            let expected = held.as_ref().map(|option| option.cursor.clone());
+
+            fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, *code, value, expected.as_ref())
+                .await
+                .unwrap_or_else(|error| panic!("{octets} octets under {code}: {error}"));
+
+            assert_eq!(
+                held_option(&fixture, network, *code)
+                    .await
+                    .expect("the value just configured")
+                    .value
+                    .encoded_len(),
+                *octets,
+                "{code} in {network}"
+            );
+        }
+    }
+
+    // And one octet past each of them, refused. The prefix length and
+    // the host bits are in the same list because they are the other
+    // two bounds the wire format imposes rather than this store's
+    // opinion: a prefix longer than the address has nothing to
+    // describe, and a destination's bits below its prefix have nowhere
+    // to travel.
+    let refused = [
+        (DhcpOptionCode::DomainNameServer, sixty_four, "256 octets"),
+        (
+            DhcpOptionCode::DomainSearch,
+            format!("{too_long_label}.lan"),
+            "cannot exceed 63",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            over_long_name,
+            "cannot exceed 255",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            format!("{longest_name},lan"),
+            "260 octets",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "33,10.0.0.0,192.168.1.3".to_owned(),
+            "longer than the 32 bits",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "24,10.0.0.1,192.168.1.3".to_owned(),
+            "bits set below its /24",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, says) in &refused {
+            let held = held_option(&fixture, network, *code).await;
+            let expected = held.as_ref().map(|option| option.cursor.clone());
+
+            let refusal = fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, *code, value, expected.as_ref())
+                .await
+                .unwrap_err();
+
+            let message = refusal.to_string();
+            assert!(
+                matches!(&refusal, Error::Invalid { what, .. } if *what == "DHCP option value")
+                    && message.contains(says),
+                "{code} in {network} was refused as {message}"
+            );
+
+            // And the value the network was already answering with is
+            // untouched, which is what makes a refused change safe to
+            // retry rather than a configuration half applied.
+            assert_eq!(
+                held_option(&fixture, network, *code)
+                    .await
+                    .map(|option| option.value.rendered()),
+                held.map(|option| option.value.rendered()),
+                "{code} in {network}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_octets_a_value_is_refused_at_are_the_octets_the_wire_format_writes() {
+    // The arithmetic the 255-octet refusal is made against, against
+    // the figures the specifications give, so that the number the
+    // store refuses at is checkable without an encoder. The encoder
+    // lands in a later commit and has to agree with this: it may write
+    // *fewer* octets than these for a search list, because a name may
+    // point at a suffix already written, and it may never write more.
+    //
+    // The home LAN's real values, which are the ones worth pinning:
+    // its two search domains and its default route.
+    let search = DhcpOptionValue::Names(vec![
+        "home.stillhq.com".to_owned(),
+        "stillhq.com".to_owned(),
+    ]);
+    // Eighteen octets for the first name -- a length octet and four
+    // for `home`, one and seven for `stillhq`, one and three for
+    // `com`, and the root's zero -- and thirteen for the second.
+    assert_eq!(search.encoded_len(), 31);
+
+    // Five for the default route: one prefix-length octet, no
+    // destination octets at all, and four of router. The reference
+    // implementation was measured writing exactly this, and a /0 that
+    // wrote four octets of zero would be the shape most likely to be
+    // got wrong.
+    let default_route = DhcpOptionValue::Routes(vec![ClasslessRoute {
+        prefix_length: 0,
+        destination: Ipv4Addr::UNSPECIFIED,
+        router: Ipv4Addr::new(192, 168, 1, 3),
+    }]);
+    assert_eq!(default_route.encoded_len(), 5);
+    assert_eq!(default_route.rendered(), DEFAULT_ROUTE);
+
+    // And a /25, whose significant octets round up to four, so that
+    // the rounding is asserted rather than assumed from the two cases
+    // either side of it.
+    let host_route = DhcpOptionValue::Routes(vec![ClasslessRoute {
+        prefix_length: 25,
+        destination: Ipv4Addr::new(10, 0, 0, 128),
+        router: Ipv4Addr::new(192, 168, 1, 4),
+    }]);
+    assert_eq!(host_route.encoded_len(), 9);
+
+    // Four octets per address, which is what every one of the five
+    // list-of-addresses codes says in the same words.
+    let resolvers = DhcpOptionValue::Addresses(vec![
+        Ipv4Addr::new(192, 168, 1, 8),
+        Ipv4Addr::new(192, 168, 1, 9),
+    ]);
+    assert_eq!(resolvers.encoded_len(), 8);
+    assert_eq!(resolvers.rendered(), ALPHA_RESOLVERS);
+}
+
+#[tokio::test]
+async fn the_table_takes_every_code_the_code_knows() {
+    let fixture = TwoNetworks::new("options-codes").await;
+
+    // The constrained column and the enum are two lists of the same
+    // thing, and this is what notices if they come apart. Written with
+    // the engine directly, because the point is the constraint rather
+    // than the interface: a code the code knows and the table refuses
+    // is a value an operator could configure through a build that then
+    // could not store it.
+    let connection = fixture.behind_the_store();
+    for code in DhcpOptionCode::ALL {
+        for network in [ALPHA, BETA] {
+            connection
+                .execute(
+                    "INSERT INTO dhcp_option
+                         (network, code, value, cursor_seq, written_by)
+                     VALUES (?1, ?2, '10.0.0.5', 0, 'peer:0')",
+                    rusqlite::params![network, code.number()],
+                )
+                .unwrap_or_else(|error| {
+                    panic!("the table refused the code {code} in {network}: {error}")
+                });
+        }
+    }
+
+    // And a code the code does not know is refused by the table, which
+    // is the other half: the list is a list and not a comment. 249 is
+    // the one worth naming -- Microsoft's spelling of the classless
+    // static routes, defined in the configuration this daemon replaces
+    // and never set in it.
+    let refusal = connection
+        .execute(
+            "INSERT INTO dhcp_option
+                 (network, code, value, cursor_seq, written_by)
+             VALUES (?1, 249, '0,0.0.0.0,192.168.1.3', 0, 'peer:0')",
+            rusqlite::params![ALPHA],
+        )
+        .unwrap_err();
+
+    match refusal {
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            assert_eq!(failure.code, ErrorCode::ConstraintViolation);
+        }
+        other => panic!("the database accepted a code nothing encodes: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_configured_value_is_in_the_history_and_the_digest() {
+    let fixture = TwoNetworks::new("options-history").await;
+
+    let view = fixture.store.read().await.unwrap();
+    let before = view.digest(ALPHA).await.unwrap();
+    let elsewhere = view.digest(BETA).await.unwrap();
+    drop(view);
+
+    set_option(&fixture, ALPHA, DhcpOptionCode::DomainSearch, SEARCH_LIST).await;
+
+    let view = fixture.store.read().await.unwrap();
+
+    // The digest covers what an operator configured, and an option
+    // value is that: a mirror that had missed the resolver a network
+    // advertises and was told its copy was still correct would be
+    // worse off than one with no digest at all.
+    assert_ne!(view.digest(ALPHA).await.unwrap(), before);
+    assert_eq!(
+        view.digest(BETA).await.unwrap(),
+        elsewhere,
+        "a change in one network does not move another's digest"
+    );
+
+    // And the value is in the snapshot and in the history, under the
+    // identity its kind renders -- the code's number, which is what an
+    // operator writes.
+    let snapshot = view.snapshot(ALPHA).await.unwrap();
+    let (events, _) = resumed(view.history(ALPHA, &start(&fixture)).await.unwrap());
+    for found in [&snapshot.events, &events] {
+        assert_eq!(occurrences(found, ALPHA, "119"), 1);
+        assert!(
+            found.iter().any(|event| event.kind == EventKind::DhcpOption
+                && event.resource_id == "119"
+                && event
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| state.contains(SEARCH_LIST))),
+            "no configured value in {found:?}"
+        );
+    }
+
+    // And the other network has none, although the code is the same
+    // code and so the same identity inside its own network.
+    assert_eq!(occurrences(&snapshot.events, BETA, "119"), 0);
+}
+
+#[tokio::test]
+async fn a_network_that_answers_a_configured_option_refuses_to_be_deleted() {
+    let fixture = TwoNetworks::new("options-restrict").await;
+
+    for network in [ALPHA, BETA] {
+        set_option(&fixture, network, DhcpOptionCode::Router, "192.168.1.3").await;
+    }
+
+    // Every child table in this schema refuses the delete rather than
+    // being quietly discarded with its parent, and this one is no
+    // exception: an option value dropped with its network would be a
+    // client answered with a derived router where an operator had
+    // configured a different one, and the symptom would be a host that
+    // cannot reach its own gateway.
+    let view = fixture.store.read().await.unwrap();
+    let mut networks = Vec::new();
+    for network in [ALPHA, BETA] {
+        networks.push(view.network(network).await.unwrap().unwrap());
+    }
+    drop(view);
+
+    for network in &networks {
+        let refusal = fixture
+            .store
+            .delete_network(&OPERATOR, &network.name, &network.cursor)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&refusal, Error::Conflict { kind, .. } if *kind == "network"),
+            "{refusal:?}"
+        );
+    }
+
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert_eq!(view.dhcp_options(network).await.unwrap().len(), 1);
+    }
 }

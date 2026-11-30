@@ -32,8 +32,8 @@
 
 use serde::Deserialize;
 use teneral_store::{
-    AddressRange, Attachment, Binding, EventKind, Lease, Network, StaticRecord, UpstreamResolver,
-    Zone,
+    AddressRange, Attachment, Binding, DhcpOption, EventKind, Lease, Network, StaticRecord,
+    UpstreamResolver, Zone,
 };
 
 use crate::proto::{self, Cursor, Resource, resource};
@@ -304,6 +304,38 @@ impl UpstreamResolverState {
     }
 }
 
+/// A value a network answers a DHCP option with, as a read or an
+/// event supplies it.
+///
+/// The code arrives as the protocol's own number and the value as the
+/// canonical text, because that is the shape the event's state has:
+/// the two are the resource's two columns, and a read renders into
+/// them without losing anything.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpOptionState {
+    /// The network that answers with it.
+    pub network: String,
+    /// The option's code, as the protocol numbers it.
+    pub code: u8,
+    /// The value, canonical.
+    pub value: String,
+    /// Who made the write that produced this state.
+    pub written_by: String,
+}
+
+impl DhcpOptionState {
+    /// The state a read found.
+    pub fn of(option: &DhcpOption) -> Self {
+        Self {
+            network: option.network.clone(),
+            code: option.code.number(),
+            value: option.value.rendered(),
+            written_by: option.written_by.clone(),
+        }
+    }
+}
+
 /// A network, as the wire carries it.
 pub fn network(state: &NetworkState, written_at: &Cursor) -> proto::Network {
     proto::Network {
@@ -429,6 +461,29 @@ pub fn upstream_resolver(
     }
 }
 
+/// A configured option value, as the wire carries it.
+///
+/// A code the store holds and this build cannot name reaches the wire
+/// as the unspecified value, which is `static_record`'s ruling for an
+/// unknown type and is the honest answer for the same reason: it means
+/// the store holds a value for a code this build does not serve, and
+/// guessing at one would be telling a consumer something nobody wrote.
+/// It cannot happen while the column's constraint and the store's list
+/// agree, which is the state a test in the store holds them in.
+pub fn dhcp_option(state: &DhcpOptionState, written_at: &Cursor) -> proto::DhcpOption {
+    let code = proto::dhcp_option_code_numbered(state.code)
+        .map(proto::dhcp_option_code)
+        .unwrap_or(proto::DhcpOptionCode::Unspecified);
+
+    proto::DhcpOption {
+        network: state.network.clone(),
+        code: code as i32,
+        value: state.value.clone(),
+        cursor: Some(written_at.clone()),
+        written_by: state.written_by.clone(),
+    }
+}
+
 /// A network a read found, as a resource.
 pub fn of_network(found: &Network) -> Resource {
     wrap(resource::State::Network(network(
@@ -501,6 +556,14 @@ pub fn of_upstream_resolver(found: &UpstreamResolver) -> Resource {
     )))
 }
 
+/// A configured option value a read found, as a resource.
+pub fn of_dhcp_option(found: &DhcpOption) -> Resource {
+    wrap(resource::State::DhcpOption(dhcp_option(
+        &DhcpOptionState::of(found),
+        &proto::cursor(&found.cursor),
+    )))
+}
+
 /// The resource an event's state describes.
 ///
 /// The other caller of the converters above, and the reason they are
@@ -559,6 +622,10 @@ pub fn of_event(
             written_at,
         ))),
         EventKind::UpstreamResolver => wrap(resource::State::UpstreamResolver(upstream_resolver(
+            &serde_json::from_str(state)?,
+            written_at,
+        ))),
+        EventKind::DhcpOption => wrap(resource::State::DhcpOption(dhcp_option(
             &serde_json::from_str(state)?,
             written_at,
         ))),

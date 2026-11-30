@@ -321,6 +321,23 @@ account for seven more options at their refused maximum, and the
 definition of done asserts the computed capacity against a
 worst-case answer rather than trusting the constant.
 
+**The length the refusal is made against is the value written out
+in full, with no compression**, and 7a-b chose that rather than
+committing the store to an encoder that did not exist yet. The
+asymmetry is what decides it: compression only ever shortens a
+value, so the uncompressed length is an upper bound on whatever
+any conforming encoder produces -- it can refuse a value a
+compressing encoder would have fitted, and it can never accept one
+that would not fit. The second of those is the failure that
+matters, because `encode` is infallible and has nowhere to report
+it. The cost is the eleven octets the LAN's search list would save
+by compression, against two hundred and twenty-four of headroom,
+so no real configuration meets the difference. 7a-c's encoder is
+therefore free to compress, and the obligation it inherits is one
+direction rather than an equality: what it writes for a value the
+store accepted must be no longer than
+`DhcpOptionValue::encoded_len` says.
+
 ### 6. CNAME is chased within the network's own zones, one hop at
 a time, and the chase stops at the first target that is not ours
 
@@ -968,3 +985,48 @@ recorded: `shakenfist_client` lives only in a pipx venv that
 `/usr/bin/python3` cannot see. That is now a two-phase recurrence
 and belongs in the lab repository's own notes rather than in each
 phase's execution record.
+
+**2026-11-30, AEDT. Step 7a-b: the store holds a network's DHCP
+option values.** Migration `0013_dhcp_options.sql` takes the schema
+to 13 with one `STRICT` table keyed `(network, code)`, the `CHECK`
+the step table spells, and no index beside the key. The value is
+parsed on the write path according to its code, canonicalised, and
+refused with a sentence naming the code where it could not be
+encoded; `DhcpOptionCode`, `DhcpOptionValue` and `ClasslessRoute`
+are the types a front-end reads it back as, so the grammar is
+written once rather than once per consumer.
+
+Three things are worth recording because they are choices rather
+than transcription.
+
+**The write is one method, not two.** The step table asks for "a
+write, a remove and a per-network read", and the resource has one
+changeable part, so `set_dhcp_option` takes `expected:
+Option<&Cursor>`: nothing is a compare-and-set against the code not
+being configured, and a position is a compare-and-set against the
+value still being at it. That keeps `docs/control-api.md`'s rule
+that no change to an existing resource is unconditional, which a
+plain upsert would have broken, and it avoids the window a
+remove-and-write would leave -- a network answering the derived
+router for a code an operator had configured. The read is the
+collection alone, which is the only question a front-end asks of
+this table.
+
+**The length bound is the uncompressed one.** Decision 5 is
+corrected where it was written, with the asymmetry that decides it
+and the one-directional obligation 7a-c inherits.
+
+**The commit reaches into `teneral-api` and `teneral`, which the
+compiler demanded rather than the plan**, exactly as the equivalent
+step in phase 6 did and for the same reason: `proto.rs` and
+`resource.rs` match the store's `EventKind` exhaustively with no
+default arm, and a store event cannot reach the wire without a
+resource kind and a state to carry it. So the resource kind, the
+`DhcpOption` message, the `DhcpOptionCode` wire enum, the
+converters and the watch's `--kind` value land here; the operations
+stay in 7a-g where the step table puts them, and
+`docs/control-api.md` says so in the same sentence shape phase 6
+used for a zone. `ARCHITECTURE.md`'s claim that "the store holds no
+option of any kind today" is corrected here too, because it became
+false the moment the migration landed. `docs/binding-store.md` is
+left to 7a-i, which the step table assigns it to.

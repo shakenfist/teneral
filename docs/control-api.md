@@ -637,6 +637,11 @@ All of these need `admin` (or the owning peer).
 |-----------|------------|------------|
 | `watch` | watch | Carries its own scope; see below. Terminal. |
 
+There is no operation yet for the value a network answers a DHCPv4
+option with, although the store holds those values and a watch carries
+their events: the operations arrive with the front-end that answers
+from them, as a zone's operations did.
+
 There is no operation for a content blob, and that one is further off
 -- the store does not hold them, and a message for one would be a guess
 at an interface somebody else will design.
@@ -666,7 +671,7 @@ resume after.
   received one network's worth would believe there was nothing else to hear.
 - **The kinds must be written.** An empty list is refused. A kind is one of
   `network`, `attachment`, `address_range`, `binding`, `lease`, `zone`,
-  `static_record` and `upstream_resolver`, and a kind
+  `static_record`, `upstream_resolver` and `dhcp_option`, and a kind
   the daemon does not know is refused as `UNKNOWN_RESOURCE_KIND` rather than
   dropped, so a consumer written against a fuller vocabulary hears that it
   is talking to an older daemon instead of watching a stream that never

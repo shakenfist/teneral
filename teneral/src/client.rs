@@ -729,6 +729,7 @@ fn kind_from(kind: KindArg) -> ResourceKind {
         KindArg::Zone => ResourceKind::Zone,
         KindArg::StaticRecord => ResourceKind::StaticRecord,
         KindArg::UpstreamResolver => ResourceKind::UpstreamResolver,
+        KindArg::DhcpOption => ResourceKind::DhcpOption,
     }
 }
 

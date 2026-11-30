@@ -719,4 +719,5 @@ pub enum KindArg {
     Zone,
     StaticRecord,
     UpstreamResolver,
+    DhcpOption,
 }

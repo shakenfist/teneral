@@ -19,9 +19,9 @@ pub use generated::*;
 use std::net::Ipv4Addr;
 
 use teneral_store::{
-    Capability as StoreCapability, Cursor as StoreCursor, EventKind as StoreEventKind,
-    RecordData as StoreRecordData, RecordType as StoreRecordType, Selector as StoreSelector,
-    SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
+    Capability as StoreCapability, Cursor as StoreCursor, DhcpOptionCode as StoreDhcpOptionCode,
+    EventKind as StoreEventKind, RecordData as StoreRecordData, RecordType as StoreRecordType,
+    Selector as StoreSelector, SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
 };
 
 /// The store's position, as the wire carries it.
@@ -145,6 +145,7 @@ pub fn resource_kind(kind: StoreEventKind) -> ResourceKind {
         StoreEventKind::Zone => ResourceKind::Zone,
         StoreEventKind::StaticRecord => ResourceKind::StaticRecord,
         StoreEventKind::UpstreamResolver => ResourceKind::UpstreamResolver,
+        StoreEventKind::DhcpOption => ResourceKind::DhcpOption,
     }
 }
 
@@ -167,6 +168,7 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
         ResourceKind::Zone => Some(StoreEventKind::Zone),
         ResourceKind::StaticRecord => Some(StoreEventKind::StaticRecord),
         ResourceKind::UpstreamResolver => Some(StoreEventKind::UpstreamResolver),
+        ResourceKind::DhcpOption => Some(StoreEventKind::DhcpOption),
         ResourceKind::Unspecified => None,
     }
 }
@@ -223,6 +225,56 @@ pub fn record_type_named(name: &str) -> Option<StoreRecordType> {
     StoreRecordType::ALL
         .into_iter()
         .find(|kind| kind.as_str() == name)
+}
+
+/// A DHCP option code, as the wire carries it.
+///
+/// An exhaustive match and not a cast, for the reason a record type
+/// is. The two numberings happen to agree here -- both are the
+/// protocol's own code -- and the match is what keeps that an
+/// observation rather than a thing neither side may change.
+pub fn dhcp_option_code(code: StoreDhcpOptionCode) -> DhcpOptionCode {
+    match code {
+        StoreDhcpOptionCode::Router => DhcpOptionCode::Router,
+        StoreDhcpOptionCode::TimeServer => DhcpOptionCode::TimeServer,
+        StoreDhcpOptionCode::DomainNameServer => DhcpOptionCode::DomainNameServer,
+        StoreDhcpOptionCode::NtpServer => DhcpOptionCode::NtpServer,
+        StoreDhcpOptionCode::NetbiosNameServer => DhcpOptionCode::NetbiosNameServer,
+        StoreDhcpOptionCode::DomainSearch => DhcpOptionCode::DomainSearch,
+        StoreDhcpOptionCode::ClasslessStaticRoute => DhcpOptionCode::ClasslessStaticRoute,
+    }
+}
+
+/// The option code a wire value names, or `None` for one this build
+/// does not serve.
+///
+/// `None` rather than a default, because a code this build cannot name
+/// is a request to be refused: a value stored under a guessed code
+/// would be an answer an operator configured and no client was ever
+/// given. The unspecified value lands here too, a field nobody set not
+/// being a code.
+pub fn dhcp_option_code_from_wire(value: DhcpOptionCode) -> Option<StoreDhcpOptionCode> {
+    match value {
+        DhcpOptionCode::Router => Some(StoreDhcpOptionCode::Router),
+        DhcpOptionCode::TimeServer => Some(StoreDhcpOptionCode::TimeServer),
+        DhcpOptionCode::DomainNameServer => Some(StoreDhcpOptionCode::DomainNameServer),
+        DhcpOptionCode::NtpServer => Some(StoreDhcpOptionCode::NtpServer),
+        DhcpOptionCode::NetbiosNameServer => Some(StoreDhcpOptionCode::NetbiosNameServer),
+        DhcpOptionCode::DomainSearch => Some(StoreDhcpOptionCode::DomainSearch),
+        DhcpOptionCode::ClasslessStaticRoute => Some(StoreDhcpOptionCode::ClasslessStaticRoute),
+        DhcpOptionCode::Unspecified => None,
+    }
+}
+
+/// The option code the protocol numbers `number`, or `None` for one
+/// this build does not serve.
+///
+/// Through the store's own list rather than a second table of numbers,
+/// for the reason `record_type_named` is: an option value reaches this
+/// crate twice over, once typed and once as the JSON an event carries,
+/// where its code is that number.
+pub fn dhcp_option_code_numbered(number: u8) -> Option<StoreDhcpOptionCode> {
+    StoreDhcpOptionCode::from_number(number)
 }
 
 /// The selector kind the store spells `name`, or `None` for a spelling

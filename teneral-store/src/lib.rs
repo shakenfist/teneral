@@ -110,8 +110,9 @@ pub use error::{Error, Result};
 pub use history::{Digest, Event, EventKind, History, Retention, Snapshot};
 pub use identity::{Epoch, StoreIdentity};
 pub use model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, NameOrigin, Network,
-    RecordData, RecordType, StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionValue,
+    Explanation, Lease, NameAnswer, NameOrigin, Network, RecordData, RecordType, StaticRecord,
+    UpstreamResolver, Zone,
 };
 pub use ops::client_name;
 pub use schema::SCHEMA_VERSION;

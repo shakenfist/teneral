@@ -50,9 +50,12 @@ publishes, the records configured in them and the resolvers it
 forwards to, which arrived with the DNS front-end that consumes
 them -- and the tokens a consumer authenticates with. Every write
 names the actor that made it -- a token, a local peer, or a named
-part of the daemon -- on both the event and the row. Content blobs
-and protocol options are still deferred to the layers that will
-consume them: the store holds no option of any kind today. See
+part of the daemon -- on both the event and the row. It now holds
+the value a network answers a DHCPv4 option with, for the seven
+codes an operator can configure, parsed and refused on the way in so
+that whatever writes the bytes cannot be handed a value it could not
+write; the front-end that reads them arrives next. Content blobs are
+still deferred to the layer that will consume them. See
 [docs/binding-store.md](docs/binding-store.md).
 
 **The front-ends** each turn a wire request into a lookup and a

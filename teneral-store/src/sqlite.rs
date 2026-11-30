@@ -90,8 +90,8 @@ use crate::history::{self, Digest, History, Retention, Snapshot};
 use crate::identity::{self, Epoch, StoreIdentity};
 use crate::lease;
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, Network, RecordData,
-    StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, Lease, NameAnswer,
+    Network, RecordData, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::ops::{self, Reading, Writing};
 use crate::selector::{ClientIdentity, Selector};
@@ -1314,6 +1314,63 @@ impl BindingStore for SqliteStore {
         .await
     }
 
+    async fn set_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        value: &str,
+        expected: Option<&Cursor>,
+    ) -> Result<Cursor> {
+        let network = network.to_owned();
+        let value = value.to_owned();
+        let expected = expected.cloned();
+
+        let actor = actor.clone();
+        let clock = Arc::clone(&self.clock);
+        let guard = Arc::clone(&self.guard);
+        let retention = self.retention;
+
+        self.write("set a DHCP option", move |database| {
+            let (connection, writing) =
+                SqliteStore::writing(database, &actor, &clock, &guard, &retention);
+
+            ops::set_dhcp_option(
+                connection,
+                &writing,
+                &network,
+                code,
+                &value,
+                expected.as_ref(),
+            )
+        })
+        .await
+    }
+
+    async fn delete_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        expected: &Cursor,
+    ) -> Result<Cursor> {
+        let network = network.to_owned();
+        let expected = expected.clone();
+
+        let actor = actor.clone();
+        let clock = Arc::clone(&self.clock);
+        let guard = Arc::clone(&self.guard);
+        let retention = self.retention;
+
+        self.write("remove a DHCP option", move |database| {
+            let (connection, writing) =
+                SqliteStore::writing(database, &actor, &clock, &guard, &retention);
+
+            ops::delete_dhcp_option(connection, &writing, &network, code, &expected)
+        })
+        .await
+    }
+
     async fn mint_epoch(&self, actor: &Actor) -> Result<Cursor> {
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -1988,6 +2045,17 @@ impl ReadHandle for SnapshotView {
 
         self.query("read an upstream resolver", move |connection| {
             ops::upstream_resolver(connection, &reading(&epoch, &network, &guard), address)
+        })
+        .await
+    }
+
+    async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+
+        self.query("list a network's DHCP options", move |connection| {
+            ops::dhcp_options(connection, &reading(&epoch, &network, &guard))
         })
         .await
     }

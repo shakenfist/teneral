@@ -60,8 +60,8 @@ use crate::error::Result;
 use crate::history::{Digest, History, Snapshot};
 use crate::identity::{Epoch, StoreIdentity};
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, Network, RecordData,
-    StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, Lease, NameAnswer,
+    Network, RecordData, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -784,6 +784,59 @@ pub trait BindingStore: Send + Sync {
         expected: &Cursor,
     ) -> Result<Cursor>;
 
+    /// Say what `network` answers for the DHCP option `code`, `value`
+    /// being the text an operator wrote.
+    ///
+    /// Serves demands 1, 3 and 4. One method for configuring a code
+    /// and for changing it, because the resource has one changeable
+    /// part: `expected` is what says which the caller meant.
+    /// `None` is a compare-and-set against the code not being
+    /// configured -- a value already there is a conflict, naming it,
+    /// rather than an overwrite -- and `Some` is a compare-and-set
+    /// against the value still being at that position, exactly as a
+    /// zone's TTL is. Neither is an unconditional write, which is the
+    /// rule every other change in this trait keeps.
+    ///
+    /// The value arrives as text and is parsed here, according to its
+    /// code, because the refusal is the interesting part and it
+    /// belongs where every other refusal about a stored value is: a
+    /// malformed address list, a search name no zone could hold, a
+    /// route whose prefix is not a prefix, and a value too long for
+    /// the one octet the format gives its length. The store keeps the
+    /// one canonical rendering of what it accepted, so a value cannot
+    /// have two spellings, and refuses rather than splitting a long
+    /// one across several instances of the code.
+    ///
+    /// A code with no row is answered as the front-end derives it,
+    /// which for the router and the resolver is the arrival
+    /// interface's own address and for every other code is not at all.
+    /// Which codes exist is [`DhcpOptionCode`]'s list, so a code
+    /// nothing can encode cannot be named here.
+    async fn set_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        value: &str,
+        expected: Option<&Cursor>,
+    ) -> Result<Cursor>;
+
+    /// Stop `network` answering for `code`, which must still be at
+    /// `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. The code goes back to whatever the
+    /// front-end derives, and the absence of a row is that
+    /// configuration rather than a special case of anything -- as the
+    /// absence of an upstream resolver is the configuration that does
+    /// not forward.
+    async fn delete_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
     /// Give this store a new epoch, and say where the new order
     /// starts.
     ///
@@ -1296,6 +1349,23 @@ pub trait ReadHandle: Send {
         network: &str,
         address: std::net::Ipv4Addr,
     ) -> Result<Option<UpstreamResolver>>;
+
+    /// Every DHCP option `network` configures a value for, lowest
+    /// code first.
+    ///
+    /// Serves demand 4, and it is the whole of what a front-end asks
+    /// of this table: the question is "every option this network
+    /// sets", answered once per reply it builds, which is why the
+    /// primary key's leading column is the only index there is. An
+    /// empty list is a complete answer and the configuration that
+    /// derives every value from the interface a request arrived on.
+    ///
+    /// The code order is the key's and is not the order the options
+    /// reach the wire in. That order is the front-end's, measured
+    /// rather than chosen, so a caller that read this list as a
+    /// packet's layout would have invented a fact about somebody
+    /// else's bytes.
+    async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>>;
 
     /// One value for `network`'s configuration, at this position.
     ///

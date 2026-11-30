@@ -181,11 +181,12 @@ message ClientIdentity {
 
 // The kinds of resource a watch can ask for and an event can describe.
 //
-// Eight, because eight is what the store holds: the five it began
-// with, and the three that are the names a network publishes. 9
-// onwards is held for the kinds a later phase adds, the content blobs
-// being the one foreseen; until then a request naming an unknown kind
-// is refused rather than quietly dropped from the subscription.
+// Nine, because nine is what the store holds: the five it began with,
+// the three that are the names a network publishes, and the values an
+// operator configures for a DHCP option. 10 onwards is held for the
+// kinds a later phase adds, the content blobs being the one foreseen;
+// until then a request naming an unknown kind is refused rather than
+// quietly dropped from the subscription.
 //
 // A projected record is not among them and will not be. Its event is
 // the event of the binding or the lease it derives from -- that is
@@ -203,6 +204,7 @@ enum ResourceKind {
   RESOURCE_KIND_ZONE = 6;
   RESOURCE_KIND_STATIC_RECORD = 7;
   RESOURCE_KIND_UPSTREAM_RESOLVER = 8;
+  RESOURCE_KIND_DHCP_OPTION = 9;
 }
 
 // The kinds of record a zone can publish.
@@ -215,6 +217,50 @@ enum ResourceKind {
 enum RecordType {
   RECORD_TYPE_UNSPECIFIED = 0;
   RECORD_TYPE_A = 1;
+}
+
+// The DHCP options a network can be given a value for.
+//
+// Seven, because seven is what the daemon knows how to write into an
+// answer: a code here that nothing encodes would be a value an
+// operator could configure and no client would ever be given.
+//
+// The numbers are the protocol's own rather than a second sequence of
+// this schema's, because the protocol has already numbered these and
+// an operator reads and writes that number -- so a value here is the
+// code, and there is no table anywhere mapping one numbering to
+// another. Zero is not one of them: no DHCP option has code 0, so
+// the unspecified value costs nothing.
+//
+// Deliberately absent is every code that describes the interface or
+// the lease -- the subnet mask, the broadcast address, the lease
+// timers, the server identifier. Those are facts about the network
+// the daemon already holds, so a configured value could only
+// contradict one, and a server that let an operator state a mask
+// disagreeing with the interface's would have built a way to be
+// silently wrong.
+enum DhcpOptionCode {
+  DHCP_OPTION_CODE_UNSPECIFIED = 0;
+
+  // The routers a client should use, in order of preference, and the
+  // domain name servers likewise (RFC 2132 sections 3.5 and 3.8).
+  // These two are the only codes the daemon derives a value for on its
+  // own, from the interface a request arrived on; a configured value
+  // replaces that derivation, and no value keeps it.
+  DHCP_OPTION_CODE_ROUTER = 3;
+  DHCP_OPTION_CODE_DOMAIN_NAME_SERVER = 6;
+
+  // The three other lists of addresses: RFC 868's time servers, NTP's,
+  // and the NetBIOS name servers (RFC 2132 sections 3.6, 8.3 and 8.5).
+  DHCP_OPTION_CODE_TIME_SERVER = 4;
+  DHCP_OPTION_CODE_NTP_SERVER = 42;
+  DHCP_OPTION_CODE_NETBIOS_NAME_SERVER = 44;
+
+  // The domain search list (RFC 3397) and the classless static routes
+  // (RFC 3442), whose values are a list of names and a list of
+  // destination-and-router pairs rather than addresses.
+  DHCP_OPTION_CODE_DOMAIN_SEARCH = 119;
+  DHCP_OPTION_CODE_CLASSLESS_STATIC_ROUTE = 121;
 }
 
 // ---------------------------------------------------------------------
@@ -694,9 +740,10 @@ message Resource {
     Zone zone = 6;
     StaticRecord static_record = 7;
     UpstreamResolver upstream_resolver = 8;
+    DhcpOption dhcp_option = 9;
   }
 
-  // 9-12: held for the resources a later phase designs, the content
+  // 10-12: held for the resources a later phase designs, the content
   // blobs being the one foreseen. Nothing stands in for them here: a
   // message reserved for an interface that has not been designed is a
   // guess a consumer could compile against. A projected record is not
@@ -787,6 +834,47 @@ message UpstreamResolver {
 
   // 5-12: held for what a forwarder may come to need per upstream -- a
   // port, and a preference between resolvers.
+}
+
+// A value one network answers a DHCP option with.
+//
+// Keyed by its network and its code, with the value the only part
+// that can change: one network answers one value for one code, so an
+// operator moving a network's resolver list is changing this resource
+// rather than removing one and writing another -- which would also
+// leave a window in which the network advertised no resolver at all.
+//
+// A code with no resource of its own is answered as the daemon
+// derives it, which for the router and the domain name server is the
+// address of the interface the request arrived on and for every other
+// code is not at all. The same code in another network is a different
+// resource and the ordinary case rather than a conflict.
+message DhcpOption {
+  string network = 1;
+
+  DhcpOptionCode code = 2;
+
+  // The value, canonical, in the form an operator writes and reads it
+  // back in: a comma-separated list, whose entries are dotted quads
+  // for the five codes that carry addresses, domain names for the
+  // search list, and `<prefix-length>,<destination>,<router>` routes
+  // separated by semicolons for the classless static routes.
+  //
+  // Text rather than a field per shape, for the reason a static
+  // record's data is text: the daemon parses it according to its code
+  // on the way in and refuses what it could not encode, so what is
+  // carried here is one rendering of something already known to be
+  // writable. A value too long for the single octet an option's
+  // length travels in is refused rather than split across several
+  // instances of the code.
+  string value = 3;
+
+  Cursor cursor = 4;
+  string written_by = 5;
+
+  // 6-12: held for what a configured option may come to need -- most
+  // likely a scope narrower than the network, which is the shape a
+  // per-interface or per-client override would take.
 }
 
 // A credential, without its secret.

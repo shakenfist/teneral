@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -87,6 +87,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: include_str!("migrations/0012_reverse_names.sql"),
+    },
+    Migration {
+        version: 13,
+        sql: include_str!("migrations/0013_dhcp_options.sql"),
     },
 ];
 
@@ -356,13 +360,18 @@ mod tests {
             .unwrap();
         assert_eq!(hostname, None);
 
-        // And each of them publishes no names, which is what a
-        // database written before zones existed honestly reads as:
-        // the tables are there, so a read of them answers rather than
-        // failing, and an operator who wants a zone writes one. A
-        // migration that invented a zone for an existing network would
-        // be a migration publishing a name space nobody asked for.
-        for table in ["zone", "static_record", "upstream_resolver"] {
+        // And each of them publishes no names and configures no option
+        // values, which is what a database written before either
+        // existed honestly reads as: the tables are there, so a read of
+        // them answers rather than failing, and an operator who wants a
+        // zone or an option writes one. A migration that invented a
+        // zone for an existing network would be a migration publishing
+        // a name space nobody asked for, and one that invented an
+        // option value would be a migration answering clients with a
+        // router or a resolver nobody configured -- while the derived
+        // answer those two codes already had is the right one wherever
+        // the gateway is the server.
+        for table in ["zone", "static_record", "upstream_resolver", "dhcp_option"] {
             let rows: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                     row.get(0)
@@ -380,8 +389,8 @@ mod tests {
         // because that is how a snapshot and an event of one write are
         // compared, and a key has to sit where the writer puts it
         // rather than merely be present. The last migration that
-        // rewrote these states is three versions back now, and this
-        // version's rewrites nothing at all -- it adds an index -- so
+        // rewrote these states is four versions back now, and this
+        // version's rewrites nothing at all -- it adds a table -- so
         // what these two assertions say is that the states came through
         // the upgrade exactly as they were written. The test below
         // starts from before the rewrites and is about those.

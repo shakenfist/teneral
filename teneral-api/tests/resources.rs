@@ -23,7 +23,8 @@ use support::{
 use teneral_api::proto::{self, RefusalCode, request, response};
 use teneral_api::{named_network, resource, wire};
 use teneral_store::{
-    BindingStore, Capability, EventKind, RecordData, Selector, SelectorKind, TokenScope,
+    BindingStore, Capability, DhcpOptionCode, EventKind, RecordData, Selector, SelectorKind,
+    TokenScope,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -1224,11 +1225,12 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
-    // The names each network publishes, which are the three kinds the
-    // fixture above does not write. Both networks get the same suffix
-    // and the same record name at different addresses, so a state read
-    // out of the wrong network would be a failed comparison rather
-    // than a thing a reader has to notice.
+    // The names each network publishes and the option value each
+    // answers with, which are the four kinds the fixture above does
+    // not write. Both networks get the same suffix, the same record
+    // name and the same option code at different addresses, so a state
+    // read out of the wrong network would be a failed comparison
+    // rather than a thing a reader has to notice.
     let store = daemon.store();
     for network in [ALPHA, BETA] {
         store
@@ -1248,6 +1250,16 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
             .create_upstream_resolver(&actor(), network, address(RESOLVER))
             .await
             .expect("an upstream resolver");
+        store
+            .set_dhcp_option(
+                &actor(),
+                network,
+                DhcpOptionCode::Router,
+                if network == ALPHA { BOUND } else { FREE },
+                None,
+            )
+            .await
+            .expect("a configured option value");
     }
 
     // Read through the store rather than over the socket, because what
@@ -1334,6 +1346,20 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
                     .expect("an upstream resolver")
                     .expect("the resolver the snapshot named");
                 resource::of_upstream_resolver(&found)
+            }
+            EventKind::DhcpOption => {
+                // Through the collection, which is the only read this
+                // resource has: what a front-end asks is "every option
+                // this network sets", and a getter for one code would
+                // be a second read with nothing to call it.
+                let found = view
+                    .dhcp_options(ALPHA)
+                    .await
+                    .expect("a network's configured options")
+                    .into_iter()
+                    .find(|option| option.code == DhcpOptionCode::Router)
+                    .expect("the option value the snapshot named");
+                resource::of_dhcp_option(&found)
             }
         };
 

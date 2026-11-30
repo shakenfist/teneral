@@ -114,7 +114,7 @@ use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::identity::Epoch;
 use crate::lease;
-use crate::model::RecordData;
+use crate::model::{DhcpOptionCode, RecordData};
 use crate::ops::{self, Reading};
 use crate::selector::Selector;
 
@@ -145,12 +145,15 @@ pub enum EventKind {
     StaticRecord,
     /// A network gained or lost somewhere to forward to.
     UpstreamResolver,
+    /// A network gained, changed or lost a configured value for one
+    /// DHCP option.
+    DhcpOption,
 }
 
 impl EventKind {
     /// Every kind, so that a caller filtering a stream can enumerate
     /// them rather than guess at the strings.
-    pub const ALL: [EventKind; 8] = [
+    pub const ALL: [EventKind; 9] = [
         EventKind::Network,
         EventKind::Attachment,
         EventKind::AddressRange,
@@ -159,6 +162,7 @@ impl EventKind {
         EventKind::Zone,
         EventKind::StaticRecord,
         EventKind::UpstreamResolver,
+        EventKind::DhcpOption,
     ];
 
     /// The kind as it is stored and as a consumer sees it.
@@ -177,6 +181,7 @@ impl EventKind {
             EventKind::Zone => "zone",
             EventKind::StaticRecord => "static-record",
             EventKind::UpstreamResolver => "upstream-resolver",
+            EventKind::DhcpOption => "dhcp-option",
         }
     }
 
@@ -207,6 +212,7 @@ impl EventKind {
             EventKind::Zone => ops::ZONE,
             EventKind::StaticRecord => ops::STATIC_RECORD,
             EventKind::UpstreamResolver => ops::UPSTREAM_RESOLVER,
+            EventKind::DhcpOption => ops::DHCP_OPTION,
         }
     }
 }
@@ -893,6 +899,16 @@ const SNAPSHOT_UPSTREAM_RESOLVERS: &str =
             cursor_seq, network, written_by, address
      FROM upstream_resolver WHERE network = ?1";
 
+/// The DHCP options it answers with, where an operator configured a
+/// value rather than leaving the front-end to derive one. None is the
+/// network that agrees with its own interface, and it reaches a
+/// consumer as the absence of these rows rather than as a value.
+const SNAPSHOT_DHCP_OPTIONS: &str =
+    "SELECT json_object('network', network, 'code', code, 'value', value,
+                        'written_by', written_by),
+            cursor_seq, network, written_by, code
+     FROM dhcp_option WHERE network = ?1";
+
 /// One network's whole state, at the position the connection reads at.
 pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) -> Result<Snapshot> {
     let mut events = Vec::new();
@@ -971,6 +987,14 @@ pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) ->
         EventKind::UpstreamResolver,
         SNAPSHOT_UPSTREAM_RESOLVERS,
         identify_upstream_resolver,
+        &mut events,
+    )?;
+    collect(
+        conn,
+        reading,
+        EventKind::DhcpOption,
+        SNAPSHOT_DHCP_OPTIONS,
+        identify_dhcp_option,
         &mut events,
     )?;
 
@@ -1088,6 +1112,14 @@ fn identify_upstream_resolver(row: &rusqlite::Row<'_>) -> Result<String> {
     Ok(ops::resolver_id(ops::address_from_row(address)?))
 }
 
+/// A configured option value, identified by its code, through the
+/// same function the write path stamps into its event.
+fn identify_dhcp_option(row: &rusqlite::Row<'_>) -> Result<String> {
+    let code: i64 = column(row, 4)?;
+
+    Ok(ops::dhcp_option_id(DhcpOptionCode::from_stored(code)?))
+}
+
 // ---------------------------------------------------------------------
 // The digest.
 // ---------------------------------------------------------------------
@@ -1096,8 +1128,9 @@ fn identify_upstream_resolver(row: &rusqlite::Row<'_>) -> Result<String> {
 /// them was written at and how many there are.
 ///
 /// Every table an operator writes is in it, which now includes the
-/// zones, the records in them and the resolvers the network forwards
-/// to. A digest that covered only some of what an operator configured
+/// zones, the records in them, the resolvers the network forwards to
+/// and the option values it answers with. A digest that covered only
+/// some of what an operator configured
 /// would answer "do we agree" with a yes for a mirror that had missed
 /// a whole zone, which is worse than having no digest: the consumer
 /// would be told its copy was correct.
@@ -1118,6 +1151,7 @@ const DIGEST: &str = "SELECT coalesce(max(cursor_seq), 0), count(*) FROM (
          UNION ALL SELECT cursor_seq FROM zone WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM static_record WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM upstream_resolver WHERE network = ?1
+         UNION ALL SELECT cursor_seq FROM dhcp_option WHERE network = ?1
      )";
 
 /// One network's digest, at the position the connection reads at.

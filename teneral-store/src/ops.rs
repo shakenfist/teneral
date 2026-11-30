@@ -64,8 +64,9 @@ use crate::history::{self, EventKind, Retention};
 use crate::identity::Epoch;
 use crate::lease;
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, NameAnswer, NameOrigin, Network, RecordData,
-    StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionShape,
+    DhcpOptionValue, Explanation, NameAnswer, NameOrigin, Network, RecordData, StaticRecord,
+    UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -85,6 +86,8 @@ pub(crate) const ZONE: &str = "zone";
 pub(crate) const STATIC_RECORD: &str = "static record";
 /// What it calls somewhere a network forwards to.
 pub(crate) const UPSTREAM_RESOLVER: &str = "upstream resolver";
+/// What it calls a value an operator configured for a DHCP option.
+pub(crate) const DHCP_OPTION: &str = "DHCP option";
 
 /// The identity an event reports a binding by: its selector, which is
 /// the whole of what makes it unique inside its network.
@@ -210,6 +213,19 @@ pub(crate) fn resolver_id(address: Ipv4Addr) -> String {
     address.to_string()
 }
 
+/// A configured option value's identity as an event and an error
+/// report it: the code's number, the network being named separately
+/// by both.
+///
+/// The number rather than the name, because the number is what the
+/// column holds and what an operator writes in every configuration
+/// grammar this replaces. The name is in the message beside it, which
+/// is what [`DhcpOptionCode`]'s `Display` is for; an identity is one
+/// value and not a sentence.
+pub(crate) fn dhcp_option_id(code: DhcpOptionCode) -> String {
+    code.number().to_string()
+}
+
 /// The longest a DNS name may be, in the octets it occupies on the
 /// wire.
 ///
@@ -271,7 +287,6 @@ fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
         return Err("it is the root, which is not a name this store can publish".to_owned());
     }
 
-    let mut wire = 1;
     for label in trimmed.split('.') {
         if label.is_empty() {
             return Err(format!(
@@ -300,10 +315,9 @@ fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
         if label.starts_with('-') || label.ends_with('-') {
             return Err(format!("its label {label:?} begins or ends with a hyphen"));
         }
-
-        wire += label.len() + 1;
     }
 
+    let wire = dns_name_octets(trimmed);
     if wire > DNS_NAME_LIMIT {
         return Err(format!(
             "it occupies {wire} octets on the wire, and a name cannot exceed {DNS_NAME_LIMIT}"
@@ -311,6 +325,24 @@ fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
     }
 
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// How many octets a name with no trailing dot occupies on the wire,
+/// written out in full.
+///
+/// RFC 1035 section 2.3.4's arithmetic, in one place rather than in
+/// each caller: a length octet before every label, the labels
+/// themselves, and the root's zero at the end. So `lan` is five octets
+/// and not three, which is the distinction the limit above is about and
+/// the one a count of characters gets wrong.
+///
+/// Written out in full means no compression. A name in a message may
+/// point at a suffix already written (RFC 1035 section 4.1.4), which
+/// only ever makes it shorter, so this is an upper bound on what any
+/// encoder will produce -- which is the property its other caller, the
+/// bound on an option's value, is computed for.
+pub(crate) fn dns_name_octets(name: &str) -> usize {
+    name.split('.').map(|label| label.len() + 1).sum::<usize>() + 1
 }
 
 /// The canonical form of a DNS name a caller is writing, or a refusal
@@ -410,6 +442,239 @@ pub(crate) fn canonical_lease_hostname(hostname: Option<&str>) -> Result<Option<
         Some(hostname) => Ok(Some(canonical_client_name(hostname)?)),
         None => Ok(None),
     }
+}
+
+/// The longest an option's value may be, in octets.
+///
+/// The length travels in a single octet before the value (RFC 2132
+/// section 2), so a longer value is one the format has no way to
+/// describe. RFC 3396 says how to carry such a value anyway, by
+/// splitting it across several instances of the same code that a
+/// receiver concatenates; this store does not, and the reasoning is
+/// where the refusal is written below.
+const OPTION_VALUE_LIMIT: usize = 255;
+
+/// What separates the entries of a list in an option's value.
+const OPTION_LIST_SEPARATOR: char = ',';
+
+/// What separates the routes of a classless static route option.
+///
+/// A route is itself three comma-separated parts, so its own
+/// separator cannot be the comma: `0,0.0.0.0,192.168.1.3` is one
+/// route and not three entries of something.
+const OPTION_ROUTE_SEPARATOR: char = ';';
+
+/// The longest prefix an IPv4 route can be described by.
+const OPTION_PREFIX_LIMIT: u8 = 32;
+
+/// What the store calls the thing it is refusing when a configured
+/// option value will not do.
+const OPTION_VALUE: &str = "DHCP option value";
+
+/// The entries of a list an operator wrote, trimmed, or a sentence
+/// saying why it is not a list.
+///
+/// Surrounding space is removed from each entry rather than refused,
+/// because `192.168.1.1, 192.168.1.2` is what a person writes and the
+/// rendering the column holds is produced here rather than typed. An
+/// empty entry *is* refused: it is two values with nothing between
+/// them, and guessing which of the two was meant is the kind of
+/// silent repair this store exists not to do.
+fn option_entries(value: &str, separator: char) -> std::result::Result<Vec<&str>, String> {
+    if value.trim().is_empty() {
+        return Err("it is empty, and an option with no value is an option not to set".to_owned());
+    }
+
+    let mut entries = Vec::new();
+    for entry in value.split(separator) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "it has an empty entry, so it is two values with {separator:?} and nothing \
+                 between them"
+            ));
+        }
+
+        entries.push(entry);
+    }
+
+    Ok(entries)
+}
+
+/// The addresses a list-of-addresses option carries, or a sentence
+/// saying what is wrong with the list.
+///
+/// At least one, which `option_entries` guarantees, because an option
+/// whose value is a list of nothing is a value the format can carry
+/// -- the length is zero -- and an answer nobody can use: RFC 2132
+/// gives each of these codes a minimum length of four and says the
+/// length is a multiple of it.
+///
+/// The order is kept. These lists are in order of preference, so
+/// sorting them would be the store quietly making an operator's
+/// second resolver their first.
+fn parse_address_list(value: &str) -> std::result::Result<Vec<Ipv4Addr>, String> {
+    let mut addresses = Vec::new();
+    for entry in option_entries(value, OPTION_LIST_SEPARATOR)? {
+        let address = entry
+            .parse()
+            .map_err(|_| format!("{entry:?} is not an IPv4 address"))?;
+
+        addresses.push(address);
+    }
+
+    Ok(addresses)
+}
+
+/// The names a domain search option carries, canonical, or a sentence
+/// saying what is wrong with the list.
+///
+/// Through the same grammar every other name in this store goes
+/// through, rather than a second one written here: a search name is a
+/// domain name, so the labels, their length and the name's own length
+/// are [`canonicalise_dns_name`]'s rules, and the lower case and the
+/// stripped trailing dot are what make the stored value canonical.
+fn parse_name_list(value: &str) -> std::result::Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in option_entries(value, OPTION_LIST_SEPARATOR)? {
+        names.push(canonicalise_dns_name(entry)?);
+    }
+
+    Ok(names)
+}
+
+/// The routes a classless static route option carries, or a sentence
+/// saying what is wrong with them.
+///
+/// Each route is `<prefix-length>,<destination>,<router>`, which is
+/// the order RFC 3442 section 2 puts them on the wire in, and the
+/// routes are separated from one another by a semicolon.
+///
+/// Two things are refused rather than repaired. A prefix longer than
+/// 32 is not a prefix of an IPv4 address at all. And a destination
+/// with bits set below its prefix is a destination the wire format
+/// cannot carry: only the significant octets travel, so the rest
+/// would be silently dropped and the route the client installed would
+/// not be the route the operator wrote.
+fn parse_route_list(value: &str) -> std::result::Result<Vec<ClasslessRoute>, String> {
+    let mut routes = Vec::new();
+    for entry in option_entries(value, OPTION_ROUTE_SEPARATOR)? {
+        let mut parts = entry.split(OPTION_LIST_SEPARATOR);
+        let (Some(prefix), Some(destination), Some(router), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "{entry:?} is not a prefix length, a destination and a router separated by \
+                 {OPTION_LIST_SEPARATOR:?}"
+            ));
+        };
+
+        let prefix_length: u8 = prefix
+            .trim()
+            .parse()
+            .map_err(|_| format!("{prefix:?} is not a prefix length"))?;
+        if prefix_length > OPTION_PREFIX_LIMIT {
+            return Err(format!(
+                "its prefix length {prefix_length} is longer than the {OPTION_PREFIX_LIMIT} bits \
+                 of an IPv4 address"
+            ));
+        }
+
+        let destination: Ipv4Addr = destination
+            .trim()
+            .parse()
+            .map_err(|_| format!("{destination:?} is not an IPv4 address"))?;
+        let router: Ipv4Addr = router
+            .trim()
+            .parse()
+            .map_err(|_| format!("{router:?} is not an IPv4 address"))?;
+
+        // The bits below the prefix, which the wire format has nowhere
+        // to put. A prefix of zero has no significant octets at all,
+        // which is the default route and the case worth getting right.
+        let significant = match prefix_length {
+            0 => 0,
+            bits => u32::MAX << (32 - u32::from(bits)),
+        };
+        if u32::from(destination) & !significant != 0 {
+            return Err(format!(
+                "its destination {destination} has bits set below its /{prefix_length}, and only \
+                 the significant octets of a destination travel on the wire"
+            ));
+        }
+
+        routes.push(ClasslessRoute {
+            prefix_length,
+            destination,
+            router,
+        });
+    }
+
+    Ok(routes)
+}
+
+/// The value an operator wrote for `code`, parsed, or a sentence
+/// saying what is wrong with it.
+///
+/// One function per shape above, chosen by the code, because the code
+/// is what says how to read the text: `192.168.1.3` is an address
+/// under code 3 and not a name under code 119, and a store that
+/// parsed by looking at the value rather than at the code would be
+/// guessing at what an operator meant.
+///
+/// The length bound is applied here, over every shape, so that the
+/// read path gets it too: a row too long for an option is a row this
+/// store never wrote, and the read reports a malformed database rather
+/// than handing a front-end a value it cannot write.
+pub(crate) fn parse_dhcp_option_value(
+    code: DhcpOptionCode,
+    value: &str,
+) -> std::result::Result<DhcpOptionValue, String> {
+    let parsed = match code.shape() {
+        DhcpOptionShape::Addresses => DhcpOptionValue::Addresses(parse_address_list(value)?),
+        DhcpOptionShape::Names => DhcpOptionValue::Names(parse_name_list(value)?),
+        DhcpOptionShape::Routes => DhcpOptionValue::Routes(parse_route_list(value)?),
+    };
+
+    // Refused rather than split across several instances of the code
+    // per RFC 3396. The function that writes an answer's bytes is
+    // infallible, and there are two ways to keep it so: split a long
+    // value where the bytes are written, which puts a second encoding
+    // and a length computation inside the one function a hostile
+    // client's packet reaches, or refuse here, where an operator is
+    // standing and can be told which value was too long. The
+    // reference implementation was measured refusing the same
+    // configuration at the same limit and declining to start, so this
+    // is a match rather than a divergence.
+    let octets = parsed.encoded_len();
+    if octets > OPTION_VALUE_LIMIT {
+        return Err(format!(
+            "it occupies {octets} octets, and an option's value cannot exceed \
+             {OPTION_VALUE_LIMIT}"
+        ));
+    }
+
+    Ok(parsed)
+}
+
+/// The value an operator is configuring for `code`, parsed and
+/// canonical, or a refusal naming the code and what was wrong.
+///
+/// [`canonical_dns_name`]'s bargain, for a different kind of value: a
+/// value the front-end could not encode is refused at the boundary,
+/// at the moment an operator is present to be told, rather than
+/// stored and discovered by whatever tried to build a packet out of
+/// it. There is no read-path counterpart, and the asymmetry a query
+/// name needs does not arise here -- nothing on the wire configures
+/// one of these, so no stranger's bytes reach this path.
+pub(crate) fn canonical_dhcp_option_value(
+    code: DhcpOptionCode,
+    value: &str,
+) -> Result<DhcpOptionValue> {
+    parse_dhcp_option_value(code, value).map_err(|detail| Error::Invalid {
+        what: OPTION_VALUE,
+        detail: format!("for the DHCP option {code}, {detail}"),
+    })
 }
 
 /// The largest TTL a record may be given.
@@ -1821,6 +2086,89 @@ pub(crate) fn upstream_resolver(
     }
 }
 
+/// Every option value one network configures, lowest code first.
+///
+/// An empty list is the configuration that answers every option from
+/// the interface it arrived on, and it is a complete answer rather
+/// than a failure: the topology this daemon was built for derives the
+/// right value for the two codes that have one, and a network that
+/// agrees with its interface needs no rows here.
+///
+/// The code order is the one the key already holds and costs nothing
+/// to ask for. It is not the order the options reach the wire in --
+/// that is the front-end's, measured rather than chosen -- so an
+/// ordering column here would be a fact about somebody's packet
+/// stated in the wrong place.
+pub(crate) fn dhcp_options(conn: &Connection, reading: &Reading<'_>) -> Result<Vec<DhcpOption>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT code, value, network, cursor_seq, written_by FROM dhcp_option
+             WHERE network = ?1 ORDER BY code",
+        )
+        .map_err(storage("preparing a read of a network's DHCP options"))?;
+
+    let rows = statement
+        .query_map(params![reading.network], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(storage("reading a network's DHCP options"))?;
+
+    let mut options = Vec::new();
+    for row in rows {
+        let (code, value, network, cursor_seq, written_by) =
+            row.map_err(storage("reading a DHCP option"))?;
+        let code = DhcpOptionCode::from_stored(code)?;
+        reading.guard(&network, DHCP_OPTION, || dhcp_option_id(code))?;
+        options.push(DhcpOption {
+            network,
+            code,
+            value: DhcpOptionValue::from_row(code, &value)?,
+            cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+            written_by,
+        });
+    }
+
+    Ok(options)
+}
+
+/// What one network answers for one option code, or nothing.
+pub(crate) fn dhcp_option(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    code: DhcpOptionCode,
+) -> Result<Option<DhcpOption>> {
+    let found: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT value, network, cursor_seq, written_by FROM dhcp_option
+             WHERE network = ?1 AND code = ?2",
+            params![reading.network, code.number()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(storage("reading a DHCP option"))?;
+
+    match found {
+        Some((value, network, cursor_seq, written_by)) => {
+            reading.guard(&network, DHCP_OPTION, || dhcp_option_id(code))?;
+
+            Ok(Some(DhcpOption {
+                network,
+                code,
+                value: DhcpOptionValue::from_row(code, &value)?,
+                cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+                written_by,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The event log.
 //
@@ -2087,6 +2435,43 @@ fn event_upstream_resolver_written(
             ],
         )
         .map_err(storage("recording an upstream resolver"))?;
+
+    history::appended(transaction, writing.retention, now)
+}
+
+/// Append the event for an option value a network now answers with.
+///
+/// The code goes into the state as the number the row holds, as a
+/// resolver's address goes in as an integer: the state is the
+/// post-state of the row, and the name beside the number is for a
+/// person reading a refusal rather than for a consumer applying an
+/// event. The value goes in as the canonical text, which is both what
+/// the column holds and the one rendering of it there is.
+fn event_dhcp_option_written(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    code: DhcpOptionCode,
+    value: &str,
+    now: i64,
+) -> Result<i64> {
+    transaction
+        .execute(
+            "INSERT INTO event_log (network, kind, resource_id, state, recorded_at, actor)
+             VALUES (?1, ?2, ?3,
+                     json_object('network', ?1, 'code', ?4, 'value', ?5,
+                                 'written_by', ?7), ?6, ?7)",
+            params![
+                network,
+                EventKind::DhcpOption.as_str(),
+                dhcp_option_id(code),
+                code.number(),
+                value,
+                now,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("recording a DHCP option"))?;
 
     history::appended(transaction, writing.retention, now)
 }
@@ -3579,6 +3964,208 @@ pub(crate) fn delete_upstream_resolver(
     transaction
         .commit()
         .map_err(storage("committing the removal of an upstream resolver"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Say what a network answers for one option code.
+///
+/// One operation for both halves of it, because the resource has one
+/// changeable part and a code holds one value: `expected` is what
+/// says which half the caller meant. Nothing, and this is a
+/// compare-and-set against the code not being configured -- a value
+/// already there is a conflict rather than an overwrite, so a caller
+/// that had not read the network is told rather than silently
+/// replacing somebody's answer. A position, and it is a
+/// compare-and-set against the value still being at it, exactly as a
+/// zone's TTL is.
+///
+/// There is no unconditional write of either kind, which is the rule
+/// the whole store keeps: a read followed by a write is correct only
+/// until something gets in between, and two operators changing one
+/// network's resolver list from the same stale read is how a network
+/// comes to advertise an answer neither of them chose.
+///
+/// Changing the value rather than removing a row and writing another
+/// is also what keeps the answer continuous: between the two writes
+/// of a remove-and-write the network would answer the derived value
+/// for a configured code, or nothing at all.
+pub(crate) fn set_dhcp_option(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    code: DhcpOptionCode,
+    value: &str,
+    expected: Option<&Cursor>,
+) -> Result<Cursor> {
+    let parsed = canonical_dhcp_option_value(code, value)?;
+    let value = parsed.rendered();
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to set a DHCP option"))?;
+
+    require_network(&transaction, network)?;
+
+    let current = dhcp_option(&transaction, &writing.reading(network), code)?;
+    match (&current, expected) {
+        (Some(current), Some(expected)) if &current.cursor != expected => {
+            return Err(Error::changed(
+                DHCP_OPTION,
+                dhcp_option_id(code),
+                expected,
+                &current.cursor,
+            ));
+        }
+        (Some(current), None) => {
+            return Err(Error::Conflict {
+                kind: DHCP_OPTION,
+                id: dhcp_option_id(code),
+                held_by: format!(
+                    "the network {network} already answers the DHCP option {code} with {}; \
+                     change that value rather than adding a second answer for one code",
+                    current.value.rendered()
+                ),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(Error::NotFound {
+                kind: DHCP_OPTION,
+                id: format!("{} in the network {network}", dhcp_option_id(code)),
+            });
+        }
+        _ => {}
+    }
+
+    let sequence = event_dhcp_option_written(&transaction, writing, network, code, &value, now)?;
+
+    // Two statements rather than an upsert, because the caller has
+    // already said which of the two they meant and the engine
+    // refusing the other is the last check that they were right.
+    let changed = if current.is_some() {
+        transaction
+            .execute(
+                "UPDATE dhcp_option SET value = ?3, cursor_seq = ?4, written_by = ?5
+                  WHERE network = ?1 AND code = ?2",
+                params![
+                    network,
+                    code.number(),
+                    value,
+                    sequence,
+                    writing.actor.as_recorded()
+                ],
+            )
+            .map_err(storage("changing a DHCP option"))?
+    } else {
+        transaction
+            .execute(
+                "INSERT INTO dhcp_option (network, code, value, cursor_seq, written_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    network,
+                    code.number(),
+                    value,
+                    sequence,
+                    writing.actor.as_recorded()
+                ],
+            )
+            .map_err(|error| {
+                if is_constraint(&error) {
+                    Error::Conflict {
+                        kind: DHCP_OPTION,
+                        id: dhcp_option_id(code),
+                        held_by: format!(
+                            "the network {network} already answers the DHCP option {code}"
+                        ),
+                    }
+                } else {
+                    Error::storage("setting a DHCP option", error)
+                }
+            })?
+    };
+
+    // The statement above matched the row this transaction read, or
+    // the database is not the one it was read from. Nothing in this
+    // build can produce that, which is why it is an assertion of the
+    // transaction's own consistency rather than a case with a
+    // remedy.
+    if changed != 1 {
+        return Err(Error::Malformed {
+            detail: format!(
+                "setting the DHCP option {code} in the network {network} changed {changed} rows"
+            ),
+        });
+    }
+
+    transaction
+        .commit()
+        .map_err(storage("committing a DHCP option"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Stop a network answering for one option code, where its value is
+/// still where the caller read it.
+///
+/// Removing the row is how a code goes back to whatever the front-end
+/// derives, which for codes 3 and 6 is the arrival interface's own
+/// address and for the rest is nothing at all. That is not a special
+/// case of anything: the absence of a row is the configuration that
+/// does not override, as the absence of an upstream resolver is the
+/// configuration that does not forward.
+pub(crate) fn delete_dhcp_option(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    code: DhcpOptionCode,
+    expected: &Cursor,
+) -> Result<Cursor> {
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to remove a DHCP option"))?;
+
+    let current = dhcp_option(&transaction, &writing.reading(network), code)?.ok_or_else(|| {
+        Error::NotFound {
+            kind: DHCP_OPTION,
+            id: format!("{} in the network {network}", dhcp_option_id(code)),
+        }
+    })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(
+            DHCP_OPTION,
+            dhcp_option_id(code),
+            expected,
+            &current.cursor,
+        ));
+    }
+
+    let sequence = event_deleted(
+        &transaction,
+        writing,
+        network,
+        EventKind::DhcpOption,
+        &dhcp_option_id(code),
+        now,
+    )?;
+
+    transaction
+        .execute(
+            "DELETE FROM dhcp_option WHERE network = ?1 AND code = ?2",
+            params![network, code.number()],
+        )
+        .map_err(storage("removing a DHCP option"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing the removal of a DHCP option"))?;
 
     Ok(Cursor::new(
         writing.epoch.clone(),
