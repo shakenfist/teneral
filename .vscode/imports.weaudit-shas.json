@@ -1,17 +1,6 @@
 {
   "version": 1,
   "files": {
-    ".github/workflows/codeql-analysis.yml": {
-      "sha": "f9e0c8a01e5341267947151fefab721c5a7a3842",
-      "date": "2026-11-16",
-      "imported": {
-        "repo": "shakenfist/development",
-        "reviewer": "mikal",
-        "path": ".github/workflows/codeql-analysis.yml",
-        "commit": "28ebac12ef1aa4d9a05d6400e073602aa8f4ecdf",
-        "verified": true
-      }
-    },
     ".github/workflows/export-repo-config.yml": {
       "sha": "b9b3936053b8685ef0ae47f656b2f35aa62ba637",
       "date": "2026-09-27",
@@ -46,13 +35,13 @@
       }
     },
     ".github/workflows/prune-reviews.yml": {
-      "sha": "0c0cfe362b24e6bc67ccf1ddd09dacc722a0524f",
-      "date": "2026-11-01",
+      "sha": "e26503ce741b47a1e1fa6edceae8ab710619ac54",
+      "date": "2026-11-25",
       "imported": {
         "repo": "shakenfist/development",
         "reviewer": "mikal",
         "path": ".github/workflows/prune-reviews.yml",
-        "commit": "d8055a5e16965c0780483c737cca94caeabe81d8",
+        "commit": "ba5b12a0ff28ee446c284c591e01dffa60746df7",
         "verified": true
       }
     },
