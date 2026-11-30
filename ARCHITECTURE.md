@@ -75,10 +75,12 @@ only part the repository's tests cannot reach. It serves DISCOVER,
 REQUEST, DECLINE, RELEASE and INFORM on the interfaces `teneral serve`
 is told to, answering each client from the network that claimed the
 interface the request arrived on, with the nine options a client that
-asked for nothing was measured receiving, every one derived from the
-store's lease time or from the interface itself. It does not serve
-BOOTP-only clients, relayed requests or any option outside those
-nine, and it serves no namespace: an interface in no namespace is
+asked for nothing was measured receiving, derived from the store's
+lease time and the interface itself, and the values the network has
+configured for the seven codes an operator may set, two of which
+replace a derived option. It does not serve BOOTP-only clients,
+relayed requests or any option outside those seven and the derived
+ones, and it serves no namespace: an interface in no namespace is
 attached under `root`. It depends on the store and not on the control
 plane. See [docs/dhcpv4.md](docs/dhcpv4.md).
 
@@ -86,20 +88,21 @@ The second exists, as the `teneral-dns` crate: a `ZoneHandler` over
 the store rather than a zone kept in memory, so a query is a store
 read and there is no cache to go stale, with one catalog per network
 and the socket a datagram arrived on as what picks it. It answers
-forward address queries for a network's own names -- a record an
-operator wrote, a binding's host name, and the name a client asked to
-be called -- with an authoritative NXDOMAIN for a name inside a zone
-that nothing holds and an empty answer with the zone's SOA for a type
-a held name does not carry. It forwards what no zone of the network
-covers to that network's own upstream resolvers, refuses the rest
-where a network has none, and answers PTR for the arrival interface's
-own prefix without ever forwarding one. One exception runs the other
-way: a name an operator listed as forwarded, and every name beneath
-it, goes to the resolvers that row names instead of being answered out
-of the zone it sits in, which is the only path by which a name inside
-a network's own name space leaves the box. It depends on the store and
-not on the control plane. See [docs/dns.md](docs/dns.md). TFTP and the
-metadata service are not built.
+forward queries for a network's own names -- an address, an alias or a
+text record an operator wrote, a binding's host name, and the name a
+client asked to be called -- with an authoritative NXDOMAIN for a name
+inside a zone that nothing holds and an empty answer with the zone's
+SOA for a type a held name does not carry. It forwards what no zone of
+the network covers to that network's own upstream resolvers, refuses
+the rest where a network has none, and answers PTR for the arrival
+interface's own prefix without ever forwarding one. One exception runs
+the other way: a name an operator listed as forwarded, and every name
+beneath it, goes to the resolvers that row names instead of being
+answered out of the zone it sits in, which is the only path by which a
+name inside a network's own name space leaves the box. It depends on
+the store and not on the control plane. See
+[docs/dns.md](docs/dns.md). TFTP and the metadata service are not
+built.
 
 The daemon opens that front-end's sockets: one UDP socket and one TCP
 listener per interface an operator named, bound to that interface's

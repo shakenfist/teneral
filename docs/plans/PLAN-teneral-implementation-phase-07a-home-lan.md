@@ -176,7 +176,9 @@ name it as the resolver -- the configuration this front-end
 exists to make honest, broken again and quietly." On a LAN whose
 DNS failure mode is hanging sudo on every host, that is in scope.
 
-**Three stale claims, none of them new.** `docs/releasing.md`
+**Three stale claims, none of them new -- and three was a floor: 7a-i
+counted ten, in six files.** The survey found these three.
+`docs/releasing.md`
 opens its own process section with "**Nothing here can run
 yet.** ... there is no GitHub repository behind them: no remote to
 push a branch to, no merge queue to land it through". The master
@@ -189,11 +191,13 @@ tense error now. The repository has existed since 2026-11-27 and
 three pull requests have merged through the queue.
 
 Issue #6 already tracks this class of claim, but it names
-`docs/development.md` and `AGENTS.md` and no others, so the class
-is five files wide and the issue sees two of them. This phase
-corrects the three it found, in 7a-i, and comments on the issue
-with them rather than closing it, because the two it does name
-are a documentation sweep that is nothing to do with a home LAN.
+`docs/development.md` and `AGENTS.md` and no others. Both of those
+had been corrected by phase 6 by the time this survey ran, so the
+issue's own two files were done and the class was wider than the
+issue saw. This phase corrects every live claim of the kind that 7a-i
+found, which was ten in six files that the issue does not name (the
+count is in 7a-i's execution notes), and reports on the issue rather
+than closing it.
 `docs/releasing.md` also says "Packaging is a decision for the
 phase that gives the daemon something worth installing", which is
 7b, not here.
@@ -760,7 +764,7 @@ None of these may run in parallel in one worktree: two
 | 7a-f | medium | sonnet | none | Notice a dead DNS socket, per decision 12. `docs/dns.md`'s limits table row "Noticing that a DNS socket has died" states the problem and the shape of the fix: the library reports a dead socket only to whoever awaits the server, so this needs a task and a cancellation handle per served network. Read `teneral/src/dns.rs` for how the servers are started and `teneral/src/dhcp.rs` for what the DHCPv4 side does when its socket fails, which is the behaviour to match -- fatal, with an error naming the interface and the network. The daemon's shutdown path must still be graceful for the ordinary case; what changes is that an unexpected server exit becomes an error rather than a value nobody reads until the daemon stops. Leave `docs/dns.md` untouched: 7a-i owns that page and deletes the limits-table row and the sentence offering the authoritative-answer counter as the field signal, since it stops being the only signal. Commit subject: "Stop when the DNS server stops." |
 | 7a-g | high | opus | none | The control API and the debugging client. Operations over the two new resources -- `dhcp_option` from 7a-b and `forward_name` from 7a-e -- following exactly the shape phase 6 used for zones, records and upstreams: read `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md` together, because `scripts/check-api-docs.sh` asserts every operation is documented and every documented operation exists, and it will fail the commit for either half. The widened record types from 7a-d change the existing record operations' validation rather than adding operations. Capabilities unchanged: these are per-network resources, so `read`/`write`/`watch` over the token's scope, with a refusal test per operation for a token scoped to another network -- the pattern phase 4 established and the only thing that makes the scope real. Widen `teneral/src/client.rs` and `teneral/src/cli.rs` to reach every new operation; the existing test that names every operation in the schema rather than counting subcommands is what proves it, so that test is the one to extend. Watch events for both new resources, with the event kinds following the existing naming. Commit subject: "Reach the new resources over the API." |
 | 7a-h | high | opus | none | The lab, serving a replica. Deploy `playbooks/linux-bridge-lab-debian-13.yml` again, record the deployment identifier with its kernel and package versions, and run **teneral** on it configured as a replica of `192.168.1.0/24`: option 3 at a router that is not the server, option 6 at a resolver that is not the server, options 4, 42 and 44 at that resolver, option 119 with two search domains, option 121 with a default route; a zone with A records, at least three CNAMEs including one pointing outside the zone, a TXT record, an `_acme-challenge` forward override pointing at a stub upstream, reverse answers, and **at least 64 reservations**, which is the LAN's real count and the difference between a population and an example. Configure all of it with the debugging client and nothing else, as phase 6's lab was, and keep the second network configured differently throughout so every result is also an isolation result. Measure: a client receiving the full option set and a capture proving the bytes; `dig` showing the CNAME chase, the TXT, the apex NS and an authoritative denial for a sibling of the forwarded name; the stub upstream's record of exactly which names reached it; and the store read per query for a chased CNAME against phase 6's figures of 5025 and 2113 queries a second, which is the number decision 6's cost should be argued from. Then **kill the DNS server's socket from outside and confirm the daemon stops**, which is 7a-f's only end-to-end proof. Tear the lab down and say so. Where the replica cannot be made faithful, say which part and why rather than narrowing the claim quietly. Commit subject: "Serve a replica of the LAN in the lab." |
-| 7a-i | medium | sonnet | none | Documentation and fold-back. No front-end code. (1) `docs/dhcpv4.md`: the option table at `:141` gains five rows and two of its existing rows become conditional; the paragraph at `:152` about measured order needs the new positions; a section on configuring an option value, what each code's value looks like, and the two refusals -- an unencodable value and one over 255 octets with decision 5's reasoning. (2) `docs/dns.md`: CNAME and TXT with the chase rule and its bound, the forward override with the isolation argument and the test that holds it, the apex NS; and in the limits table, **four rows change rather than being appended to** -- "Any record type but an address record" narrows to what is still missing (SRV, MX, and AAAA for a different reason), "An apex NS record" goes, "Noticing that a DNS socket has died" goes, together with the sentence in it offering the authoritative-answer counter as the field signal (7a-f made it stop being the only one), and the record-name sentence about underscores is corrected. (3) `docs/binding-store.md`: the two new resources. (4) `ARCHITECTURE.md`: only if the shape changed -- it did not, so check and say so rather than editing. (5) `AGENTS.md`: only conventions that changed, which is the split name validator and nothing else; every line there costs context on every task. (6) `docs/provenance.md`: 7a-a's rows are already there, so this is a consistency read rather than a write. (7) **Fold back into the master plan**: phase 7's row becomes 7a and 7b, the sketch paragraph is rewritten against what the survey found -- the reference implementation on the operator's own network being bind9 and isc-dhcp-server rather than dnsmasq, which is the load-bearing correction -- the *Future work* entries this phase closes or rewrites, and new entries written in full rather than named: the RFC 3396 split declined in decision 5, **the unbounded total size of a reply carrying several configured options, which 7a-c found and this plan's risks state in full -- option 57 unread, no drop policy measured, and no honest total bound available on the write path**, options 249 and 150 and why they were excluded, SRV and the record types still missing, the identity-to-scope mapping 7b needs from these libraries, and the two stale pre-repository claims this phase corrected with a note that issue #6 names two files and there were four. (8) Correct the three pre-repository claims the survey found stale: `docs/releasing.md`'s "Nothing here can run yet", the master plan's *Future work* entry on the GitHub side, and the master plan's Execution prose saying phases 2, 3 and 4 landed without a pull request "because there is still no remote", which was true when written and is a tense error now. Commit subject: "Document what a home LAN needs." |
+| 7a-i | medium | sonnet | none | Documentation and fold-back. No front-end code. (1) `docs/dhcpv4.md`: the option table at `:141` gains five rows and two of its existing rows become conditional; the paragraph at `:152` about measured order needs the new positions; a section on configuring an option value, what each code's value looks like, and the two refusals -- an unencodable value and one over 255 octets with decision 5's reasoning. (2) `docs/dns.md`: CNAME and TXT with the chase rule and its bound, the forward override with the isolation argument and the test that holds it, the apex NS; and in the limits table, **four rows change rather than being appended to** -- "Any record type but an address record" narrows to what is still missing (SRV, MX, and AAAA for a different reason), "An apex NS record" goes, "Noticing that a DNS socket has died" goes, together with the sentence in it offering the authoritative-answer counter as the field signal (7a-f made it stop being the only one), and the record-name sentence about underscores is corrected. (3) `docs/binding-store.md`: the two new resources. (4) `ARCHITECTURE.md`: only if the shape changed -- it did not, so check and say so rather than editing. (5) `AGENTS.md`: only conventions that changed, which is the split name validator and nothing else; every line there costs context on every task. (6) `docs/provenance.md`: 7a-a's rows are already there, so this is a consistency read rather than a write. (7) **Fold back into the master plan**: phase 7's row becomes 7a and 7b, the sketch paragraph is rewritten against what the survey found -- the reference implementation on the operator's own network being bind9 and isc-dhcp-server rather than dnsmasq, which is the load-bearing correction -- the *Future work* entries this phase closes or rewrites, and new entries written in full rather than named: the RFC 3396 split declined in decision 5, **the unbounded total size of a reply carrying several configured options, which 7a-c found and this plan's risks state in full -- option 57 unread, no drop policy measured, and no honest total bound available on the write path**, options 249 and 150 and why they were excluded, SRV and the record types still missing, the identity-to-scope mapping 7b needs from these libraries, and the stale pre-repository claims this phase corrected, **which were ten in six files and not the three the survey found nor the two this row first said**, with a note that issue #6 names two files, both already corrected, and the ten were elsewhere. (8) Correct every live pre-repository claim: the survey's three -- `docs/releasing.md`'s "Nothing here can run yet", the master plan's *Future work* entry on the GitHub side, and the master plan's Execution prose saying phases 2, 3 and 4 landed without a pull request "because there is still no remote" -- and whatever else a search of the tree finds, which is the other seven. Completed phase files are the historical record and are not edited. Commit subject: "Document what a home LAN needs." |
 
 ## Risks and mitigations
 
@@ -1060,7 +1064,7 @@ rather than ticking it.
     Execution prose no longer says there is still no remote.
     `grep -rn "no remote\|does not exist\|cannot run yet"` over
     the tree returns nothing that is false, and issue #6 is
-    commented with the three files it did not name.
+    reported on with the six files it did not name, and not closed.
 28. The master plan's Execution table carries 7a and 7b, phase
     6's `Merged` cell names `2ad0f29 (#7)` and
     `homelab-deployments-lfs 3b94326 (!13)`, and the phase 7
@@ -1943,3 +1947,67 @@ address does not cover both identities at once while a lease is live.
 Taking the lease away with `revoke-lease` was what let the second client
 have it. That is phase 4's identity model behaving as designed, met from
 outside for the first time.
+
+### 7a-i: documentation and fold-back
+
+**2026-11-30, AEDT. The pages say what the software does, and the
+stale claims were ten in six files.** This step changed no code. Four
+things in its row were wrong when it ran and are corrected here rather
+than in the row's text, which stays as the record of what was asked.
+
+**The count.** The survey said three pre-repository claims, this row said
+two and then three, and issue #6 names two files. A search of the tree
+found ten live claims in six files: `docs/releasing.md`'s "Nothing here
+can run yet"; five in the master plan, which are the Execution prose
+saying there is still no remote, the phase 2 summary's "a repository
+that does not exist", the *In this repository* paragraph saying there
+is no `origin`, the one saying review tracking is not set up, and the
+*Future work* entry on the GitHub side; the `prune-reviews.yml` row of
+`docs/development.md`, which said its GitHub-side configuration did not
+exist yet where the paragraph below it said the workflow had run and
+pushed; the comment in `.vscode/review-scope.toml` saying the exported
+configuration did not exist; and the same review-tracking sentence in
+`PLAN-TEMPLATE.md` and in `PUSH-AUDIT.md`. The two files issue #6 names
+were already correct: phase 6's documentation step rewrote both. Phase 1
+and 2's plan files say "there is no remote" and are not corrected, being
+the record of what was true when those phases shipped.
+
+The *Future work* entry on the GitHub side was checked against GitHub
+rather than copied from the survey, and the outcome is more specific
+than "set up" or "not": a `review-marks` environment exists and has no
+deployment-branch policy, so the step that matters about it is not met;
+no ruleset exists, so neither the merge queue nor the App and key are
+owed yet; there is no `release` environment and no tag ruleset; and no
+tag has been pushed, so the release workflow has never run.
+
+**`ARCHITECTURE.md` was not accurate and needed two more edits.** 7a-b,
+7a-e and 7a-g corrected it, and this step's check found two sentences
+those did not reach: the DHCPv4 paragraph still said every option was
+derived and none was configurable, and the DNS paragraph still said the
+front-end answered address queries only. The shape did not change, and
+the component inventory and the data flow are as they were; two
+descriptions of what a component serves were out of date.
+
+**A fourth stale claim, in `docs/binding-store.md`, was not among the
+ten.** Its *Known gaps* said a binding's hostname was not held to the
+label grammar on the way in, which 7a-d made false -- a binding's
+hostname goes through the single-label validator -- and its prose about
+the record type being only the address record was false too. Both are
+corrected in the page.
+
+**`AGENTS.md` gains one bullet.** The split validator is three entry
+points over two label grammars rather than two validators: a record's or
+a forwarded name's owner name, which allows an underscore; a host name
+of several labels, for a zone suffix or a search entry; and a single
+label, for a client's or a binding's. Nothing else there changed, and
+what was left out is every other thing this phase learned, each of which
+an agent can read from the code or from `docs/`.
+
+**The master plan's phase 7 row and sketch were already split in the
+planning commit** and were verified and left alone. Its *Future work*
+gains the RFC 3396 split declined, the unbounded total size of a reply
+with its three findings and what a fix would need, options 249 and 150,
+the record types still missing, the identity-to-scope mapping 7b needs
+from these libraries, a Done entry for what 7a measured, and rewrites
+of the entries on the dead DNS socket, the option table, the record
+types and packaging.

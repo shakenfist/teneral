@@ -57,6 +57,15 @@ and each of them has already been decided:
   about it. A test that touches names uses two networks publishing
   the same suffix *and* the same name, which is the same property on
   the axis names travel on.
+- **There is no single name validator: pick the entry point that fits
+  the name.** In `teneral-store/src/ops.rs`, `canonical_record_name` is
+  for a record's or a forwarded name's whole owner name and allows an
+  underscore; `canonical_host_name` is for a name that will be published
+  as a host's -- a zone suffix, a domain search entry -- may hold
+  several labels and does not; `canonical_client_name` is one host-name
+  label, for a client's or a binding's. Three entry points over two
+  label grammars, and a caller that reaches for the wrong one gets the
+  wrong rule silently.
 - **A name derived from a binding or a lease is a projection, never
   a row.** It is computed when a query asks for it, so it has no
   table, no write operation, no resource kind and no event of its
