@@ -6242,6 +6242,102 @@ async fn a_forwarded_name_outside_every_zone_is_refused_and_so_is_one_at_a_zones
 }
 
 #[tokio::test]
+async fn a_zone_at_a_name_its_network_forwards_is_refused() {
+    let fixture = TwoNetworks::new("forward-names-zone-mirror").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+    let forwarded = format!("x.{ZONE_SUFFIX}");
+
+    // Accepted, being inside the zone and deeper than its suffix,
+    // which is what an exception carved out of a zone's authority is.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name inside the zone");
+
+    // And now that same name as a zone of its own, which is the
+    // refusal above reached by writing the two rows in the other
+    // order. A catalog registers a forwarder after a zone handler and
+    // keys both by the name, so this zone would be answered by the
+    // resolver and every record configured inside it would stop being
+    // answered at all.
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &forwarded, ZONE_TTL)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, id, held_by }
+                 if *kind == "zone"
+                     && id == &forwarded
+                     && held_by.contains("forwards the name")),
+        "{refusal:?}"
+    );
+
+    {
+        let view = fixture.store.read().await.unwrap();
+        assert_eq!(
+            view.zones(ALPHA).await.unwrap().len(),
+            1,
+            "the suffix published already, and nothing else"
+        );
+    }
+
+    // The refusal is one network's. The other forwards nothing at
+    // that name, so the same suffix is an ordinary zone there -- which
+    // is the axis every name in this store travels on.
+    fixture
+        .store
+        .create_zone(&OPERATOR, BETA, &forwarded, ZONE_TTL)
+        .await
+        .expect("a zone in the network that forwards nothing at that name");
+
+    // And the removal of the zone the row sits inside is refused too,
+    // naming the row. Letting it go would leave a forwarded name
+    // excepted from no zone's authority, which is the row the write
+    // path refuses outright -- reached by removing rather than by
+    // writing.
+    let held = {
+        let view = fixture.store.read().await.unwrap();
+        view.zone(ALPHA, ZONE_SUFFIX).await.unwrap().unwrap()
+    };
+    let refusal = fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, ZONE_SUFFIX);
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("removing the zone of a forwarded name: {other:?}"),
+    }
+
+    // Removing the row is what lets the zone go.
+    let row = {
+        let view = fixture.store.read().await.unwrap();
+        view.forward_name(ALPHA, &forwarded, resolver)
+            .await
+            .unwrap()
+            .expect("the row that was written")
+    };
+    fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, &forwarded, resolver, &row.cursor)
+        .await
+        .expect("the forwarded name goes");
+    fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .expect("and then the zone does");
+}
+
+#[tokio::test]
 async fn a_forwarded_name_takes_a_records_grammar_and_not_a_host_names() {
     let fixture = TwoNetworks::new("forward-names-grammar").await;
     publish(&fixture, ZONE_TTL).await;
@@ -6715,6 +6811,78 @@ async fn an_alias_and_another_type_at_one_name_are_refused_in_both_directions() 
         RecordData::Txt(vec!["hello".to_owned()]),
     )
     .await;
+}
+
+#[tokio::test]
+async fn an_alias_at_a_zones_apex_is_refused_and_another_type_there_is_not() {
+    let fixture = TwoNetworks::new("records-cname-apex").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // The apex answers two records nobody wrote -- the zone's SOA and
+    // its NS -- and neither is a row in this table, so the read the
+    // collision check makes cannot see them. The suffix is what it
+    // compares against instead, which is why this one is decidable on
+    // the write path where the projection case is not.
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            ALPHA,
+            ZONE_SUFFIX,
+            &RecordData::Cname(format!("elsewhere.{ZONE_SUFFIX}")),
+        )
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, held_by, .. } => {
+            assert_eq!(*kind, "static record");
+            assert!(held_by.contains("is the apex of"), "{held_by}");
+            assert!(held_by.contains("3.6.2"), "{held_by}");
+        }
+        other => panic!("an alias at the apex: {other:?}"),
+    }
+
+    // And the rule is the alias's and not the apex's. An address
+    // record and a text record at a zone's own name are ordinary
+    // records, the apex being a name like any other for the types an
+    // operator can write.
+    write_record(&fixture, ALPHA, ZONE_SUFFIX, RecordData::A(ALPHA_ADDRESS)).await;
+    write_record(
+        &fixture,
+        ALPHA,
+        ZONE_SUFFIX,
+        RecordData::Txt(vec!["v=spf1 -all".to_owned()]),
+    )
+    .await;
+
+    // And the same collision reached by writing the two rows in the
+    // other order: an alias deeper in the zone, which is an ordinary
+    // record, and then a zone of its own at that name, which would
+    // make it an apex. Refused naming the alias, the remedy being to
+    // remove it.
+    let deeper = format!("x.{ZONE_SUFFIX}");
+    write_record(
+        &fixture,
+        ALPHA,
+        &deeper,
+        RecordData::Cname(format!("elsewhere.{ZONE_SUFFIX}")),
+    )
+    .await;
+
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &deeper, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, &deeper);
+            assert!(held_by.contains("holds an alias at"), "{held_by}");
+            assert!(held_by.contains("3.6.2"), "{held_by}");
+        }
+        other => panic!("a zone at a name an alias stands at: {other:?}"),
+    }
 }
 
 #[tokio::test]

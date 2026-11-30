@@ -428,11 +428,18 @@ async fn serve_on(
 /// Distinct, because a name sent to two resolvers is two rows and one
 /// exception: a line that named it twice would read as two names
 /// leaving where one does.
+///
+/// Every name held is searched rather than only the last, for the
+/// reason the catalog's own grouping of these rows searches: the store
+/// returns them ordered by name and so already adjacent, and a
+/// comparison against the last would have been correct while
+/// depending on an `ORDER BY` the read does not promise anybody. A
+/// handful of rows make the search free.
 fn forwarded_names(forwarded: &[teneral_store::ForwardName]) -> Vec<&str> {
     let mut names: Vec<&str> = Vec::new();
 
     for row in forwarded {
-        if names.last() != Some(&row.name.as_str()) {
+        if !names.contains(&row.name.as_str()) {
             names.push(&row.name);
         }
     }
@@ -745,12 +752,40 @@ mod tests {
     use tokio::sync::watch;
 
     use super::{
-        Claim, Counted, Counting, Handler, Label, ResponseCode, claimed_by, counted, watch_server,
+        Claim, Counted, Counting, Handler, Label, ResponseCode, claimed_by, counted,
+        forwarded_names, watch_server,
     };
 
     /// Longer than anything here takes, and the bound that turns a
     /// wait that never ends into a failure instead of a hung run.
     const A_MOMENT: Duration = Duration::from_secs(10);
+
+    /// One forwarded name, as the store hands one over.
+    fn forwarded(name: &str, address: std::net::Ipv4Addr) -> teneral_store::ForwardName {
+        teneral_store::ForwardName {
+            network: "alpha".to_owned(),
+            name: name.to_owned(),
+            address,
+            cursor: teneral_store::Cursor::presented("a-test", 1),
+            written_by: "a test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_name_sent_to_two_resolvers_is_named_once_however_the_rows_arrive() {
+        // The store returns these ordered by name, and so adjacent,
+        // which a comparison against the last name alone would have
+        // been enough for. That order is not depended on: the read
+        // promises it to nobody, and the catalog's own grouping of the
+        // same rows searches every name it has for the same reason.
+        let rows = [
+            forwarded("one.lan", std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            forwarded("two.lan", std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            forwarded("one.lan", std::net::Ipv4Addr::new(9, 9, 9, 9)),
+        ];
+
+        assert_eq!(forwarded_names(&rows), vec!["one.lan", "two.lan"]);
+    }
 
     /// A server on a loopback socket, which needs no privilege.
     async fn a_running_server() -> (Server<Handler>, Label) {

@@ -311,6 +311,19 @@ delegation is lame by construction. Answering for `ns.<suffix>` is a
 deliberate improvement rather than a reproduction, and the rig
 compares the NS record while declaring the address divergent.
 
+**The improvement is one-directional.** The reverse probe answers out
+of what the store holds, and this name is derived from a suffix rather
+than written, so a PTR for the interface's own address is an
+authoritative denial unless a row happens to hold that address under
+some other name. The two views of this one name disagree on purpose: a
+network publishing both `lan` and `guest.lan` derives two such hosts
+with an equal claim on the one address, and there is no row to break
+the tie with -- which is the same thing the forward side resolves by
+publishing a label under *every* zone, an answer a single reverse name
+cannot give. A resolver checking a delegation forward finds the
+address it needs; one checking it in reverse finds nothing. It is in
+[the limits](#the-limits).
+
 **Both reverse zones answer the apex SOA and NS with nothing.** There
 is no configured suffix to derive a name from, a name borrowed from one
 of the network's forward zones would be a claim nobody made, and an NS
@@ -411,7 +424,12 @@ newline in a record is how one log line becomes two.
 3.6.2 allows no other data at a node with a CNAME, so the write path
 refuses an alias at a name holding a record of another type, a record
 of another type at a name holding an alias, and a second alias, each
-refusal citing the section and naming the type already held. The
+refusal citing the section and naming the type already held. An alias
+at a zone's own apex is refused by the same sentence and not by the
+same read: the apex answers the two records nobody wrote, so the
+collision is with the derived SOA and NS rather than with a row, and
+what the write path compares against there is the suffix. An address
+record or a text record at an apex is ordinary. The
 precedence between sources is the other half: an alias is an operator's
 record, so it wins over a binding's name and a lease's name at the same
 label exactly as an address record does, and the projection is not
@@ -931,6 +949,7 @@ costs.
 | **An upstream resolver with a port or a preference** | A resolver is keyed by network and address, so a network cannot forward to two resolvers at one address on different ports and cannot say which to prefer. Port 53 is what a deployment uses and no consumer has asked for another. It costs the tests something today: a stub upstream has to bind a distinct loopback address on port 53 rather than an ephemeral port. |
 | **An Extended DNS Error on a refusal** | The reference's REFUSED carries an EDNS Extended DNS Error of 14, "Not Ready", which tells a client *why* it was refused. Teneral sends the bare REFUSED, and the reason is the library rather than the choice: its EDNS option type has no variant for an extended error, and the response's EDNS record is assembled inside its own request handling where a zone handler cannot reach. A refusal is therefore not diagnosable from the wire. |
 | **The recursion-available bit on an authoritative answer** | RFC 1035 section 4.1.1 defines `ra` as denoting whether recursive query support is available *in the name server*, which is a property of the server and not of the answer. Teneral sets it only on an answer its forwarder produced, so a network that really will recurse still clears the bit on every answer out of its own zone, which is untrue -- and a stub resolver entitled to believe it could stop asking teneral for any name outside the zone. **This is a defect and not a choice.** It is blocked on the same thing the Extended DNS Error is: the library builds the response header inside its own request handling, and a zone handler returns a lookup result and never sees it. One piece of work would close both. The differential corpus keeps `ra` in its divergent list, so the day it becomes settable a case fails and says so. |
+| **A reverse answer for the apex NS host** | `ns.<suffix>` is answered forward, from the arrival interface's address, and has no PTR of its own: the reverse side reads rows and this name is not one. A network publishing two zones derives two of these hosts for one address with nothing to choose between them, so the alternative is a reverse answer naming a host nobody configured. Costs a resolver that validates a delegation by reverse lookup the confirmation it was after; the forward answer, which is what following an NS record needs, is there. |
 | **A network namespace** | Every served interface is in no namespace, attached under `root`. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- so the variation changes where a socket is made and nothing else. |
 
 ## Where this was measured

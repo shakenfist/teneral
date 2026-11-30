@@ -4056,6 +4056,17 @@ const RECORD_TYPES_AT_NAME: &str =
 /// "the canonical name of this name" two answers, and a chase would
 /// have to pick one by row order.
 ///
+/// An alias at a zone's own apex is refused for the same reason and
+/// not by the same read. The apex holds the two records nobody wrote
+/// -- the derived SOA and the derived NS -- and a handler answers
+/// both there while chasing an alias for every other type, so an
+/// alias at a suffix is a node holding a CNAME and other data just as
+/// surely as one at a name holding an address record. Neither derived
+/// record is a row, so the read below cannot see them; the suffix
+/// itself is a row, which is what makes this decidable here. An
+/// address or a text record at an apex stays legal, the apex being a
+/// name like any other for the types an operator can write.
+///
 /// What this cannot reach is a collision with a *projected* name --
 /// one a binding or a lease contributes -- because that is not a row
 /// in this table and the set of them changes without anything being
@@ -4068,7 +4079,22 @@ fn require_no_alias_collision(
     network: &str,
     name: &str,
     data: &RecordData,
+    suffix: &str,
 ) -> Result<()> {
+    let writing_alias = data.record_type() == RecordType::Cname;
+
+    if writing_alias && suffix == name {
+        return Err(Error::Conflict {
+            kind: STATIC_RECORD,
+            id: static_record_id(name, data),
+            held_by: format!(
+                "the name {name} is the apex of the network {network}'s zone {suffix}, where that \
+                 zone's SOA and NS are answered from, and RFC 1034 section 3.6.2 allows no other \
+                 data at a name an alias is held at"
+            ),
+        });
+    }
+
     let mut statement = transaction
         .prepare_cached(RECORD_TYPES_AT_NAME)
         .map_err(storage("preparing a read of the types held at a name"))?;
@@ -4081,7 +4107,6 @@ fn require_no_alias_collision(
         held.push(row.map_err(storage("reading a type held at a name"))?);
     }
 
-    let writing_alias = data.record_type() == RecordType::Cname;
     let alias_held = held.iter().any(|kind| kind == RecordType::Cname.as_str());
 
     let conflict = if writing_alias {
@@ -4112,15 +4137,20 @@ fn require_no_alias_collision(
     Ok(())
 }
 
-/// Refuse a record whose name falls inside none of its network's
-/// zones.
-fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) -> Result<()> {
+/// The suffix of the zone a record's name falls inside, or a refusal
+/// naming the name.
+///
+/// The suffix is returned rather than discarded because the caller's
+/// next question is about it: an alias is refused at a zone's apex,
+/// and asking for the suffix twice would be two reads of one row with
+/// nothing holding the two answers together.
+fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) -> Result<String> {
     let found: Option<String> = transaction
         .query_row(ZONE_FOR_NAME, params![network, name], |row| row.get(0))
         .optional()
         .map_err(storage("looking for the zone a record belongs to"))?;
 
-    if found.is_none() {
+    let Some(suffix) = found else {
         return Err(Error::Invalid {
             what: "static record",
             detail: format!(
@@ -4128,9 +4158,9 @@ fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) ->
                  would ever be answered from it; configure the zone first"
             ),
         });
-    }
+    };
 
-    Ok(())
+    Ok(suffix)
 }
 
 /// Refuse a forwarded name that is not an exception inside one of its
@@ -4190,6 +4220,90 @@ fn require_forwardable_name(
     Ok(())
 }
 
+/// One resolver a network already sends a name to, if it sends it
+/// anywhere.
+///
+/// One row and not the collection: what asks is a refusal that names
+/// where the name goes, and a name sent to two resolvers is two rows
+/// and one exception, so the first is enough to say what is in the
+/// way.
+const FORWARD_NAME_ADDRESS: &str = "SELECT address FROM forward_name
+     WHERE network = ?1 AND name = ?2 ORDER BY address LIMIT 1";
+
+/// An alias one network holds at one name, if it holds one there.
+const ALIAS_AT_NAME: &str = "SELECT rdata FROM static_record
+     WHERE network = ?1 AND name = ?2 AND type = 'cname' LIMIT 1";
+
+/// Refuse a zone whose suffix is a name this network already holds
+/// something at that only works below an apex.
+///
+/// Two refusals, and both are the mirror of a refusal made on the
+/// other row's own write path. Each of those was written to keep a
+/// name from becoming unanswerable with nothing saying so, and each
+/// asked its question of the zones that existed when the row was
+/// written -- so without the mirror the same pair of rows is reachable
+/// by writing them in the other order, and the refusal protects
+/// nothing.
+///
+/// A **forwarded name** at this suffix is
+/// [`require_forwardable_name`]'s second refusal from the other side.
+/// A catalog registers a zone handler and then a forwarder, keyed by
+/// name, so the forwarder would replace the handler: every record an
+/// operator configured inside the zone would stop being answered and
+/// the whole suffix would go to a resolver instead.
+///
+/// An **alias** at this suffix is [`require_no_alias_collision`]'s
+/// apex refusal from the other side. The apex answers the SOA and the
+/// NS the zone derives, so an alias there is a node holding a CNAME
+/// and other data, which RFC 1034 section 3.6.2 forbids.
+///
+/// Each remedy names the row rather than the zone, because the row is
+/// what an operator removes to make the zone serveable.
+fn require_suffix_is_free(
+    transaction: &Transaction<'_>,
+    network: &str,
+    suffix: &str,
+) -> Result<()> {
+    let forwarded: Option<i64> = transaction
+        .query_row(FORWARD_NAME_ADDRESS, params![network, suffix], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage("looking for a forwarded name at a zone's suffix"))?;
+
+    if let Some(address) = forwarded {
+        let address = address_from_row(address)?;
+        return Err(Error::Conflict {
+            kind: ZONE,
+            id: suffix.to_owned(),
+            held_by: format!(
+                "the network {network} forwards the name {suffix} to {address}, and a zone at a \
+                 forwarded name is answered by the forwarder rather than from its own records; \
+                 remove the forwarded name first"
+            ),
+        });
+    }
+
+    let alias: Option<String> = transaction
+        .query_row(ALIAS_AT_NAME, params![network, suffix], |row| row.get(0))
+        .optional()
+        .map_err(storage("looking for an alias at a zone's suffix"))?;
+
+    if let Some(target) = alias {
+        return Err(Error::Conflict {
+            kind: ZONE,
+            id: suffix.to_owned(),
+            held_by: format!(
+                "the network {network} holds an alias at {suffix} standing for {target}, and the \
+                 apex of a zone answers that zone's SOA and NS, which RFC 1034 section 3.6.2 \
+                 allows no alias to share a name with; remove the alias first"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 /// Give a network a zone.
 pub(crate) fn create_zone(
     conn: &mut Connection,
@@ -4207,6 +4321,7 @@ pub(crate) fn create_zone(
         .map_err(storage("starting a transaction to create a zone"))?;
 
     require_network(&transaction, network)?;
+    require_suffix_is_free(&transaction, network, &suffix)?;
 
     let sequence = event_zone_written(&transaction, writing, network, &suffix, ttl_seconds, now)?;
 
@@ -4307,11 +4422,25 @@ pub(crate) fn update_zone(
     ))
 }
 
+/// A forwarded name inside a zone, where the *zone* is the parameter:
+/// [`RECORD_INSIDE_ZONE`]'s comparison against the other table, and
+/// the reasoning there about which side a wildcard could reach
+/// applies here unchanged.
+const FORWARDED_NAME_INSIDE_ZONE: &str = "SELECT name FROM forward_name
+     WHERE network = ?1 AND (name = ?2 OR name LIKE '%.' || ?2)
+     ORDER BY name LIMIT 1";
+
 /// Remove a zone that is still where the caller read it.
 ///
 /// Refused while a record inside it is still configured, naming one,
 /// for the reason this section's comment gives: the record would stay
-/// in the store, answer nothing, and say nothing about why.
+/// in the store, answer nothing, and say nothing about why. Refused
+/// while a *forwarded name* inside it is configured for the same
+/// reason read through [`require_forwardable_name`]: that row is how a
+/// name is excepted from a zone's authority, and a removal would leave
+/// it with nothing to be excepted from -- a row the write path refuses
+/// to create, left behind by a removal, still sending one name to a
+/// resolver the network chose for a zone it no longer publishes.
 pub(crate) fn delete_zone(
     conn: &mut Connection,
     writing: &Writing<'_>,
@@ -4349,6 +4478,27 @@ pub(crate) fn delete_zone(
             held_by: format!(
                 "the record {name} is inside it, and a record outside every zone answers \
                  nothing; remove the records first"
+            ),
+        });
+    }
+
+    let excepted: Option<String> = transaction
+        .query_row(
+            FORWARDED_NAME_INSIDE_ZONE,
+            params![network, suffix],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage("looking for the forwarded names inside a zone"))?;
+
+    if let Some(name) = excepted {
+        return Err(Error::Conflict {
+            kind: ZONE,
+            id: suffix.clone(),
+            held_by: format!(
+                "the forwarded name {name} is inside it, and a name excepted from no zone's \
+                 authority is a row this store refuses to write; remove the forwarded names \
+                 first"
             ),
         });
     }
@@ -4408,8 +4558,8 @@ pub(crate) fn create_static_record(
         .map_err(storage("starting a transaction to write a static record"))?;
 
     require_network(&transaction, network)?;
-    require_zone_for(&transaction, network, &name)?;
-    require_no_alias_collision(&transaction, network, &name, data)?;
+    let suffix = require_zone_for(&transaction, network, &name)?;
+    require_no_alias_collision(&transaction, network, &name, data, &suffix)?;
 
     let sequence = event_static_record_written(&transaction, writing, network, &name, data, now)?;
 

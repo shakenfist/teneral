@@ -175,6 +175,47 @@ mod tests {
     }
 
     #[test]
+    fn no_shape_of_search_list_is_written_longer_than_the_store_measured_it() {
+        // The same obligation as above, over the shapes compression
+        // behaves differently on rather than over the one list a
+        // household configures: names sharing nothing, names sharing
+        // a suffix, a single label, and enough names that the
+        // pointers outnumber the labels. The store measures the
+        // uncompressed length because that is the bound it can state
+        // without knowing what this layer will do; what this layer
+        // writes may be shorter and may never be longer, and for two
+        // names sharing a suffix the measurement and the output are
+        // different numbers, which is what makes the direction worth
+        // asserting.
+        let shapes: Vec<Vec<String>> = vec![
+            vec!["home.stillhq.com".to_owned()],
+            vec!["lan".to_owned()],
+            vec!["one.example.org".to_owned(), "two.example.net".to_owned()],
+            vec![
+                "example.org".to_owned(),
+                "a.example.org".to_owned(),
+                "b.a.example.org".to_owned(),
+            ],
+            (0..8).map(|index| format!("h{index}.lan")).collect(),
+        ];
+
+        for names in shapes {
+            let value = DhcpOptionValue::Names(names.clone());
+            let measured = value.encoded_len();
+            let rows = [row(DhcpOptionCode::DomainSearch, value)];
+
+            let encoded = configured_options(&rows, &mut Vec::new());
+
+            assert_eq!(encoded.len(), 1, "{names:?} was not written at all");
+            assert!(
+                encoded[0].value_len() <= measured,
+                "{names:?}: {} written against {measured} measured without compression",
+                encoded[0].value_len()
+            );
+        }
+    }
+
+    #[test]
     fn a_row_this_layer_cannot_encode_costs_the_option_and_not_the_answer() {
         // Neither row is one the store would hold: it refuses a label
         // of no octets and a destination carrying bits its prefix does

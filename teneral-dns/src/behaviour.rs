@@ -1563,6 +1563,55 @@ async fn an_explicit_alias_query_answers_the_alias_and_chases_nothing() {
     let reply = served.alpha.reply(NAME, RecordType::CNAME).await;
     assert_eq!(reply.header.rcode(), NOERROR);
     assert_eq!(reply.header.counts(), (1, 0, 1, 0));
+
+    // `ANY` at an alias is the other half of the same guard, and the
+    // answer table says the same thing about it: everything at the
+    // node, which at an alias node is the alias, RFC 1034 section
+    // 3.6.2 allowing nothing else there. So it is not chased either,
+    // and the address the alias leads to is not in the answer.
+    let reply = served.alpha.reply(ALIAS, RecordType::ANY).await;
+    assert_eq!(reply.header.rcode(), NOERROR);
+    assert_eq!(reply.header.counts(), (1, 1, 0, 0));
+    assert_eq!(reply.cname_targets(), vec!["printer.lan."]);
+    assert!(reply.addresses().is_empty());
+}
+
+#[tokio::test]
+async fn an_any_query_answers_every_type_a_name_holds_and_no_record_of_the_zones_own() {
+    // `ANY` keeps every record at the node, which is what RFC 1034
+    // section 3.6.2 makes it mean and what the answer table says. The
+    // arm that answered it as an address was written when an address
+    // was the only type a name could hold and said it would be
+    // revisited when a second arrived; two have.
+    let lab = Lab::new("any").await;
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        lab.record(network, NAME, address).await;
+        lab.text(network, NAME, &["hello"]).await;
+        lab.record(network, SUFFIX, address).await;
+    }
+
+    let served = lab.serve().await;
+
+    for (listener, address) in [(&served.alpha, ALPHA_ADDRESS), (&served.beta, BETA_ADDRESS)] {
+        let reply = listener.reply(NAME, RecordType::ANY).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert!(reply.header.authoritative());
+        assert_eq!(reply.header.counts(), (1, 2, 0, 0));
+        assert_eq!(reply.addresses(), vec![address]);
+        assert_eq!(reply.txt_strings(), vec![vec!["hello".to_owned()]]);
+
+        // And at the apex, which is the arm a reader of that table
+        // would expect to behave the other way: the zone's SOA and
+        // its NS are answered when they are asked for by name, so an
+        // `ANY` there carries what an operator wrote at the apex and
+        // nothing of the zone's own.
+        let apex = listener.reply(SUFFIX, RecordType::ANY).await;
+
+        assert_eq!(apex.header.rcode(), NOERROR);
+        assert_eq!(apex.header.counts(), (1, 1, 0, 0));
+        assert_eq!(apex.addresses(), vec![address]);
+    }
 }
 
 #[tokio::test]

@@ -65,7 +65,10 @@ and each of them has already been decided:
   several labels and does not; `canonical_client_name` is one host-name
   label, for a client's or a binding's. Three entry points over two
   label grammars, and a caller that reaches for the wrong one gets the
-  wrong rule silently.
+  wrong rule silently. A fourth site is the read: `dns_name_read` puts
+  a *query* name through the record grammar, deliberately, because the
+  names a query has to look up are the names the store was allowed to
+  hold -- a host-name rule there would silently undo the relaxation.
 - **A name derived from a binding or a lease is a projection, never
   a row.** It is computed when a query asks for it, so it has no
   table, no write operation, no resource kind and no event of its

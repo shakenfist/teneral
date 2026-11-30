@@ -440,7 +440,12 @@ than recorded. Two rules follow, and neither is expressible as a
 constraint on one row, so both are checked in the transaction that
 writes: a record whose name falls inside none of its network's zones
 is refused, and a zone with records still inside it refuses to be
-removed, naming one of them.
+removed, naming one of them. A third follows from both: a zone cannot
+be created at a name the network already holds an alias at, because an
+apex answers that zone's SOA and its NS and RFC 1034 section 3.6.2
+allows an alias to share a name with neither -- which the record write
+path refuses at a suffix that exists already, so the zone write path
+has to refuse the same pair arriving in the other order.
 
 **Forwarding is opt-in per network, by configuring resolvers on it.**
 There is no configuration file, so an upstream resolver is store
@@ -502,8 +507,18 @@ since `_acme-challenge.<zone>` is the shape the table exists for.
 The write refuses two names, both checked in the transaction: a name
 inside none of the network's zones, and a name that is one of the
 zones' own suffixes, which would cover the zone entire and leave every
-record in it unanswerable. With both refused a forwarded name is
-strictly deeper than the zone it sits in. Which row covers a query is
+record in it unanswerable. **The zone write refuses the mirror of the
+second**, a suffix one of the network's forwarded names already is,
+because otherwise the same pair of rows is reachable by writing them
+in the other order and the result is a zone a forwarder answers for
+instead. **The zone removal refuses a zone with a forwarded name still
+inside it**, naming the row, for the mirror of the first: a row
+excepted from no zone's authority is one the write path refuses
+outright, and a removal that left one behind would keep sending a name
+to a resolver chosen for a zone the network has stopped publishing.
+With all four refused a forwarded name is strictly deeper than a zone
+this network publishes, whatever order an operator writes in and
+whatever they remove. Which row covers a query is
 the front-end's routing and not the store's: the list is in key order
 and is not a precedence. As with the collection above, `forward_name`
 reads one row by its whole identity, for an operator about to remove
@@ -673,7 +688,13 @@ one zone only -- a name an operator wrote down is not a name a client
 may have next door to it. And a binding's hostname is held to the same
 single-label rule as a client's name when it is written, so one with a
 dot or an underscore in it is refused naming the rule and not accepted
-and then answered from nowhere.
+and then answered from nowhere. That rule is the write path's and
+applies from the build that introduced it: a hostname an earlier build
+accepted is left exactly as it is, no migration rewrites or refuses
+one, and it goes on being skipped by the read above -- a configured
+name no query is answered from. Rewriting such a binding is what
+surfaces it, the write being refused and naming the rule, which is how
+an operator finds the ones they have.
 
 Only a **live** lease holds a name. A lapsed row is one nothing holds
 the address under, so answering from it would publish an address that

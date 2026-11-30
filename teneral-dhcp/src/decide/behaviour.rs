@@ -19,7 +19,7 @@
 
 use std::net::Ipv4Addr;
 
-use teneral_store::{BindingStore, DhcpOptionCode, SelectorKind};
+use teneral_store::{BindingStore, Cursor, DhcpOptionCode, Error, SelectorKind};
 
 use crate::decide::outcome::{Note, Outcome, Silence};
 use crate::decide::test_support::{
@@ -27,7 +27,7 @@ use crate::decide::test_support::{
     operator,
 };
 use crate::wire::test_support::{Datagram, option, options};
-use crate::wire::{AnswerKind, Request, parse};
+use crate::wire::{AnswerKind, Request, Route, parse};
 
 /// The nine options a client that asked for nothing was observed to
 /// receive, in the order it received them.
@@ -2130,6 +2130,84 @@ async fn a_network_serves_the_whole_of_a_households_option_set_and_the_other_ser
         Some(SERVER_ADDRESS.octets().to_vec()),
         "and its router is still its own interface"
     );
+}
+
+#[tokio::test]
+async fn the_store_and_the_wire_refuse_the_same_destinations_at_every_prefix_length() {
+    // One rule in two places, and the layer that writes the bytes has
+    // no error path to fall back on if the two ever disagree: the
+    // store refuses a destination carrying bits below its prefix
+    // because that is where an operator is standing, and the wire
+    // layer refuses it because that is the layer that drops the
+    // insignificant octets. They compute the significant mask
+    // differently -- a shift against a `checked_shl` -- so this walks
+    // every prefix length an IPv4 address has and asserts the two
+    // agree at each, which makes the agreement an assertion rather
+    // than a pair of readings.
+    let lab = Lab::new("route-prefix-agreement").await;
+    let router = Ipv4Addr::new(10, 0, 0, 254);
+    // The position each write is made against: a code holds one value
+    // and the store takes no unconditional write, so configuring it
+    // thirty-three times means carrying the last position forward.
+    let mut held: Option<Cursor> = None;
+
+    for prefix_length in 0..=32u8 {
+        // One bit set immediately below the prefix, which is the
+        // narrowest destination either refusal has to catch. A /32
+        // makes every bit significant, so there is no such bit and
+        // the case does not exist.
+        if prefix_length < 32 {
+            let dirty = Ipv4Addr::from(1u32 << (31 - u32::from(prefix_length)));
+
+            // The store parses the value before it compares positions,
+            // so this is refused on the destination and not on where
+            // the row stands. The assertion says which.
+            let refusal = lab
+                .store
+                .set_dhcp_option(
+                    &operator(),
+                    ALPHA,
+                    DhcpOptionCode::ClasslessStaticRoute,
+                    &format!("{prefix_length},{dirty},{router}"),
+                    held.as_ref(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refusal, Error::Invalid { what, detail }
+                         if *what == "DHCP option value"
+                             && detail.contains("has bits set below")),
+                "the store on {dirty}/{prefix_length}: {refusal:?}"
+            );
+            assert!(
+                Route::new(prefix_length, dirty, router).is_err(),
+                "the wire accepted {dirty}/{prefix_length} where the store refused it"
+            );
+        }
+
+        // And a destination with nothing set below its prefix, which
+        // both must take at every length.
+        let clean = Ipv4Addr::from(match prefix_length {
+            0 => 0,
+            bits => u32::from(Ipv4Addr::new(10, 192, 0, 0)) & (u32::MAX << (32 - u32::from(bits))),
+        });
+        let written = lab
+            .store
+            .set_dhcp_option(
+                &operator(),
+                ALPHA,
+                DhcpOptionCode::ClasslessStaticRoute,
+                &format!("{prefix_length},{clean},{router}"),
+                held.as_ref(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("the store on {clean}/{prefix_length}: {error}"));
+        held = Some(written);
+        assert!(
+            Route::new(prefix_length, clean, router).is_ok(),
+            "the wire refused {clean}/{prefix_length} where the store took it"
+        );
+    }
 }
 
 #[tokio::test]

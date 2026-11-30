@@ -618,11 +618,19 @@ async fn an_event_written_while_a_stream_was_opening_is_delivered_rather_than_lo
     /// starts reading, and the consumer below does not start until
     /// the writes are in and the daemon's one reader has passed them.
     ///
-    /// The number is a function of how large each event is, and the
-    /// event got smaller when a binding's hostname stopped being any
-    /// name of 255 octets and became one label of a host's name: the
-    /// longest is 63 octets now, so roughly twice as many events are
-    /// needed to fill the same buffer.
+    /// The number is a function of how large each event is, and it
+    /// doubled when a binding's hostname stopped being any name of 255
+    /// octets and became one label of a host's name, at most 63. Not
+    /// in the hostname's own proportion: the hostname is one field
+    /// beside a network name, a selector, an address, a position, an
+    /// actor and a timestamp, and those are most of what an event
+    /// weighs, so a field losing three quarters of its worst case
+    /// costs the event about half of its. The figure is raised until
+    /// the snapshot is again larger than the buffer rather than
+    /// computed, and what checks it is the assertion below that the
+    /// daemon's first read happened before the writes landed: a number
+    /// too small fails there rather than passing with the window this
+    /// test exists for untested.
     const CONFIGURED: usize = 2_400;
 
     /// How many events land while the stream is opening.

@@ -464,6 +464,18 @@ static record colliding with a static record, and a CNAME that
 collides with a projection loses on the read path exactly as a
 static A record does, which the definition of done asserts.
 
+**This decision missed a third collision, and the automated review
+of the pull request found it.** A zone's apex answers two records
+nobody wrote -- the SOA and the NS derived from the suffix -- so a
+CNAME at a suffix is a node holding a CNAME and other data just as
+surely as one at a name holding an address record. Neither derived
+record is a row, so the read this refusal makes cannot see them;
+unlike the projection, though, a suffix *is* a row and does not
+change between queries, which makes this one decidable on the
+write path rather than a precedence on the read path. It is
+refused from both sides: an alias at an existing suffix, and a
+zone created at a name an alias already stands at.
+
 ### 8. An underscore is a record name's business, not a hostname's
 
 `canonical_dns_name` refuses an underscore because its callers
@@ -616,23 +628,37 @@ removal of it: every record an operator configured in that zone
 would stop being answered, with nothing saying so. That is the
 silent drop this plan is arranged against, so it is refused on the
 write path too, naming the zone, because the remedy is to stop
-publishing the zone rather than to spell the row differently. It is
-also what keeps the front-end's routing honest: with both refusals
-in place a forwarded name is strictly deeper than the suffix of the
-zone it sits in, so it cannot collide with a zone's own catalog
-entry and the longest-match rule needs no tie-break. The original
-reason given for that refusal -- that
-such a row changes nothing, because the network's upstream
-resolvers already forward a name it was never authoritative for --
-is **false against the reference**, which accepts such a row and
+publishing the zone rather than to spell the row differently. It
+is also what keeps the front-end's routing honest: with both
+refusals in place a forwarded name is strictly deeper than the
+suffix of the zone it sits in, so it cannot collide with a zone's
+own catalog entry and the longest-match rule needs no tie-break.
+**That last sentence was true of the rows and not of the table,
+and the automated review of the pull request found it.** The
+refusal asked its question of the zones that existed when the row
+was written, so the same pair of rows was reachable by writing
+them in the other order -- a zone, a forwarded name deeper inside
+it, then a zone at that forwarded name -- and the catalog would
+then register a forwarder over a zone handler at one name and
+answer the whole zone from a resolver. The zone write path
+therefore refuses the mirror, and the zone *removal* refuses a
+zone with a forwarded name still inside it, which would otherwise
+leave a row excepted from no zone's authority: the row the first
+refusal exists to prevent, reached by removing rather than by
+writing. The invariant is a property of the table with all four in
+place. The original reason given for that refusal -- that such a
+row changes nothing, because the network's upstream resolvers
+already forward a name it was never authoritative for -- is
+**false against the reference**, which accepts such a row and
 sends that name to the resolver the row names instead of to the
-default (`dns-forward-override-outside-the-local-domains-is-accepted`).
+default
+(`dns-forward-override-outside-the-local-domains-is-accepted`).
 The refusal stays, on a narrower and honest reason: this table's
-job is to carve an exception out of a zone's authority, and
-"which resolver does a name outside my zones go to" is a
-different question that `upstream_resolver` does not answer per
-name and is not being extended to here. An operator who wants
-that is asking for a feature nothing has asked for yet.
+job is to carve an exception out of a zone's authority, and "which
+resolver does a name outside my zones go to" is a different
+question that `upstream_resolver` does not answer per name and is
+not being extended to here. An operator who wants that is asking
+for a feature nothing has asked for yet.
 
 ### 11. The apex NS record is derived, and names a host the zone
 also answers for
@@ -2045,3 +2071,40 @@ control plane's own line, and the DNS test waits for `serving DNS on
 lo`, which is also what makes its query reach a bound socket. Both
 methods carry the ordering, so the next front-end test has it where it
 will be read.
+
+### The first review round
+
+The automated reviewer raised twelve items on the pull request:
+two to fix, three to document, four to consider and three
+informational. All nine actionable items were taken, each being a
+refusal, a one-line change, a comment or a test rather than a
+behaviour this phase had decided against.
+
+The two `fix` items are the same shape and are recorded against
+the decisions they belong to: an invariant checked on one write
+path and not on the write path that can undo it. Decisions 7 and
+10 carry the correction. Sweeping that class found a third
+instance the review did not name -- `delete_zone` refused a zone
+with records inside it and not one with forwarded names inside it
+-- so the round fixed four write paths rather than the two
+reported.
+
+Six mutations were run to prove the new guards are load-bearing,
+each on a copy with the file restored afterwards, and each killed
+the test named for it: the two mirror refusals on `create_zone`,
+the apex refusal in `require_no_alias_collision`, the
+forwarded-name refusal in `delete_zone`, the startup line's dedup,
+and the wire layer's own destination refusal, which the new
+agreement test walks against the store's across every prefix
+length from 0 to 32.
+
+Two things the round found that the review had understated. No
+test anywhere issued an `ANY` query, so the guard that stops a
+chase for an explicit alias and for `ANY`, the `ANY` arm of
+`records_at` and the apex's fall-through were all unasserted; two
+tests now cover them. And
+the watch buffer's count needed no derivation after all -- the
+test already asserts that the daemon's first read happened before
+the window's writes landed, so a number too small fails there
+rather than passing with the window untested. The comment says
+that instead of carrying the arithmetic it had wrong.

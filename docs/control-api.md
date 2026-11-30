@@ -511,9 +511,9 @@ noticing. The TTL is the exception because a resolver acts on it.
 |-----------|------------|------------|
 | `list_zones` | read | Named network. Most specific suffix first, which is the order "which zone covers this name" is answered in. |
 | `get_zone` | read | Named network. |
-| `create_zone` | write | Named network. A suffix the network already publishes is a conflict rather than an overwrite. |
+| `create_zone` | write | Named network. A suffix the network already publishes is a conflict rather than an overwrite, and so is one the network already holds a forwarded name or an alias at: both of those rows only work below an apex, and each is refused on its own write path once the zone exists. |
 | `update_zone` | write | Named network. Needs the expected cursor. The TTL only: the suffix is the zone's identity. |
-| `delete_zone` | write | Named network. Needs the expected cursor. A zone with records still inside it is refused, naming one of them. |
+| `delete_zone` | write | Named network. Needs the expected cursor. A zone with records, or with forwarded names, still inside it is refused, naming one of them. |
 
 `update_zone` changes the TTL and nothing else, because the TTL is the
 only part of a zone that is not its identity -- a zone whose suffix
@@ -567,7 +567,11 @@ section 3.6.2, and the refusal is in both directions: a `cname`
 refused where the name already holds a record of another type, and a
 record of another type refused where the name holds a `cname`. A
 second `cname` at one name is refused too, that being other data as
-far as the first is concerned. What the write path cannot refuse is a
+far as the first is concerned. So is a `cname` at a zone's own suffix:
+an apex is answered with that zone's SOA and its NS, neither of them a
+record anybody wrote, so an alias there is a node holding a `cname`
+and other data just as surely as one at a name holding an address. An
+`a` or a `txt` record at an apex is ordinary. What the write path cannot refuse is a
 collision with a name a binding or a lease projects, there being no row
 for it and no moment at which one is written; that collision is
 decided on the read path, where an operator's record wins as it always
