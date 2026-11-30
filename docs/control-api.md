@@ -609,6 +609,128 @@ no update for the same reason a record has none, and no port: a resolver
 is reached on the protocol's own port, and the deployment that needs
 otherwise is the one that will ask for it.
 
+### DHCP options
+
+The value one network answers a DHCPv4 option with. Keyed by its
+network and its code, with the value the only part that can change --
+which is why this is the one resource here with an update that is not
+a zone's.
+
+A code with no resource of its own is answered as the daemon derives
+it, which for the router (3) and the domain name server (6) is the
+address of the interface the request arrived on and for every other
+code is not at all. That derivation is right wherever the gateway and
+the resolver *are* the server, and simply false on a network whose
+router, resolver and DHCP server are three different hosts, which is
+the configuration these rows exist for.
+
+| Operation | Capability | Scope rule |
+|-----------|------------|------------|
+| `list_dhcp_options` | read | Named network. Lowest code first. An empty collection is a complete answer: every value derived from the arrival interface. |
+| `get_dhcp_option` | read | Named network. A code the network configures no value for is `NO_SUCH_RESOURCE`, the derivation not being a resource. |
+| `create_dhcp_option` | write | Named network. A code the network already answers for is a conflict naming the value it answers with. |
+| `update_dhcp_option` | write | Named network. Needs the expected cursor. The value only: the code is half the resource's identity. |
+| `delete_dhcp_option` | write | Named network. Needs the expected cursor. |
+
+**Configuring and changing are two operations although the store has
+one method for them**, and the reason is the cursor: a create carries
+none and a change carries one, which is how every other resource on
+this wire spells the difference between "there was nothing here" and
+"it was still where I read it". A single operation whose cursor was
+optional would have made this the one place in the schema where a
+missing position is not a refusal. Neither is an unconditional write,
+which is the rule the whole wire keeps -- and it is why there is no
+remove-and-write for a changed value, which would leave a window in
+which the network advertised no router at all.
+
+The codes are named rather than numbered in the request, the wire enum
+being `DhcpOptionCode`, and its values *are* the protocol's numbers:
+`router` (3), `time-server` (4), `domain-name-server` (6),
+`ntp-server` (42), `netbios-name-server` (44), `domain-search` (119)
+and `classless-static-route` (121). Seven, because seven is what the
+daemon can write into an answer: a code an operator could configure
+and no client would ever be given is not an option, it is a silence.
+Deliberately absent is every code that describes the interface or the
+lease -- the subnet mask, the broadcast address, the lease timers, the
+server identifier -- because those are facts the daemon already holds
+and a configured value could only contradict one.
+
+`value` is the value as an operator writes it, and it is text for the
+reason a record's data is text: it is parsed on the way in according
+to its code and refused where it could not be encoded, so what travels
+is one rendering of something already known to be writable. A
+comma-separated list, whose entries are dotted quads for the five
+codes that carry addresses, domain names for the search list, and
+`<prefix-length>,<destination>,<router>` routes separated by
+semicolons for the classless static routes -- where a prefix length of
+zero is the default route. Two refusals are worth knowing before
+writing one, both `INVALID_REQUEST`: a value that cannot be encoded
+for its code (a route whose destination has bits set below its prefix,
+a search name no zone could hold), and **a value whose encoding
+exceeds the single octet an option's length travels in, which is
+refused rather than split across several instances of the code**. It
+is stored canonically, so a read gives back the one spelling of what
+was accepted rather than the text as typed.
+
+### Forwarded names
+
+A name one network sends to a resolver instead of answering out of its
+own zone. **This is the only configuration on this wire that lets a
+name inside a network's own name space leave the box**, so it is worth
+saying exactly what it is: an exception to a zone's authority, for a
+name an operator names, and nothing else. Every other name in a zone
+is answered from the daemon's own data, and a miss is an authoritative
+denial that is never forwarded -- which is the right default and the
+exact opposite of what one real name needs, a certificate's challenge
+record being written into the public DNS at a name *inside* a suffix
+the network is otherwise authoritative for.
+
+| Operation | Capability | Scope rule |
+|-----------|------------|------------|
+| `list_forward_names` | read | Named network. By name and then by address. An empty collection is a complete answer: nothing excepted from any zone. |
+| `get_forward_name` | read | Named network. Names the whole identity, the address included. |
+| `create_forward_name` | write | Named network. A name inside none of the network's zones is refused, and so is a name that is a zone's own suffix. |
+| `delete_forward_name` | write | Named network. Needs the expected cursor, and the whole identity. |
+
+**A row written while the daemon is running has no handler until the
+daemon restarts.** The forwarders are built when a network's catalog
+is built, which is at startup, and this is the same bound the zone
+list and the resolver list already have -- but an operator writing one
+of these rows is exactly the person who needs to be told, because the
+row they wrote reads back correctly from the store while the running
+daemon still answers that name out of the zone. The daemon's startup
+line names the forwarded names it started with, printed empty rather
+than omitted, which is how a daemon that knows about a row is told
+from one that does not. The same applies to a removal: the name goes
+back to being answered out of its zone when the daemon next restarts.
+
+There is no update, for the reason a record and a resolver have none:
+the whole of this resource except its bookkeeping is its identity. The
+address is in the identity because one name may legitimately be sent
+to more than one resolver -- two places to ask, not two exceptions --
+so a row without its address in its identity would make the second of
+two configured resolvers overwrite the first. The same pair twice is a
+conflict. A resolver here is reached on the protocol's own port, as an
+upstream resolver is.
+
+A forwarded name covers itself and every name beneath it at label
+boundaries, with the longest configured name winning. One consequence
+is worth stating because the other reading is the natural one:
+`_acme-challenge.host.example` is **not** beneath
+`_acme-challenge.example` -- it is the same first label under a
+different parent -- so a per-host challenge name needs a row of its
+own. The name takes a record's grammar rather than a host name's, an
+underscore being a name's business and the shape this exists for.
+
+The two refusals, both `INVALID_REQUEST`, each say what they are
+about. A name inside none of the network's zones is refused because
+this operation says which names are excepted from a zone's authority
+rather than which resolver an unanswered name goes to -- that is
+`create_upstream_resolver`'s question. A name that *is* one of the
+network's zone suffixes is refused because it would cover the zone
+entire and leave every record an operator configured in it
+unanswerable, with nothing saying so.
+
 ### Diagnostics
 
 | Operation | Capability | Scope rule |
@@ -654,12 +776,6 @@ All of these need `admin` (or the owning peer).
 |-----------|------------|------------|
 | `watch` | watch | Carries its own scope; see below. Terminal. |
 
-There is no operation yet for the value a network answers a DHCPv4
-option with, nor for a name it sends to a resolver instead of
-answering out of its own zone, although the store holds both and a
-watch carries both their events: the operations arrive with the
-front-ends that answer from them, as a zone's operations did.
-
 There is no operation for a content blob, and that one is further off
 -- the store does not hold them, and a message for one would be a guess
 at an interface somebody else will design.
@@ -689,11 +805,11 @@ resume after.
   received one network's worth would believe there was nothing else to hear.
 - **The kinds must be written.** An empty list is refused. A kind is one of
   `network`, `attachment`, `address_range`, `binding`, `lease`, `zone`,
-  `static_record`, `upstream_resolver` and `dhcp_option`, and a kind
-  the daemon does not know is refused as `UNKNOWN_RESOURCE_KIND` rather than
-  dropped, so a consumer written against a fuller vocabulary hears that it
-  is talking to an older daemon instead of watching a stream that never
-  carries what it wanted.
+  `static_record`, `upstream_resolver`, `dhcp_option` and `forward_name`,
+  and a kind the daemon does not know is refused as
+  `UNKNOWN_RESOURCE_KIND` rather than dropped, so a consumer written
+  against a fuller vocabulary hears that it is talking to an older daemon
+  instead of watching a stream that never carries what it wanted.
 - **`after` absent means a new consumer.** Present, it is a position the
   consumer remembers.
 

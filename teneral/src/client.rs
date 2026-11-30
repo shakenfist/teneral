@@ -12,24 +12,26 @@ use std::net::Ipv4Addr;
 use teneral_api::client::Connection;
 use teneral_api::proto::{
     self, AttachInterfaceRequest, Capability, ClientIdentity, CreateAddressRangeRequest,
-    CreateBindingRequest, CreateNetworkRequest, CreateStaticRecordRequest,
-    CreateUpstreamResolverRequest, CreateZoneRequest, DeleteAddressRangeRequest,
-    DeleteBindingRequest, DeleteNetworkRequest, DeleteStaticRecordRequest, DeleteTokenRequest,
+    CreateBindingRequest, CreateDhcpOptionRequest, CreateForwardNameRequest, CreateNetworkRequest,
+    CreateStaticRecordRequest, CreateUpstreamResolverRequest, CreateZoneRequest,
+    DeleteAddressRangeRequest, DeleteBindingRequest, DeleteDhcpOptionRequest,
+    DeleteForwardNameRequest, DeleteNetworkRequest, DeleteStaticRecordRequest, DeleteTokenRequest,
     DeleteUpstreamResolverRequest, DeleteZoneRequest, DetachInterfaceRequest, DiagnosticsRequest,
     DigestRequest, EveryNetwork, ExplainRequest, GetAddressRangeRequest, GetAttachmentRequest,
-    GetBindingRequest, GetLeaseRequest, GetNetworkRequest, GetStaticRecordRequest,
-    GetUpstreamResolverRequest, GetZoneRequest, InterfaceOwnerRequest, LeasesHeldByRequest,
-    ListAddressRangesRequest, ListAttachmentsRequest, ListBindingsRequest, ListLeasesRequest,
+    GetBindingRequest, GetDhcpOptionRequest, GetForwardNameRequest, GetLeaseRequest,
+    GetNetworkRequest, GetStaticRecordRequest, GetUpstreamResolverRequest, GetZoneRequest,
+    InterfaceOwnerRequest, LeasesHeldByRequest, ListAddressRangesRequest, ListAttachmentsRequest,
+    ListBindingsRequest, ListDhcpOptionsRequest, ListForwardNamesRequest, ListLeasesRequest,
     ListNetworksRequest, ListStaticRecordsRequest, ListTokensRequest, ListUpstreamResolversRequest,
     ListZonesRequest, LookupBindingOnInterfaceRequest, LookupBindingRequest, MintEpochRequest,
     MintTokenRequest, NetworkNames, ResourceKind, Response, RevokeLeaseRequest, Scope, Selector,
-    UpdateAddressRangeRequest, UpdateBindingRequest, UpdateNetworkRequest, UpdateZoneRequest,
-    WatchRequest, request, response, scope, watch_event,
+    UpdateAddressRangeRequest, UpdateBindingRequest, UpdateDhcpOptionRequest, UpdateNetworkRequest,
+    UpdateZoneRequest, WatchRequest, request, response, scope, watch_event,
 };
 
 use crate::cli::{
-    CapabilityArg, ClientArgs, ClientCommand, Collection, KindArg, PresentsArgs, Query, ReachArgs,
-    RecordArgs, Resource,
+    CapabilityArg, ClientArgs, ClientCommand, Collection, KindArg, OptionArgs, PresentsArgs, Query,
+    ReachArgs, RecordArgs, Resource,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -372,6 +374,75 @@ fn asked(command: ClientCommand) -> Result<(ClientArgs, Asked), Failure> {
                 },
             )),
         ),
+        ClientCommand::CreateDhcpOption {
+            connection,
+            network,
+            option,
+            value,
+        } => (
+            connection,
+            Asked::One(request::Kind::CreateDhcpOption(CreateDhcpOptionRequest {
+                network,
+                code: option_code(&option)?,
+                value: value.value,
+            })),
+        ),
+        ClientCommand::UpdateDhcpOption {
+            connection,
+            network,
+            option,
+            value,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::UpdateDhcpOption(UpdateDhcpOptionRequest {
+                network,
+                code: option_code(&option)?,
+                value: value.value,
+                expected: Some(cursor_from(&position.expected)?),
+            })),
+        ),
+        ClientCommand::DeleteDhcpOption {
+            connection,
+            network,
+            option,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::DeleteDhcpOption(DeleteDhcpOptionRequest {
+                network,
+                code: option_code(&option)?,
+                expected: Some(cursor_from(&position.expected)?),
+            })),
+        ),
+        ClientCommand::CreateForwardName {
+            connection,
+            network,
+            name,
+            address: resolver,
+        } => (
+            connection,
+            Asked::One(request::Kind::CreateForwardName(CreateForwardNameRequest {
+                network,
+                name,
+                address: address(&resolver)?,
+            })),
+        ),
+        ClientCommand::DeleteForwardName {
+            connection,
+            network,
+            name,
+            address: resolver,
+            position,
+        } => (
+            connection,
+            Asked::One(request::Kind::DeleteForwardName(DeleteForwardNameRequest {
+                network,
+                name,
+                address: address(&resolver)?,
+                expected: Some(cursor_from(&position.expected)?),
+            })),
+        ),
         ClientCommand::RevokeLease {
             connection,
             network,
@@ -571,6 +642,21 @@ fn get(resource: Resource) -> Result<request::Kind, Failure> {
             network,
             address: address(&resolver)?,
         }),
+        Resource::DhcpOption { network, option } => {
+            request::Kind::GetDhcpOption(GetDhcpOptionRequest {
+                network,
+                code: option_code(&option)?,
+            })
+        }
+        Resource::ForwardName {
+            network,
+            name,
+            address: resolver,
+        } => request::Kind::GetForwardName(GetForwardNameRequest {
+            network,
+            name,
+            address: address(&resolver)?,
+        }),
     })
 }
 
@@ -595,6 +681,12 @@ fn list(collection: Collection) -> request::Kind {
         }
         Collection::UpstreamResolvers { network } => {
             request::Kind::ListUpstreamResolvers(ListUpstreamResolversRequest { network })
+        }
+        Collection::DhcpOptions { network } => {
+            request::Kind::ListDhcpOptions(ListDhcpOptionsRequest { network })
+        }
+        Collection::ForwardNames { network } => {
+            request::Kind::ListForwardNames(ListForwardNamesRequest { network })
         }
         Collection::Tokens => request::Kind::ListTokens(ListTokensRequest {}),
     }
@@ -693,6 +785,24 @@ fn record_type(record: &RecordArgs) -> Result<i32, Failure> {
     })?;
 
     Ok(proto::record_type(kind) as i32)
+}
+
+/// A DHCP option code as a person writes it, as the wire carries it.
+///
+/// Through the store's own list of spellings, for the reason a record
+/// type goes through one: a name this client accepted and the daemon
+/// did not would be a command that fails on the socket instead of on
+/// the command line.
+fn option_code(option: &OptionArgs) -> Result<i32, Failure> {
+    let code = proto::dhcp_option_code_named(&option.code).ok_or_else(|| {
+        format!(
+            "{:?} is not a DHCP option this daemon can write; use one of {}",
+            option.code,
+            proto::dhcp_option_code_spellings().join(", ")
+        )
+    })?;
+
+    Ok(proto::dhcp_option_code(code) as i32)
 }
 
 fn selector_from_pair(text: &str) -> Result<Selector, Failure> {
@@ -1078,6 +1188,84 @@ mod tests {
                 "e:1",
             ],
         ),
+        (
+            "list_dhcp_options",
+            &["teneral", "list", "dhcp-options", "n1"],
+        ),
+        (
+            "get_dhcp_option",
+            &["teneral", "get", "dhcp-option", "n1", "router"],
+        ),
+        (
+            "create_dhcp_option",
+            &[
+                "teneral",
+                "create-dhcp-option",
+                "n1",
+                "router",
+                "192.168.1.3",
+            ],
+        ),
+        (
+            "update_dhcp_option",
+            &[
+                "teneral",
+                "update-dhcp-option",
+                "n1",
+                "router",
+                "192.168.1.4",
+                "--expected",
+                "e:1",
+            ],
+        ),
+        (
+            "delete_dhcp_option",
+            &[
+                "teneral",
+                "delete-dhcp-option",
+                "n1",
+                "router",
+                "--expected",
+                "e:1",
+            ],
+        ),
+        (
+            "list_forward_names",
+            &["teneral", "list", "forward-names", "n1"],
+        ),
+        (
+            "get_forward_name",
+            &[
+                "teneral",
+                "get",
+                "forward-name",
+                "n1",
+                "_acme-challenge.lan",
+                "1.1.1.1",
+            ],
+        ),
+        (
+            "create_forward_name",
+            &[
+                "teneral",
+                "create-forward-name",
+                "n1",
+                "_acme-challenge.lan",
+                "1.1.1.1",
+            ],
+        ),
+        (
+            "delete_forward_name",
+            &[
+                "teneral",
+                "delete-forward-name",
+                "n1",
+                "_acme-challenge.lan",
+                "1.1.1.1",
+                "--expected",
+                "e:1",
+            ],
+        ),
     ];
 
     /// The schema's name for an operation.
@@ -1135,6 +1323,15 @@ mod tests {
             request::Kind::GetUpstreamResolver(_) => "get_upstream_resolver",
             request::Kind::CreateUpstreamResolver(_) => "create_upstream_resolver",
             request::Kind::DeleteUpstreamResolver(_) => "delete_upstream_resolver",
+            request::Kind::ListDhcpOptions(_) => "list_dhcp_options",
+            request::Kind::GetDhcpOption(_) => "get_dhcp_option",
+            request::Kind::CreateDhcpOption(_) => "create_dhcp_option",
+            request::Kind::UpdateDhcpOption(_) => "update_dhcp_option",
+            request::Kind::DeleteDhcpOption(_) => "delete_dhcp_option",
+            request::Kind::ListForwardNames(_) => "list_forward_names",
+            request::Kind::GetForwardName(_) => "get_forward_name",
+            request::Kind::CreateForwardName(_) => "create_forward_name",
+            request::Kind::DeleteForwardName(_) => "delete_forward_name",
         }
     }
 
@@ -1205,7 +1402,7 @@ mod tests {
 
         assert_eq!(
             operations.len(),
-            47,
+            56,
             "the schema's operations parsed as {operations:?}"
         );
 
@@ -1261,6 +1458,8 @@ mod tests {
             &["teneral", "list", "zones", "n1"][..],
             &["teneral", "list", "static-records", "n1"][..],
             &["teneral", "list", "upstream-resolvers", "n1"][..],
+            &["teneral", "list", "dhcp-options", "n1"][..],
+            &["teneral", "list", "forward-names", "n1"][..],
             &[
                 "teneral",
                 "lookup",
@@ -1296,6 +1495,25 @@ mod tests {
         ]);
 
         assert!(asked(command).is_err());
+    }
+
+    #[test]
+    fn an_option_code_this_build_cannot_write_is_refused_before_anything_is_opened() {
+        // The same arrangement as the record type above, and for the
+        // same reason: the spellings come from the store's own list,
+        // so a code this client would accept and the daemon would
+        // refuse cannot be written here. Option 150 is the realistic
+        // case -- it is defined in the configuration this daemon
+        // replaces and never set -- rather than a number nothing uses.
+        for code in ["boot-server", "150", "subnet-mask"] {
+            let command =
+                client_command(&["teneral", "create-dhcp-option", "n1", code, "192.168.1.3"]);
+
+            assert!(
+                asked(command).is_err(),
+                "{code:?} was accepted as a DHCP option code"
+            );
+        }
     }
 
     #[test]

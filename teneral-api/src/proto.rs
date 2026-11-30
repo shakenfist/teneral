@@ -301,6 +301,33 @@ pub fn dhcp_option_code_numbered(number: u8) -> Option<StoreDhcpOptionCode> {
     StoreDhcpOptionCode::from_number(number)
 }
 
+/// The option code the store spells `name`, or `None` for a spelling
+/// this build does not know.
+///
+/// The hyphenated name rather than the number, because this is what a
+/// person types: the number is what the column holds and what the
+/// wire carries, and both are reached from here. A spelling accepted
+/// here and refused by the daemon cannot exist, the list being the
+/// store's own.
+pub fn dhcp_option_code_named(name: &str) -> Option<StoreDhcpOptionCode> {
+    StoreDhcpOptionCode::ALL
+        .into_iter()
+        .find(|code| code.as_str() == name)
+}
+
+/// Every spelling an option code has, with the number beside it, for a
+/// message that has to list them.
+///
+/// Both halves, because an operator reading a refusal has the number
+/// in front of them -- it is what the configuration grammar this
+/// replaces is written in -- and the name is what they have to type.
+pub fn dhcp_option_code_spellings() -> Vec<String> {
+    StoreDhcpOptionCode::ALL
+        .into_iter()
+        .map(|code| format!("{} ({})", code.as_str(), code.number()))
+        .collect()
+}
+
 /// The selector kind the store spells `name`, or `None` for a spelling
 /// this build does not know.
 ///

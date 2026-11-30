@@ -2110,6 +2110,17 @@ impl ReadHandle for SnapshotView {
         .await
     }
 
+    async fn dhcp_option(&self, network: &str, code: DhcpOptionCode) -> Result<Option<DhcpOption>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+
+        self.query("read a DHCP option", move |connection| {
+            ops::dhcp_option(connection, &reading(&epoch, &network, &guard), code)
+        })
+        .await
+    }
+
     async fn forward_names(&self, network: &str) -> Result<Vec<ForwardName>> {
         let epoch = self.epoch();
         let guard = self.guard();
@@ -2117,6 +2128,28 @@ impl ReadHandle for SnapshotView {
 
         self.query("list a network's forwarded names", move |connection| {
             ops::forward_names(connection, &reading(&epoch, &network, &guard))
+        })
+        .await
+    }
+
+    async fn forward_name(
+        &self,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<ForwardName>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+        let name = name.to_owned();
+
+        self.query("read a forwarded name", move |connection| {
+            ops::forward_name(
+                connection,
+                &reading(&epoch, &network, &guard),
+                &name,
+                address,
+            )
         })
         .await
     }

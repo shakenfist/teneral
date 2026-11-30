@@ -50,12 +50,15 @@ publishes, the records configured in them and the resolvers it
 forwards to, which arrived with the DNS front-end that consumes
 them -- and the tokens a consumer authenticates with. Every write
 names the actor that made it -- a token, a local peer, or a named
-part of the daemon -- on both the event and the row. It now holds
+part of the daemon -- on both the event and the row. It also holds
 the value a network answers a DHCPv4 option with, for the seven
 codes an operator can configure, parsed and refused on the way in so
-that whatever writes the bytes cannot be handed a value it could not
-write; the front-end that reads them arrives next. Content blobs are
-still deferred to the layer that will consume them. See
+that whatever writes the bytes cannot be handed a value it could
+not write, and the names a network sends to a resolver instead of
+answering out of its own zone, which is the one exception a zone's
+authority is carved by. Both arrived with the front-ends that read
+them. Content blobs are still deferred to the layer that will
+consume them. See
 [docs/binding-store.md](docs/binding-store.md).
 
 **The front-ends** each turn a wire request into a lookup and a
@@ -140,9 +143,11 @@ interchangeable clients of the same API, and the API is the only
 way into the store. It exists, as the `teneral-api` crate: a
 protobuf schema, a server over any binding store, and the client a
 consumer links, speaking length-delimited messages over one Unix
-socket. It serves the eight resources the store holds -- the five it
-began with and the zones, records and resolvers that are the names a
-network publishes -- the three ways a consumer learns an address, the
+socket. It serves the ten resources the store holds -- the five it
+began with, the zones, records and resolvers that are the names a
+network publishes, the values a network answers a DHCPv4 option
+with and the names it sends to a resolver instead of answering --
+the three ways a consumer learns an address, the
 watch primitive with its snapshot, resume and named resyncs, the
 diagnostics, and the operator's own operations -- tokens and minting
 an epoch. It does not serve content blobs, which the store does not

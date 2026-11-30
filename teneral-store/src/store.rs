@@ -1420,6 +1420,17 @@ pub trait ReadHandle: Send {
     /// packet's layout would have invented one.
     async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>>;
 
+    /// What `network` answers for the DHCP option `code`, or `None`.
+    ///
+    /// Serves demand 4. A front-end never asks this -- it reads the
+    /// whole collection once per reply it builds -- and what does is
+    /// an operator reading back the one code they are about to
+    /// change, which is also the position a change has to be made
+    /// against. `None` is the configuration in which the code is
+    /// answered as the front-end derives it, and is an answer rather
+    /// than an absence of one.
+    async fn dhcp_option(&self, network: &str, code: DhcpOptionCode) -> Result<Option<DhcpOption>>;
+
     /// Every name `network` sends to a resolver instead of answering,
     /// by name and then by address.
     ///
@@ -1439,6 +1450,21 @@ pub trait ReadHandle: Send {
     /// that routes by it does the matching in one place and says so
     /// there.
     async fn forward_names(&self, network: &str) -> Result<Vec<ForwardName>>;
+
+    /// One name `network` sends to one resolver, or `None`.
+    ///
+    /// Serves demand 4. Both halves of the identity are parameters
+    /// because both are in the key: one name sent to two resolvers is
+    /// two rows, so a read naming the name alone would be naming a
+    /// set. A front-end never asks this either; what does is an
+    /// operator reading back the row they are about to remove, which
+    /// is where the position a removal is made against comes from.
+    async fn forward_name(
+        &self,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<ForwardName>>;
 
     /// One value for `network`'s configuration, at this position.
     ///

@@ -1584,3 +1584,131 @@ end a loopback server from outside rather than killing a real socket,
 and are bounded by a timeout so that a missed failure fails instead of
 hanging. `make test` passes 569 tests across fourteen suites and 33 rig
 cases, against 567 and 33.
+
+### 7a-g: the control API and the debugging client
+
+**2026-11-30, AEDT. The two new resources are reachable, nine
+operations of them, and the placeholder two steps left in
+`docs/control-api.md` is replaced rather than amended.** Field numbers
+82-86 for the DHCP options and 89-92 for the forwarded names, each
+group with the gap the schema's own convention leaves after one, and
+the content blobs' reservation moves from 82 onwards to 96 onwards.
+The capability classification is `read` for the four reads and `write`
+for the five writes, which is what the row said it would be; the
+counts in `authz.rs` move from `(22, 19, 1, 5)` to `(26, 24, 1, 5)`
+and the operations that name a network from 38 to 47.
+
+**A configured option value has a create and an update although the
+store has one method for both, and that is the one shape decision
+here.** `set_dhcp_option` takes `expected: Option<&Cursor>` -- 7a-b's
+own note explains why -- and the two obvious wire shapes are one
+operation carrying an optional cursor, or two carrying none and one.
+The second was chosen: a single `set` would have made this the only
+place in the schema where a missing position is not a refusal, where
+`expected()` refuses an absent cursor for every other write on the
+wire, and a client that forgot the field would be asking for a
+different operation rather than being told it had left something out.
+The two map onto the store's one method exactly -- `None` is the
+compare-and-set against the code not being configured, `Some` against
+the value still being where it was read -- so nothing about the
+store's reasoning is lost. The reasoning is written where the messages
+are declared, because that is where the next reader will ask.
+
+**Two single-row reads were added to the store's read handle, and two
+comments that said they did not belong there are corrected.**
+`dhcp_option(network, code)` and `forward_name(network, name,
+address)`: the `ops` functions already existed, serving the
+compare-and-set inside each write, and `ops::forward_name`'s own
+comment said "it is not on the store's trait: what a front-end asks of
+this table is the whole collection". That was true until a `get`
+operation existed. The alternative -- filtering the collection inside
+the handler -- was rejected because it would have been a shape phase 6
+does not use, in the layer whose handlers are documented as
+translations that decide nothing, and because a refusal needs an
+honest `None` rather than an empty filter. The trait's own
+documentation now says what asks: not a front-end, which still reads
+the whole collection once per reply or per catalog, but an operator
+reading back the row they are about to change, which is where the
+position a change is made against comes from. `check-store-trait.sh`
+covers both, proved by removing `network` from one of them and
+watching it fail. The two arms of
+`the_message_a_read_answers_with_is_the_message_an_event_carries` that
+read through the collection now read through the single read, which is
+the read the `get` operation uses.
+
+**The record operations' validation had already widened, in 7a-d, and
+what was missing was the proof over the wire.** `record_data_from_wire`
+accepts all three types since that step, because the compiler demanded
+it there, and `docs/control-api.md`'s static-record section was
+rewritten there too. So the row's "changes the existing record
+operations' validation" describes a change that had already happened;
+this step adds the test that holds it --
+`a_record_operation_accepts_every_type_a_zone_publishes_and_refuses_a_collision`
+-- which writes one record of each type over the socket, reads each
+back by the spelling it typed and asserts the canonical spelling came
+back, and then asserts the collision rule in both directions and for a
+second alias, an unset type, and a character-string over its bound.
+
+**A refusal test per operation, and it is the existing two lists that
+carry it.** The nine operations are in `every_scoped_request`, so the
+scope test walks them for a credential scoped to the other network and
+the count it asserts against `named_network` moves with them; the
+forwarded names went into `every_name_read` and `every_name_write`,
+and the option values into two lists of their own, because a
+configured option is not a name -- what it carries is an address, a
+search list or a route. The capability test walks all four lists, so
+each new operation is also refused to a credential holding everything
+except the one capability it needs. Three new tests in
+`teneral-api/tests/resources.rs` cover the rest per network: the
+option value configured, conflicting, changing from a stale position,
+changing from the right one, refused for a route with host bits set,
+refused for a code nobody set, absent for a code with no row, and
+removed in one network while the other keeps its own; and the
+forwarded name configured in one network, *not found* in the other
+although both publish the suffix, a second resolver as a second row,
+the same pair twice as a conflict, and both write-path refusals.
+
+**The watch needed nothing: both kinds, their messages, their
+converters and the `--kind` values landed in 7a-b and 7a-e**, because
+the store's `EventKind` is matched with no default arm. What was wrong
+was `docs/control-api.md`'s enumeration of the kinds a watch may ask
+for, which named nine of the ten -- a claim that had become false
+rather than incomplete, so it is corrected here. `ARCHITECTURE.md` is
+corrected twice for the same reason: its "eight resources the store
+holds" became false the moment these operations existed, and its
+sentence that the front-end reading the configured options "arrives
+next" became false in 7a-c. 7a-i's row says to check that page rather
+than edit it, so leaving either would have left nobody to fix them.
+`docs/binding-store.md` is untouched, as 7a-b and 7a-e left it; 7a-i
+now also inherits the two single-row reads to document there.
+
+**The restart bound is documented at the operation and not enforced at
+the write, and that is a judgement worth recording.** A `forward_name`
+row written while the daemon is running has no handler until the
+daemon restarts, which is the bound a zone and a resolver already
+have. It is stated three times where an operator will meet it: in the
+message's own comment in the schema, in
+`create-forward-name --help` and its removal's, and in
+`docs/control-api.md`'s section for the resource, in bold. What was
+considered and not done is having the daemon say it per write. The
+control plane would have to state a fact about the DNS front-end's
+catalog lifecycle from a crate that does not depend on it, the
+confirmation message has no field to carry a note and is empty of
+fields by design, and the same sentence would be owed to a zone and a
+resolver, which this step does not own. The signal that does exist is
+7a-e's startup line, which names the forwarded names the daemon
+started with and prints an empty list rather than omitting it.
+
+**One test had to move because the schema grew into the number it
+depended on.**
+`an_operation_that_would_write_a_projected_record_is_refused_as_unknown`
+hand-writes a protobuf field where no operation exists, and it used
+field 82, which is now `list_dhcp_options` -- so it failed, correctly,
+by being answered with a collection. It now uses 96 and asserts that
+the schema still holds 96 onwards, so the next step to grow into it is
+told by a named assertion rather than by a confusing pass.
+
+`make test` passes 573 tests across fourteen suites and 33 rig cases,
+against 569 and 33 at the end of 7a-f; `make lint` and
+`pre-commit run --all-files` are clean, including `check-api-docs.sh`
+over 56 operations in both directions.

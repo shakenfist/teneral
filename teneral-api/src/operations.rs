@@ -44,7 +44,8 @@ use std::net::Ipv4Addr;
 
 use teneral_store::{
     BindingStore, Capability as StoreCapability, ClientIdentity, Cursor as StoreCursor,
-    Error as StoreError, ReadHandle, RecordData, Selector as StoreSelector, TokenId, TokenStore,
+    DhcpOptionCode as StoreDhcpOptionCode, Error as StoreError, ReadHandle, RecordData,
+    Selector as StoreSelector, TokenId, TokenStore,
 };
 
 use crate::PROTOCOL_VERSION;
@@ -75,6 +76,11 @@ const ZONE: &str = "zone";
 const STATIC_RECORD: &str = "static record";
 /// What a refusal calls somewhere a network forwards to.
 const UPSTREAM_RESOLVER: &str = "upstream resolver";
+/// What a refusal calls the value a network answers an option with.
+const DHCP_OPTION: &str = "DHCP option";
+/// What a refusal calls a name a network sends to a resolver instead
+/// of answering.
+const FORWARD_NAME: &str = "forwarded name";
 
 /// What a handler produces: the answers to write, or the one refusal
 /// to write instead of them.
@@ -207,6 +213,17 @@ async fn dispatch(context: &Context<'_>, request: &request::Kind) -> Answered {
         request::Kind::DeleteUpstreamResolver(request) => {
             delete_upstream_resolver(context, request).await
         }
+
+        request::Kind::ListDhcpOptions(request) => list_dhcp_options(context, request).await,
+        request::Kind::GetDhcpOption(request) => get_dhcp_option(context, request).await,
+        request::Kind::CreateDhcpOption(request) => create_dhcp_option(context, request).await,
+        request::Kind::UpdateDhcpOption(request) => update_dhcp_option(context, request).await,
+        request::Kind::DeleteDhcpOption(request) => delete_dhcp_option(context, request).await,
+
+        request::Kind::ListForwardNames(request) => list_forward_names(context, request).await,
+        request::Kind::GetForwardName(request) => get_forward_name(context, request).await,
+        request::Kind::CreateForwardName(request) => create_forward_name(context, request).await,
+        request::Kind::DeleteForwardName(request) => delete_forward_name(context, request).await,
 
         request::Kind::Digest(request) => digest(context, request).await,
         request::Kind::Explain(request) => explain(context, request).await,
@@ -1166,6 +1183,235 @@ async fn delete_upstream_resolver(
 }
 
 // ---------------------------------------------------------------------
+// The DHCP options a network configures a value for, and the names it
+// sends to a resolver instead of answering.
+//
+// Both are per-network configuration like any other, so both go
+// through the same five rules every handler above keeps. The one thing
+// worth saying here is about the first of them: a configured option
+// value and a forwarded name are each shared between networks as a
+// matter of course -- a household and a tenant network both answer
+// option 6, and both may forward `_acme-challenge` inside a suffix
+// they both publish -- so every answer below names the network it was
+// read from, and an answer out of the wrong one is what the two tests
+// per operation in this crate's suites are aimed at.
+// ---------------------------------------------------------------------
+
+/// Every option a network answers a configured value for.
+async fn list_dhcp_options(
+    context: &Context<'_>,
+    request: &proto::ListDhcpOptionsRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let options = view.dhcp_options(&request.network).await.map_err(refuse)?;
+    let answers = options
+        .iter()
+        .map(|option| {
+            answered(
+                &position,
+                Some(&request.network),
+                response::Answer::Resource(resource::of_dhcp_option(option)),
+            )
+        })
+        .collect();
+
+    Ok(ended(answers, &position, Some(&request.network)))
+}
+
+/// One option's value, by the code that is its identity inside its
+/// network.
+async fn get_dhcp_option(context: &Context<'_>, request: &proto::GetDhcpOptionRequest) -> Answered {
+    let code = option_code(request.code)?;
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let found = view
+        .dhcp_option(&request.network, code)
+        .await
+        .map_err(refuse)?;
+
+    match found {
+        Some(option) => Ok(vec![answered(
+            &position,
+            Some(&request.network),
+            response::Answer::Resource(resource::of_dhcp_option(&option)),
+        )]),
+        // The code is not configured, which is a complete answer to
+        // "what does this network answer here" and is still a refusal
+        // to a read naming a resource: the front-end's derivation is
+        // not a resource and has no position for an answer to carry.
+        None => Err(missing(DHCP_OPTION, &option_id(code))),
+    }
+}
+
+/// Say what a network answers one option with, where it answers
+/// nothing of its own today.
+async fn create_dhcp_option(
+    context: &Context<'_>,
+    request: &proto::CreateDhcpOptionRequest,
+) -> Answered {
+    let code = option_code(request.code)?;
+    let position = context
+        .store
+        // No expected position: this is the compare-and-set against
+        // the code not being configured, so a value already there is
+        // a conflict naming it rather than an overwrite.
+        .set_dhcp_option(
+            &context.caller.as_actor(),
+            &request.network,
+            code,
+            &request.value,
+            None,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Change the value a network answers one option with, the value
+/// still being where the caller read it.
+async fn update_dhcp_option(
+    context: &Context<'_>,
+    request: &proto::UpdateDhcpOptionRequest,
+) -> Answered {
+    let code = option_code(request.code)?;
+    let expected = expected(request.expected.as_ref(), DHCP_OPTION)?;
+    let position = context
+        .store
+        .set_dhcp_option(
+            &context.caller.as_actor(),
+            &request.network,
+            code,
+            &request.value,
+            Some(&expected),
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Stop a network answering for one option, which must still be where
+/// the caller read it.
+async fn delete_dhcp_option(
+    context: &Context<'_>,
+    request: &proto::DeleteDhcpOptionRequest,
+) -> Answered {
+    let code = option_code(request.code)?;
+    let expected = expected(request.expected.as_ref(), DHCP_OPTION)?;
+    let position = context
+        .store
+        .delete_dhcp_option(
+            &context.caller.as_actor(),
+            &request.network,
+            code,
+            &expected,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Every name a network sends to a resolver instead of answering.
+async fn list_forward_names(
+    context: &Context<'_>,
+    request: &proto::ListForwardNamesRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let forwarded = view.forward_names(&request.network).await.map_err(refuse)?;
+    let answers = forwarded
+        .iter()
+        .map(|name| {
+            answered(
+                &position,
+                Some(&request.network),
+                response::Answer::Resource(resource::of_forward_name(name)),
+            )
+        })
+        .collect();
+
+    Ok(ended(answers, &position, Some(&request.network)))
+}
+
+/// One forwarded name, by the whole of its identity.
+///
+/// The address is part of the asking because it is part of the
+/// resource: one name may be sent to more than one resolver, so a
+/// request naming only the name would be naming a set.
+async fn get_forward_name(
+    context: &Context<'_>,
+    request: &proto::GetForwardNameRequest,
+) -> Answered {
+    let view = context.view().await?;
+    let position = proto::cursor(view.cursor());
+
+    let found = view
+        .forward_name(&request.network, &request.name, address(request.address))
+        .await
+        .map_err(refuse)?;
+
+    match found {
+        Some(forwarded) => Ok(vec![answered(
+            &position,
+            Some(&request.network),
+            response::Answer::Resource(resource::of_forward_name(&forwarded)),
+        )]),
+        None => Err(missing(
+            FORWARD_NAME,
+            &forward_name_id(&request.name, address(request.address)),
+        )),
+    }
+}
+
+/// Have a network send a name, and every name beneath it, to a
+/// resolver instead of answering it.
+async fn create_forward_name(
+    context: &Context<'_>,
+    request: &proto::CreateForwardNameRequest,
+) -> Answered {
+    let position = context
+        .store
+        .create_forward_name(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.name,
+            address(request.address),
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+/// Stop a network sending a name to a resolver, the row still being
+/// where the caller read it.
+async fn delete_forward_name(
+    context: &Context<'_>,
+    request: &proto::DeleteForwardNameRequest,
+) -> Answered {
+    let expected = expected(request.expected.as_ref(), FORWARD_NAME)?;
+    let position = context
+        .store
+        .delete_forward_name(
+            &context.caller.as_actor(),
+            &request.network,
+            &request.name,
+            address(request.address),
+            &expected,
+        )
+        .await
+        .map_err(refuse)?;
+
+    Ok(vec![confirmed(&position, Some(&request.network))])
+}
+
+// ---------------------------------------------------------------------
 // The diagnostics.
 // ---------------------------------------------------------------------
 
@@ -1611,6 +1857,48 @@ fn record_data(value: i32, rdata: &str) -> Result<RecordData, Refused> {
             record_type.as_str()
         ))
     })
+}
+
+/// A configured option's identity as the store renders it: the code's
+/// number, the network being named separately by both.
+///
+/// Rendered here as well as in the store for the reason [`record_id`]
+/// is, and it is the *number* rather than the name because that is
+/// what the column holds and what an operator writes in every
+/// configuration grammar this replaces.
+fn option_id(code: StoreDhcpOptionCode) -> String {
+    code.number().to_string()
+}
+
+/// A forwarded name's identity as the store renders it: the name and
+/// the resolver it goes to, the network being named separately by
+/// both.
+///
+/// Both halves, because both are in the key -- one name sent to two
+/// resolvers is two rows -- and the separator is the one a record's
+/// identity uses, which a canonical DNS name cannot hold and an
+/// address cannot either.
+fn forward_name_id(name: &str, address: Ipv4Addr) -> String {
+    format!("{name}/{address}")
+}
+
+/// The option code a request names, or a refusal saying that it named
+/// one this daemon does not serve.
+///
+/// A code nobody set and a code this build does not know are the same
+/// refusal, for the reason an unknown record type is: a value stored
+/// under a guessed code would be an option an operator configured and
+/// no client was ever given.
+fn option_code(value: i32) -> Result<StoreDhcpOptionCode, Refused> {
+    proto::DhcpOptionCode::try_from(value)
+        .ok()
+        .and_then(proto::dhcp_option_code_from_wire)
+        .ok_or_else(|| {
+            invalid(
+                "that request names a DHCP option this daemon cannot write into an answer, and an \
+                 option code is not a thing to guess at",
+            )
+        })
 }
 
 /// What a refusal calls a client that presented these attributes.

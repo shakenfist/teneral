@@ -2497,6 +2497,10 @@ pub(crate) fn dhcp_options(conn: &Connection, reading: &Reading<'_>) -> Result<V
 }
 
 /// What one network answers for one option code, or nothing.
+///
+/// Serves two callers: the compare-and-set inside a write, and the
+/// read handle's own single-option read, which exists because an
+/// operator changing one code reads that code back first.
 pub(crate) fn dhcp_option(
     conn: &Connection,
     reading: &Reading<'_>,
@@ -2582,9 +2586,11 @@ pub(crate) fn forward_names(conn: &Connection, reading: &Reading<'_>) -> Result<
 /// One forwarded name of one network, or nothing.
 ///
 /// Both halves of the identity are parameters because both are in the
-/// key. It is not on the store's trait: what a front-end asks of this
-/// table is the whole collection, and what this serves is the
-/// compare-and-set inside a removal.
+/// key: one name sent to two resolvers is two rows, so naming the
+/// name alone would name a set. What a *front-end* asks of this table
+/// is still the whole collection; this serves the compare-and-set
+/// inside a removal and the read handle's own single-row read, which
+/// is where the position a removal is made against comes from.
 pub(crate) fn forward_name(
     conn: &Connection,
     reading: &Reading<'_>,

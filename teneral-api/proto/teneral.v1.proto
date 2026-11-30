@@ -1526,6 +1526,152 @@ message DeleteUpstreamResolverRequest {
   Cursor expected = 3;
 }
 
+// Every DHCP option a network configures a value for.
+//
+// An empty collection is a complete answer and the configuration that
+// derives every value from the interface a request arrived on.
+message ListDhcpOptionsRequest {
+  string network = 1;
+}
+
+message GetDhcpOptionRequest {
+  string network = 1;
+  DhcpOptionCode code = 2;
+}
+
+// Say what a network answers one DHCP option with, where it answers
+// nothing of its own today.
+//
+// Configuring and changing are two operations here although the store
+// has one method for them, and the reason is the `expected` field: a
+// create carries none and a change carries one, which is how every
+// other resource on this wire spells the difference between "there was
+// nothing here" and "it was still where I read it". A single
+// operation whose cursor was optional would make this the one place
+// in the schema where a missing position is not a refusal.
+//
+// The value is refused if it cannot be encoded for its code, and
+// refused if what it encodes to is longer than the single octet an
+// option's length travels in -- rather than being split across
+// several instances of the code. A code the network already answers
+// for is a conflict naming the value it already answers with.
+message CreateDhcpOptionRequest {
+  string network = 1;
+  DhcpOptionCode code = 2;
+
+  // The value as an operator writes it: a comma-separated list, whose
+  // entries are dotted quads for the five codes that carry addresses,
+  // domain names for the search list, and
+  // `<prefix-length>,<destination>,<router>` routes separated by
+  // semicolons for the classless static routes. It is stored
+  // canonically, so a read gives back one spelling of what was
+  // written rather than the text as typed.
+  string value = 3;
+}
+
+// Change the value a network answers one DHCP option with, the value
+// still being where the caller read it.
+//
+// The value is the only part of this resource that is not its
+// identity, which is why it has an update at all where a record and a
+// resolver have none: an operator moving a network's resolver list is
+// changing this resource rather than removing one and writing
+// another, and the remove-and-write would leave a window in which the
+// network advertised no resolver.
+message UpdateDhcpOptionRequest {
+  string network = 1;
+
+  // The code cannot be changed, being half the resource's identity: a
+  // value that moved to another code is another resource, and a
+  // consumer watching has to be told that one went away and another
+  // arrived rather than that one changed shape.
+  DhcpOptionCode code = 2;
+
+  Cursor expected = 3;
+  string value = 4;
+}
+
+// Stop a network answering for one DHCP option.
+//
+// The code goes back to whatever the front-end derives, which for the
+// router and the domain name server is the address of the interface a
+// request arrived on and for every other code is nothing at all. The
+// absence of a row is that configuration rather than a special case of
+// anything.
+message DeleteDhcpOptionRequest {
+  string network = 1;
+  DhcpOptionCode code = 2;
+  Cursor expected = 3;
+}
+
+// Every name a network sends to a resolver instead of answering out of
+// its own zone.
+//
+// An empty collection is a complete answer and the configuration in
+// which every name inside the network's zones is answered from the
+// network's own data.
+message ListForwardNamesRequest {
+  string network = 1;
+}
+
+// One forwarded name, named by the whole of its identity.
+//
+// The address is in the asking because it is in the resource: one name
+// may be sent to more than one resolver, so "the row for this name"
+// names a set rather than a resource.
+message GetForwardNameRequest {
+  string network = 1;
+  string name = 2;
+  fixed32 address = 3;
+}
+
+// Have a network send a name, and every name beneath it, to a resolver
+// instead of answering it.
+//
+// This is the one operation on this wire that lets a name inside a
+// network's own zone leave the box, so it is worth saying exactly what
+// it is: an exception to a zone's authority, for a name an operator
+// names, and nothing else. Every other name in the zone is still
+// answered out of the zone and a miss is still an authoritative denial
+// that is never forwarded.
+//
+// Two names are refused. One inside none of the network's zones,
+// because this says which names are excepted from a zone's authority
+// rather than which resolver an unanswered name goes to -- that is
+// `CreateUpstreamResolverRequest`'s question. And one that *is* a
+// zone's own suffix, which would cover the zone entire and leave every
+// record in it unanswered with nothing saying so.
+//
+// **A row written while the daemon is running has no handler until the
+// daemon restarts.** The forwarders are built when a network's catalog
+// is built, which is at startup, as a zone's and a resolver's are; the
+// daemon's startup line names the forwarded names it started with, so
+// that a daemon which knows about a row can be told from one that does
+// not.
+message CreateForwardNameRequest {
+  string network = 1;
+  string name = 2;
+
+  // The resolver that name is sent to, reached on the protocol's own
+  // port. The same name sent to a second resolver is a second row
+  // rather than a conflict, and the same pair twice is a conflict.
+  fixed32 address = 3;
+}
+
+// Stop a network sending a name to a resolver.
+//
+// The whole identity is named because the whole of this resource is
+// its identity. Removing the last row of a name gives the name back to
+// the zone that publishes it, and -- like the row that created the
+// exception -- it is the running daemon's catalog that does not change
+// until it restarts.
+message DeleteForwardNameRequest {
+  string network = 1;
+  string name = 2;
+  fixed32 address = 3;
+  Cursor expected = 4;
+}
+
 message DigestRequest {
   string network = 1;
 }
@@ -1695,7 +1841,28 @@ message Request {
     CreateUpstreamResolverRequest create_upstream_resolver = 77;
     DeleteUpstreamResolverRequest delete_upstream_resolver = 78;
 
-    // 82 onwards is held for the content blobs, whose reading is a
+    // The DHCP options a network configures a value for, which is the
+    // one resource here with an update that is not a zone's: the value
+    // is the only part of it that is not its identity. 87-88 held for
+    // a scope narrower than the network, which is the shape a
+    // per-interface or per-client override would take.
+    ListDhcpOptionsRequest list_dhcp_options = 82;
+    GetDhcpOptionRequest get_dhcp_option = 83;
+    CreateDhcpOptionRequest create_dhcp_option = 84;
+    UpdateDhcpOptionRequest update_dhcp_option = 85;
+    DeleteDhcpOptionRequest delete_dhcp_option = 86;
+
+    // The names a network sends to a resolver instead of answering,
+    // which have no update for the reason a resolver has none. 93-95
+    // held for what an exception may come to need -- most likely a
+    // type, so that one name's TXT could go upstream while its address
+    // record stayed local.
+    ListForwardNamesRequest list_forward_names = 89;
+    GetForwardNameRequest get_forward_name = 90;
+    CreateForwardNameRequest create_forward_name = 91;
+    DeleteForwardNameRequest delete_forward_name = 92;
+
+    // 96 onwards is held for the content blobs, whose reading is a
     // capability of its own. There is nothing here for a projected
     // record and there never will be: it is a view of a binding or a
     // lease computed per query, so there is no row to create, nothing
