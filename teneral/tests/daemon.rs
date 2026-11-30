@@ -109,12 +109,23 @@ impl Daemon {
     /// Wait until it says it is serving, which is after it has bound
     /// the socket and opened the store. The socket accepting
     /// connections is earlier than that, so it is not the signal.
+    ///
+    /// It is not the signal for a front-end either. The daemon
+    /// announces the control socket before it starts DHCPv4 or DNS,
+    /// so this is the first of several startup lines and the rest are
+    /// not written when it appears; a test that reads one of those
+    /// waits for that line itself, with [`Daemon::wait_until_said`].
     fn wait_until_serving(&self) {
+        self.wait_until_said("serving on");
+    }
+
+    /// Wait until `wanted` is somewhere in what it has said.
+    fn wait_until_said(&self, wanted: &str) {
         let deadline = Instant::now() + BOUND;
-        while !self.stderr().contains("serving on") {
+        while !self.stderr().contains(wanted) {
             assert!(
                 Instant::now() < deadline,
-                "the daemon was not serving within {BOUND:?}; it said:\n{}",
+                "the daemon did not say {wanted:?} within {BOUND:?}; it said:\n{}",
                 self.stderr()
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -730,7 +741,12 @@ fn serves_dns_for_the_network_that_claimed_the_interface() {
         &socket,
         &["--dns-interface", "lo", "--dns-port", &port],
     );
-    daemon.wait_until_serving();
+    // Waited for by the DNS front-end's own line rather than by the
+    // control plane's: the daemon announces the socket it serves on
+    // before it starts a front-end, so "serving on" is no statement
+    // about whether DNS has come up and the line read below has been
+    // written.
+    daemon.wait_until_said("serving DNS on lo");
     wait_until_answering(&socket);
 
     // The startup line, which is the whole of where an answer comes

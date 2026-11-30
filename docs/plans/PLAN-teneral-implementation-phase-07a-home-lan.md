@@ -2011,3 +2011,37 @@ the record types still missing, the identity-to-scope mapping 7b needs
 from these libraries, a Done entry for what 7a measured, and rewrites
 of the entries on the dead DNS socket, the option table, the record
 types and packaging.
+
+**2026-11-30, AEDT. A flaky integration test, found after the last step
+and fixed in the test rather than in the daemon.**
+`serves_dns_for_the_network_that_claimed_the_interface` failed about one
+full `make test` run in three, always the same way: the DNS front-end's
+startup line missing from a daemon whose store line and `serving on`
+line were both there, and always under the whole suite -- never in five
+runs of that test alone. The mechanism is the order the daemon says
+things in. `announce` logs `serving on` before either front-end starts,
+so that line is the first of the startup lines rather than the last, and
+the test waited for it and then read the file while the daemon was still
+writing. The window is everything `dns::start` does -- the attachment,
+the network, its zones, its resolvers and its forwarded names read from
+the store, the interface facts, the catalog, and four socket operations
+-- which is nothing on an idle machine and is long enough under sixteen
+test threads and a parallel build.
+
+Confirmed by widening that window rather than by inference: a 500ms
+sleep at the top of `dns::start` fails the unfixed test on every run,
+in isolation, with output byte-identical to the intermittent failure,
+and the fixed test passes on every run with the sleep still in and
+takes the delay in its elapsed time.
+
+Nothing in the daemon is at fault and nothing about it changed. A
+front-end that cannot start is a refusal that says why and exits
+non-zero, which the two interface-unclaimed tests hold; a daemon that
+has said `serving on` has genuinely bound the control socket, which is
+what the stale-socket test reads it for. What was wrong was the test
+taking one line as a signal for another's arrival. The harness gained
+`Daemon::wait_until_said`, `wait_until_serving` is now that wait for the
+control plane's own line, and the DNS test waits for `serving DNS on
+lo`, which is also what makes its query reach a bound socket. Both
+methods carry the ordering, so the next front-end test has it where it
+will be read.
