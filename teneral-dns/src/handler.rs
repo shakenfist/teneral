@@ -31,10 +31,11 @@
 //! not written again here. It is the one piece of reasoning that would
 //! otherwise exist in two crates and be wrong in one of them.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use hickory_server::proto::op::ResponseCode;
-use hickory_server::proto::rr::rdata::{A, CNAME, SOA, TXT};
+use hickory_server::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
 use hickory_server::proto::rr::{LowerName, Name, RData, Record, RecordType, TSigResponseContext};
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
@@ -71,6 +72,17 @@ const SOA_MINIMUM: u32 = 600;
 /// The label put in front of a zone's suffix to make the mail-box name
 /// in its SOA.
 const HOSTMASTER: &str = "hostmaster";
+
+/// The label put in front of a zone's suffix to make the name of the
+/// server that answers for it.
+///
+/// Derived rather than configured, exactly as the SOA's names are, and
+/// for the same reason: there is one host answering a teneral zone --
+/// the daemon the query reached -- so a column for its name would be a
+/// column that could disagree with the only possible answer. `ns` is
+/// the conventional label and the one the reference implementation was
+/// given when its apex NS was measured.
+const NAMESERVER: &str = "ns";
 
 /// How many aliases one answer will follow.
 ///
@@ -122,19 +134,46 @@ pub struct StoreZoneHandler {
     apex: Name,
     /// `hostmaster.` in front of the apex: the SOA's mail box.
     hostmaster: Name,
+    /// `ns.` in front of the apex: the name the zone's apex NS gives,
+    /// and a name inside the zone that this handler answers an address
+    /// for.
+    nameserver: Name,
+    /// The same name as a query carries it, held rather than derived
+    /// for the reason `origin` is: every query that misses inside this
+    /// zone is compared against it, so building it per query would be
+    /// an allocation on the busiest path there is.
+    nameserver_queried: LowerName,
+    /// The address `nameserver` answers with, which is the address of
+    /// the interface the query arrived on.
+    ///
+    /// Held rather than read, because it is not store state: it is the
+    /// interface the operator asked to serve, observed. The same
+    /// address options 3 and 6 default to on the DHCPv4 side, and the
+    /// same one a client is already talking to -- so a resolver that
+    /// follows this zone's NS record arrives back here, which is the
+    /// property a delegation is supposed to have.
+    server: Ipv4Addr,
 }
 
 impl StoreZoneHandler {
-    /// A handler answering `zone` out of `store`.
+    /// A handler answering `zone` out of `store`, served on the
+    /// interface holding `server`.
     ///
     /// The zone is taken as a value read from the store rather than as
     /// a bare suffix, so a caller cannot build a handler for a zone
     /// that does not exist. Nothing is copied out of the row and kept:
     /// everything an answer carries beyond the suffix is either
     /// derived here or read again per query.
-    pub fn new(store: Arc<dyn BindingStore>, zone: &Zone) -> Result<Self> {
+    ///
+    /// `server` is the arrival interface's own address, which is not
+    /// store state and cannot be: it is what the kernel says about the
+    /// interface an operator asked to serve. It is what `ns.<suffix>`
+    /// answers with.
+    pub fn new(store: Arc<dyn BindingStore>, zone: &Zone, server: Ipv4Addr) -> Result<Self> {
         let apex = fqdn(&zone.suffix)?;
         let hostmaster = fqdn(&format!("{HOSTMASTER}.{}", zone.suffix))?;
+        let nameserver = fqdn(&format!("{NAMESERVER}.{}", zone.suffix))?;
+        let nameserver_queried = LowerName::new(&nameserver);
 
         Ok(Self {
             store,
@@ -143,6 +182,9 @@ impl StoreZoneHandler {
             origin: LowerName::new(&apex),
             apex,
             hostmaster,
+            nameserver,
+            nameserver_queried,
+            server,
         })
     }
 
@@ -216,6 +258,31 @@ impl StoreZoneHandler {
             return Ok(answered(vec![self.soa(ttl, serial)]));
         }
 
+        // The apex's NS: the zone's other record that nobody
+        // configured. It names `ns.<suffix>`, which this handler
+        // answers an address for below, and the two are derived from
+        // the one suffix so neither can disagree with the other.
+        //
+        // The catalog asks for it by this exact route when it is
+        // building the authority section of a successful SOA answer,
+        // which is why an apex SOA reply now carries the NS beside it
+        // -- the shape the reference implementation was measured
+        // emitting (`dns-authoritative-apex-ns-follows-the-auth-server-name`)
+        // and, before this, the arm that answered NODATA and left a
+        // "ns_lookup errored" line in the log on every SOA query.
+        //
+        // Deliberately not `ANY`, exactly as the SOA above is not: a
+        // client asking a zone's apex for everything is asking what
+        // the zone holds, and the records that describe the zone
+        // itself are answered when they are asked for by name. No
+        // store read precedes this, for the same reason the SOA's arm
+        // has none -- an operator cannot write an NS or an SOA, the
+        // record types being the three a zone publishes, so there is
+        // nothing at the apex this could be shadowing.
+        if at_apex && rtype == RecordType::NS {
+            return Ok(answered(vec![self.apex_ns(ttl)]));
+        }
+
         let held = view
             .published_name(&self.network, &name.to_string())
             .await?;
@@ -225,6 +292,43 @@ impl StoreZoneHandler {
             // holds the SOA. So a type the apex does not carry is
             // NODATA and not a denial of the zone's own name.
             if at_apex {
+                return Ok(no_data());
+            }
+
+            // The name this zone's apex NS gives, which nothing in the
+            // store holds: answered with the address of the interface
+            // the query arrived on.
+            //
+            // **This is a deliberate improvement on the reference
+            // implementation rather than a reproduction of it.** The
+            // reference publishes an apex NS naming a host inside its
+            // own zone and then answers NXDOMAIN for that host
+            // (`dns-authoritative-zone-does-not-answer-for-its-own-ns`),
+            // so the delegation it publishes is lame by construction: a
+            // resolver that followed the NS record would have nowhere
+            // to go. Here the NS names the host the query already
+            // reached, and saying so costs one derived record.
+            //
+            // It is reached only when the store holds nothing at this
+            // name, which is the precedence every other name in the
+            // zone has and the right way round: a record an operator
+            // wrote at `ns.<suffix>` is a record an operator wrote, and
+            // a derived answer that beat it would be a configured
+            // record no query is ever answered from. The apex's own NS
+            // and SOA are not like that -- no operator can write
+            // either, so there is nothing of theirs to lose.
+            if name == &self.nameserver_queried {
+                if matches!(rtype, RecordType::A | RecordType::ANY) {
+                    return Ok(answered(vec![Record::from_rdata(
+                        self.nameserver.clone(),
+                        ttl,
+                        RData::A(A::from(self.server)),
+                    )]));
+                }
+
+                // The name exists -- this handler answers an address
+                // for it -- so a type it does not hold is NODATA and
+                // not a denial.
                 return Ok(no_data());
             }
 
@@ -410,6 +514,41 @@ impl StoreZoneHandler {
         }
 
         Ok(records)
+    }
+
+    /// The zone's apex NS, derived.
+    ///
+    /// One record, naming `ns.<suffix>`, at the zone's own TTL. There
+    /// is no column for it and no way to configure a second: a teneral
+    /// zone is answered by the one daemon the query reached, so a
+    /// second name server would be a name server that does not exist.
+    ///
+    /// This closes a divergence `docs/dns.md` recorded rather than
+    /// inventing a behaviour. A declared authoritative zone on the
+    /// reference implementation emits an apex NS built from its
+    /// configured server name, and a domain it merely serves locally
+    /// emits none at all
+    /// (`dns-authoritative-apex-ns-follows-the-auth-server-name`,
+    /// `dns-local-domain-has-no-apex-ns`). A teneral zone is a
+    /// declared zone and the name is derived rather than configured,
+    /// so this is the same record arrived at without a configuration
+    /// option.
+    ///
+    /// The SOA's MNAME is not changed to match it, and that is worth
+    /// stating rather than leaving to be noticed. The reference builds
+    /// both from one configured name, so its SOA and its NS agree;
+    /// here the SOA names the apex and the NS names `ns.` in front of
+    /// it. Nothing consumes MNAME -- zone transfer is refused, there
+    /// is no secondary and no notify, so it is a field that has to be
+    /// well formed rather than one anybody reads -- and the SOA's shape
+    /// is itself a measured comparison. Aligning the two would be a
+    /// change to that comparison for no consumer's benefit.
+    fn apex_ns(&self, ttl: u32) -> Record {
+        Record::from_rdata(
+            self.apex.clone(),
+            ttl,
+            RData::NS(NS(self.nameserver.clone())),
+        )
     }
 
     /// The zone's SOA, derived.

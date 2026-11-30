@@ -148,12 +148,15 @@ pub enum EventKind {
     /// A network gained, changed or lost a configured value for one
     /// DHCP option.
     DhcpOption,
+    /// A network began or stopped sending one of the names inside its
+    /// own zones to a resolver.
+    ForwardName,
 }
 
 impl EventKind {
     /// Every kind, so that a caller filtering a stream can enumerate
     /// them rather than guess at the strings.
-    pub const ALL: [EventKind; 9] = [
+    pub const ALL: [EventKind; 10] = [
         EventKind::Network,
         EventKind::Attachment,
         EventKind::AddressRange,
@@ -163,6 +166,7 @@ impl EventKind {
         EventKind::StaticRecord,
         EventKind::UpstreamResolver,
         EventKind::DhcpOption,
+        EventKind::ForwardName,
     ];
 
     /// The kind as it is stored and as a consumer sees it.
@@ -182,6 +186,7 @@ impl EventKind {
             EventKind::StaticRecord => "static-record",
             EventKind::UpstreamResolver => "upstream-resolver",
             EventKind::DhcpOption => "dhcp-option",
+            EventKind::ForwardName => "forward-name",
         }
     }
 
@@ -213,6 +218,7 @@ impl EventKind {
             EventKind::StaticRecord => ops::STATIC_RECORD,
             EventKind::UpstreamResolver => ops::UPSTREAM_RESOLVER,
             EventKind::DhcpOption => ops::DHCP_OPTION,
+            EventKind::ForwardName => ops::FORWARD_NAME,
         }
     }
 }
@@ -909,6 +915,16 @@ const SNAPSHOT_DHCP_OPTIONS: &str =
             cursor_seq, network, written_by, code
      FROM dhcp_option WHERE network = ?1";
 
+/// The names it sends to a resolver of its own instead of answering.
+/// None is the configuration where every name inside its zones is
+/// answered out of the zone, and it reaches a consumer as the absence
+/// of these rows rather than as a value.
+const SNAPSHOT_FORWARD_NAMES: &str =
+    "SELECT json_object('network', network, 'name', name, 'address', address,
+                        'written_by', written_by),
+            cursor_seq, network, written_by, name, address
+     FROM forward_name WHERE network = ?1";
+
 /// One network's whole state, at the position the connection reads at.
 pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) -> Result<Snapshot> {
     let mut events = Vec::new();
@@ -995,6 +1011,14 @@ pub(crate) fn snapshot(conn: &Connection, reading: &Reading<'_>, at: &Cursor) ->
         EventKind::DhcpOption,
         SNAPSHOT_DHCP_OPTIONS,
         identify_dhcp_option,
+        &mut events,
+    )?;
+    collect(
+        conn,
+        reading,
+        EventKind::ForwardName,
+        SNAPSHOT_FORWARD_NAMES,
+        identify_forward_name,
         &mut events,
     )?;
 
@@ -1120,6 +1144,16 @@ fn identify_dhcp_option(row: &rusqlite::Row<'_>) -> Result<String> {
     Ok(ops::dhcp_option_id(DhcpOptionCode::from_stored(code)?))
 }
 
+/// A forwarded name, identified by the two columns that with its
+/// network are the whole of it, through the same function the write
+/// path stamps into its event.
+fn identify_forward_name(row: &rusqlite::Row<'_>) -> Result<String> {
+    let name: String = column(row, 4)?;
+    let address: i64 = column(row, 5)?;
+
+    Ok(ops::forward_name_id(&name, ops::address_from_row(address)?))
+}
+
 // ---------------------------------------------------------------------
 // The digest.
 // ---------------------------------------------------------------------
@@ -1128,8 +1162,9 @@ fn identify_dhcp_option(row: &rusqlite::Row<'_>) -> Result<String> {
 /// them was written at and how many there are.
 ///
 /// Every table an operator writes is in it, which now includes the
-/// zones, the records in them, the resolvers the network forwards to
-/// and the option values it answers with. A digest that covered only
+/// zones, the records in them, the resolvers the network forwards to,
+/// the option values it answers with and the names it sends upstream
+/// from inside its own zones. A digest that covered only
 /// some of what an operator configured
 /// would answer "do we agree" with a yes for a mirror that had missed
 /// a whole zone, which is worse than having no digest: the consumer
@@ -1152,6 +1187,7 @@ const DIGEST: &str = "SELECT coalesce(max(cursor_seq), 0), count(*) FROM (
          UNION ALL SELECT cursor_seq FROM static_record WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM upstream_resolver WHERE network = ?1
          UNION ALL SELECT cursor_seq FROM dhcp_option WHERE network = ?1
+         UNION ALL SELECT cursor_seq FROM forward_name WHERE network = ?1
      )";
 
 /// One network's digest, at the position the connection reads at.

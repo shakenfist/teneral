@@ -17,23 +17,24 @@
 //!
 //! # What this reads, and when
 //!
-//! The zone *list* and the upstream resolvers, once, when the catalog
-//! is built. The records in those zones are never read here: each
-//! handler reads them per query, which is the point of the arrangement.
-//! Two consequences follow and both are deliberate. A zone whose TTL
-//! changed, or which was removed altogether, is answered correctly
-//! without the catalog being rebuilt -- the handler reads the row per
-//! query and a missing row is a refusal. A zone *added* after the
-//! catalog was built has no handler until the catalog is rebuilt,
-//! because the suffix it would be registered at is the one thing a
-//! query has to be routed by before any store read happens. The same
-//! bound applies to a resolver added or removed: it is the root entry
-//! that changes, and that entry is routing too.
+//! The zone *list*, the upstream resolvers and the names the network
+//! excepts from its own zones, once, when the catalog is built. The
+//! records in those zones are never read here: each handler reads them
+//! per query, which is the point of the arrangement. Two consequences
+//! follow and both are deliberate. A zone whose TTL changed, or which
+//! was removed altogether, is answered correctly without the catalog
+//! being rebuilt -- the handler reads the row per query and a missing
+//! row is a refusal. A zone *added* after the catalog was built has no
+//! handler until the catalog is rebuilt, because the suffix it would be
+//! registered at is the one thing a query has to be routed by before
+//! any store read happens. The same bound applies to a resolver added
+//! or removed, and to a forwarded name: in both cases it is which
+//! handler a name reaches that changes, and that is routing too.
 //!
 //! # What is in a catalog, and in what order
 //!
-//! Four kinds of entry, and the order they are registered in is the
-//! rule for the two that can collide:
+//! Five kinds of entry, and the order they are registered in is the
+//! rule for the ones that can collide:
 //!
 //! 1. The private reverse zones, denied locally and never forwarded.
 //! 2. The reverse zone of the arrival interface's own prefix, answered
@@ -47,24 +48,41 @@
 //!    what answers for it. Explicit configuration beating a derivation
 //!    is the right way round for a collision nobody is likely to
 //!    produce.
-//! 4. The root: the single-label guard and the forwarder behind it,
+//! 4. One forwarder per name the network excepts from its zones, at
+//!    that name. **This is the only entry that can send a name from
+//!    inside the daemon's own name space out to a resolver**, and the
+//!    only reason it needs no comparison of its own is the routing
+//!    below: such a name is strictly longer than the suffix of the zone
+//!    it sits in, because the store refuses a row outside every zone
+//!    and a row *at* a zone's apex, so it cannot collide with a zone
+//!    entry and cannot be reached by a name it does not cover.
+//! 5. The root: the single-label guard and the forwarder behind it,
 //!    and only where the network has upstream resolvers.
 //!
 //! Routing is positional, so this list is also the precedence: hickory
 //! walks labels off the query name until it finds an entry, which means
-//! a longer name always wins and nothing has to be compared.
+//! a longer name always wins and nothing has to be compared. That is
+//! also the whole of the longest-match rule for a forwarded name --
+//! the deepest configured name covering a query is the entry its label
+//! walk finds first, so there is no matcher here to get wrong, and
+//! `_acme-challenge.<host>.<zone>` is not covered by a row at
+//! `_acme-challenge.<zone>` for the same reason the reference
+//! implementation does not cover it: it is the same first label under a
+//! different parent, and a label walk from the query never reaches that
+//! entry.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use hickory_server::proto::rr::{LowerName, Name};
 use hickory_server::zone_handler::{Catalog, ZoneHandler};
-use teneral_store::BindingStore;
+use teneral_store::{BindingStore, ForwardName};
 
 use crate::error::Result;
-use crate::handler::StoreZoneHandler;
+use crate::handler::{StoreZoneHandler, fqdn};
 use crate::prefix::{Prefix, private_reverse_zones};
 use crate::reverse::{PrivateReverseZoneHandler, ReverseZoneHandler};
-use crate::upstream::{forwarder_for, root_entry};
+use crate::upstream::{forwarder_for, forwarder_for_name, root_entry};
 
 /// A catalog answering for every zone `network` publishes, for the
 /// reverse names of `prefix`, and for whatever `network` forwards.
@@ -84,6 +102,16 @@ use crate::upstream::{forwarder_for, root_entry};
 /// more than one interface, and which addresses are directly reachable
 /// is a property of the socket a datagram arrived on.
 ///
+/// `server` is that same interface's own address, and it is a second
+/// parameter rather than something taken out of `prefix` because the
+/// prefix cannot answer for it: [`Prefix::new`] clears the host bits
+/// deliberately, so that a prefix built from the interface's address
+/// and one built from the network address are the same value. The two
+/// are different facts in any case -- one is the set of addresses
+/// directly reachable, the other is the host a client is talking to --
+/// and it is the second that a zone's own name server record has to
+/// name, for the reason [`StoreZoneHandler`] gives.
+///
 /// The zones are registered one entry per suffix, each with its own
 /// handler. A network publishing both `lan` and `guest.lan` therefore
 /// has two entries, and `host.guest.lan` reaches the deeper one
@@ -102,14 +130,16 @@ use crate::upstream::{forwarder_for, root_entry};
 pub async fn catalog_for(
     store: &Arc<dyn BindingStore>,
     network: &str,
+    server: Ipv4Addr,
     prefix: Prefix,
 ) -> Result<Catalog> {
-    let (zones, resolvers) = {
+    let (zones, resolvers, forwarded) = {
         let view = store.read().await?;
         let zones = view.zones(network).await?;
         let resolvers = view.upstream_resolvers(network).await?;
+        let forwarded = view.forward_names(network).await?;
 
-        (zones, resolvers)
+        (zones, resolvers, forwarded)
     };
 
     let mut catalog = Catalog::new();
@@ -129,12 +159,25 @@ pub async fn catalog_for(
     catalog.upsert(origin, vec![Arc::new(reverse) as Arc<dyn ZoneHandler>]);
 
     for zone in &zones {
-        let handler = StoreZoneHandler::new(Arc::clone(store), zone)?;
+        let handler = StoreZoneHandler::new(Arc::clone(store), zone, server)?;
         // Cloned rather than borrowed, because `upsert` takes the key
         // by value and the handler is moved into the catalog in the
         // same statement.
         let origin: LowerName = ZoneHandler::origin(&handler).clone();
         catalog.upsert(origin, vec![Arc::new(handler) as Arc<dyn ZoneHandler>]);
+    }
+
+    // The names an operator excepted from those zones, each at its own
+    // name and so each deeper than the zone it sits inside. One entry
+    // per name rather than one per row: a name sent to two resolvers is
+    // two rows and one exception, so the rows are gathered by name
+    // first and the forwarder for a name is built from all of them.
+    for (name, addresses) in grouped_by_name(&forwarded)? {
+        let handler = forwarder_for_name(network, &name, &addresses)?;
+        catalog.upsert(
+            LowerName::new(&name),
+            vec![Arc::new(handler) as Arc<dyn ZoneHandler>],
+        );
     }
 
     // And the root, only where there is something to forward to. A
@@ -150,4 +193,35 @@ pub async fn catalog_for(
     }
 
     Ok(catalog)
+}
+
+/// The excepted names of one network, each with every resolver
+/// configured for it, first seen first.
+///
+/// The grouping is what makes "one exception, two resolvers" different
+/// from "two exceptions". A second `upsert` at one name silently
+/// replaces the first, so a loop over the rows would leave a name
+/// reaching only whichever of its resolvers came last -- which is
+/// exactly the kind of defect that answers every query correctly until
+/// one resolver stops responding.
+///
+/// Every group is searched rather than only the last, although the
+/// store returns these ordered by name and then by address and so
+/// already adjacent. The fold that relied on that order would have
+/// been correct and would have depended on a read's `ORDER BY` for
+/// something the read does not promise anybody; a handful of rows make
+/// the search free.
+fn grouped_by_name(forwarded: &[ForwardName]) -> Result<Vec<(Name, Vec<Ipv4Addr>)>> {
+    let mut grouped: Vec<(Name, Vec<Ipv4Addr>)> = Vec::new();
+
+    for row in forwarded {
+        let name = fqdn(&row.name)?;
+
+        match grouped.iter_mut().find(|(held, _)| held == &name) {
+            Some((_, addresses)) => addresses.push(row.address),
+            None => grouped.push((name, vec![row.address])),
+        }
+    }
+
+    Ok(grouped)
 }

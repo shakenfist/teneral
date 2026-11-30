@@ -66,6 +66,13 @@ pub const RECORD: &str = "printer.lan";
 /// A resolver both networks forward to.
 pub const RESOLVER: &str = "192.168.1.1";
 
+/// A name inside that zone which both networks send to a resolver
+/// instead of answering. The shape it is named for is the one real
+/// configuration that needs this: a certificate's challenge record,
+/// written into the public DNS inside a suffix the network otherwise
+/// answers for itself.
+pub const FORWARDED: &str = "_acme-challenge.lan";
+
 /// Distinguishes the directories of tests running at the same time in
 /// the same process.
 static NEXT: AtomicU32 = AtomicU32::new(0);

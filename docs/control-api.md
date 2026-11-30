@@ -655,9 +655,10 @@ All of these need `admin` (or the owning peer).
 | `watch` | watch | Carries its own scope; see below. Terminal. |
 
 There is no operation yet for the value a network answers a DHCPv4
-option with, although the store holds those values and a watch carries
-their events: the operations arrive with the front-end that answers
-from them, as a zone's operations did.
+option with, nor for a name it sends to a resolver instead of
+answering out of its own zone, although the store holds both and a
+watch carries both their events: the operations arrive with the
+front-ends that answer from them, as a zone's operations did.
 
 There is no operation for a content blob, and that one is further off
 -- the store does not hold them, and a message for one would be a guess

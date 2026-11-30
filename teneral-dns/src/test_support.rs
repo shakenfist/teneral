@@ -118,6 +118,13 @@ pub(crate) const BETA_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 12);
 /// The lease time either network gives out.
 pub(crate) const LEASE_SECONDS: i64 = 43200;
 
+/// The address the interface either network is served on carries, and
+/// so what `ns.lan` answers with in both.
+///
+/// The same address in both, like everything else about these two
+/// networks: what tells them apart is which socket a query arrived on.
+pub(crate) const SERVER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
 /// The prefix the interface either network is served on carries.
 ///
 /// The same prefix in both, which is the point: the two networks are
@@ -125,7 +132,7 @@ pub(crate) const LEASE_SECONDS: i64 = 43200;
 /// them apart. `10.0.0.11` reverses to the same name in both, and the
 /// answer must differ.
 pub(crate) fn prefix() -> Prefix {
-    Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("a /24 in the test's own text")
+    Prefix::new(SERVER_ADDRESS, 24).expect("a /24 in the test's own text")
 }
 
 /// A name no zone here publishes, used for everything about forwarding.
@@ -376,6 +383,15 @@ impl Lab {
             .expect("an upstream resolver");
     }
 
+    /// Have `network` send `name`, and everything beneath it, to the
+    /// resolver at `address` instead of answering it out of its zone.
+    pub(crate) async fn forward(&self, network: &str, name: &str, address: Ipv4Addr) {
+        self.store
+            .create_forward_name(&operator(), network, name, address)
+            .await
+            .expect("a forwarded name");
+    }
+
     /// Both networks served at once, each on a socket of its own.
     ///
     /// One catalog and one server per network, which is the arrangement
@@ -385,13 +401,13 @@ impl Lab {
     pub(crate) async fn serve(&self) -> Served {
         Served {
             alpha: Listener::new(
-                catalog_for(&self.store(), ALPHA, prefix())
+                catalog_for(&self.store(), ALPHA, SERVER_ADDRESS, prefix())
                     .await
                     .expect("a catalog"),
             )
             .await,
             beta: Listener::new(
-                catalog_for(&self.store(), BETA, prefix())
+                catalog_for(&self.store(), BETA, SERVER_ADDRESS, prefix())
                     .await
                     .expect("a catalog"),
             )

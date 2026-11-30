@@ -1,0 +1,126 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "The host a declared zone's own apex NS names, denied by the server that names it."
+
+protocol = "dns"
+
+# Two rows. The first is what these bytes are: the server publishes an
+# apex NS naming a host inside its own zone and then answers NXDOMAIN
+# for that host. The second is the record that names it, which is the
+# case beside this one and the reason this question is worth asking at
+# all.
+provenance = [
+    "dns-authoritative-zone-does-not-answer-for-its-own-ns",
+    "dns-authoritative-apex-ns-follows-the-auth-server-name",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --no-resolv --log-queries --domain=n1.lab --auth-zone=n1.lab,10.0.0.0/24 --auth-server=ns.n1.lab,gw-n1 --host-record=printer.n1.lab,10.0.0.31 --txt-record=t1.n1.lab,hello --server=127.0.0.3"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "n5-apex-auth.pcap"
+pcap_sha256 = "42f775f47b04dcf3a966932744fec0517ddff479f72af32bf8a996d0f461b6bb"
+frames = "3 and 4 of 10"
+write_up = "linux-bridge-lab.md, experiment 9 -> The apex NS: absent locally, present in a declared zone, and lame"
+request_bytes = 50
+response_bytes = 109
+
+# The same configuration as the case beside this one, these two
+# exchanges having been captured seconds apart against one running
+# server. Nothing here holds the name being asked about: teneral
+# answers it because it derives the record, and the capture's server
+# answered it with a denial for the same reason -- neither was
+# configured with a row for it.
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["127.0.0.3"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.records]]
+name = "t1.n1.lab"
+txt = ["hello"]
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "qr",
+    "aa",
+    "rd",
+    "ra",
+    "question",
+    "question-count",
+    "additional-count",
+    "additional-records",
+]
+agree = ["counts-match-sections"]
+diverges = [
+    "rcode",
+    "flags",
+    "answer-count",
+    "authority-count",
+    "answer-records",
+    "authority-records",
+    "message-length",
+]
+asserts = """
+**This case is a divergence on purpose, and it is the only one in this
+corpus that records teneral answering something the reference refuses
+to answer.** The measurement is that a declared authoritative zone
+publishes an apex NS naming a host inside itself -- the case beside
+this one -- and then denies that host: an address query for
+`ns.n1.lab`, the name its own NS record gives, came back as an
+authoritative NXDOMAIN carrying the zone's SOA. A resolver that
+followed the delegation would have nowhere to go, so the delegation
+the reference publishes is lame by construction.
+
+Teneral answers it, with the address of the interface the query
+arrived on -- the host the client is already talking to, and the same
+address this network's clients are told is their resolver. That costs
+one derived record and makes the NS record mean something. It is a
+deliberate improvement rather than a reproduction, which is why the
+divergent list here is long: `rcode` (NOERROR against NXDOMAIN),
+`answer-count` and `answer-records` (one address record against none),
+`authority-count` and `authority-records` (nothing against the SOA,
+there being no absence to state), the flags word because it holds the
+response code, and `message-length` as a consequence of all of it.
+
+**The divergent list is the assertion.** A case that simply left these
+fields out would pass against a teneral that had quietly started
+denying the name too, which is the regression worth catching: the
+whole value of answering here is that it is the one thing the
+reference gets wrong, so the day somebody "fixes" it to match, this
+case fails and says which field changed.
+
+What is still compared is everything the choice does not touch, and it
+is worth keeping rather than waving at: the identifier echoed, the
+opcode, `qr`, the echoed `rd`, the question restated unchanged, and
+the additional section -- a bare EDNS OPT in both, neither echoing the
+cookie. `aa` is compared and *agrees*, which is the subtle one: both
+replies are authoritative, because both servers are answering out of a
+zone they are the authority for. They disagree about what the answer
+is, not about whose answer it is.
+
+`ra` is compared here for the reason the sibling case gives: this
+capture's server had an upstream configured and still cleared the bit
+on an answer from a declared zone, and teneral clears it on everything
+but a forwarded answer, so the two agree on this reply.
+"""

@@ -90,7 +90,11 @@ that nothing holds and an empty answer with the zone's SOA for a type
 a held name does not carry. It forwards what no zone of the network
 covers to that network's own upstream resolvers, refuses the rest
 where a network has none, and answers PTR for the arrival interface's
-own prefix without ever forwarding one. It depends on the store and
+own prefix without ever forwarding one. One exception runs the other
+way: a name an operator listed as forwarded, and every name beneath
+it, goes to the resolvers that row names instead of being answered out
+of the zone it sits in, which is the only path by which a name inside
+a network's own name space leaves the box. It depends on the store and
 not on the control plane. See [docs/dns.md](docs/dns.md). TFTP and the
 metadata service are not built.
 

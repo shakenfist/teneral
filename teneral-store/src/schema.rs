@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -95,6 +95,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 14,
         sql: include_str!("migrations/0014_record_types.sql"),
+    },
+    Migration {
+        version: 15,
+        sql: include_str!("migrations/0015_forward_names.sql"),
     },
 ];
 
@@ -364,18 +368,27 @@ mod tests {
             .unwrap();
         assert_eq!(hostname, None);
 
-        // And each of them publishes no names and configures no option
-        // values, which is what a database written before either
-        // existed honestly reads as: the tables are there, so a read of
-        // them answers rather than failing, and an operator who wants a
-        // zone or an option writes one. A migration that invented a
-        // zone for an existing network would be a migration publishing
-        // a name space nobody asked for, and one that invented an
-        // option value would be a migration answering clients with a
-        // router or a resolver nobody configured -- while the derived
-        // answer those two codes already had is the right one wherever
-        // the gateway is the server.
-        for table in ["zone", "static_record", "upstream_resolver", "dhcp_option"] {
+        // And each of them publishes no names, configures no option
+        // values and forwards none of its own names, which is what a
+        // database written before any of those existed honestly reads
+        // as: the tables are there, so a read of them answers rather
+        // than failing, and an operator who wants a zone, an option or
+        // an exception writes one. A migration that invented a zone for
+        // an existing network would be a migration publishing a name
+        // space nobody asked for; one that invented an option value
+        // would be answering clients with a router or a resolver nobody
+        // configured, while the derived answer those two codes already
+        // had is the right one wherever the gateway is the server; and
+        // one that invented a forwarded name would be sending a name
+        // out of a network that had been told it was authoritative for
+        // it.
+        for table in [
+            "zone",
+            "static_record",
+            "upstream_resolver",
+            "dhcp_option",
+            "forward_name",
+        ] {
             let rows: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                     row.get(0)
@@ -455,7 +468,14 @@ mod tests {
         // which is this suite's standing shape and the one where a
         // rebuild that joined the rows wrongly would be visible.
         let store = TempStore::new("record-types");
-        let previous = SCHEMA_VERSION - 1;
+        // The version before the rebuild, pinned rather than relative
+        // to the declared one. `SCHEMA_VERSION - 1` was right while
+        // the rebuild was the last migration, and the next migration
+        // after it would have quietly made this test apply the rebuild
+        // itself with the engine and then assert that opening the
+        // database changed nothing -- a test that passes without
+        // exercising what it is named for.
+        let previous = 13;
 
         {
             let connection = Connection::open(store.path()).unwrap();
@@ -586,6 +606,91 @@ mod tests {
                 .execute("DELETE FROM network WHERE name = 'alpha'", [])
                 .is_err(),
             "the rebuilt table lost its foreign key"
+        );
+    }
+
+    #[test]
+    fn a_database_from_before_a_home_lan_opens_with_both_of_its_tables_empty() {
+        // Twelve is the schema a build before any of this work would
+        // have left: zones and records and reverse names, and nothing
+        // about a DHCP option value or a name sent upstream from
+        // inside a zone. What has to be true of such a database is
+        // that it opens, that the two tables added since answer a
+        // read rather than failing one, and that nothing in it had to
+        // be written by an operator to get there -- a daemon upgraded
+        // in place serves exactly what it served before.
+        //
+        // Pinned to twelve rather than written relative to the
+        // declared version, because that is the claim: this is the
+        // database a release made, and it stays the one worth opening
+        // however many migrations land afterwards.
+        let store = TempStore::new("before-a-home-lan");
+        let before = 12;
+
+        {
+            let connection = Connection::open(store.path()).unwrap();
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .unwrap();
+
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= before) {
+                connection.execute_batch(migration.sql).unwrap();
+            }
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {before};"))
+                .unwrap();
+
+            // Two networks publishing the same name at different
+            // addresses, which is this suite's standing shape: the
+            // rebuild between then and now runs over these rows.
+            connection
+                .execute_batch(
+                    "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
+                     INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+                     VALUES ('alpha', 'lan', 600, 1, 'peer:0'),
+                            ('beta', 'lan', 600, 2, 'peer:0');
+                     INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 3, 'peer:1000'),
+                            ('beta', 'printer.lan', 'a', '10.0.0.6', 4, 'peer:1000');",
+                )
+                .unwrap();
+        }
+
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let connection = Connection::open(store.path()).unwrap();
+
+        // Both of the tables added since are there and empty. An
+        // option value invented here would answer a client with a
+        // router nobody configured, and a forwarded name invented here
+        // would send a name out of a network that had been told it was
+        // authoritative for it.
+        for table in ["dhcp_option", "forward_name"] {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or_else(|error| panic!("reading {table}: {error}"));
+            assert_eq!(rows, 0, "{table}");
+        }
+
+        // And what the database already held is still exactly what it
+        // held, each row with the position it was written at.
+        let records: Vec<(String, String, i64)> = connection
+            .prepare("SELECT network, rdata, cursor_seq FROM static_record ORDER BY network, rdata")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            records,
+            vec![
+                ("alpha".to_owned(), "10.0.0.5".to_owned(), 3),
+                ("beta".to_owned(), "10.0.0.6".to_owned(), 4),
+            ]
         );
     }
 

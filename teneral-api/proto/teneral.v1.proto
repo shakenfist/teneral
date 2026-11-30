@@ -181,12 +181,13 @@ message ClientIdentity {
 
 // The kinds of resource a watch can ask for and an event can describe.
 //
-// Nine, because nine is what the store holds: the five it began with,
-// the three that are the names a network publishes, and the values an
-// operator configures for a DHCP option. 10 onwards is held for the
-// kinds a later phase adds, the content blobs being the one foreseen;
-// until then a request naming an unknown kind is refused rather than
-// quietly dropped from the subscription.
+// Ten, because ten is what the store holds: the five it began with,
+// the three that are the names a network publishes, the values an
+// operator configures for a DHCP option, and the names a network
+// sends to a resolver instead of answering. 11 onwards is held for
+// the kinds a later phase adds, the content blobs being the one
+// foreseen; until then a request naming an unknown kind is refused
+// rather than quietly dropped from the subscription.
 //
 // A projected record is not among them and will not be. Its event is
 // the event of the binding or the lease it derives from -- that is
@@ -205,6 +206,7 @@ enum ResourceKind {
   RESOURCE_KIND_STATIC_RECORD = 7;
   RESOURCE_KIND_UPSTREAM_RESOLVER = 8;
   RESOURCE_KIND_DHCP_OPTION = 9;
+  RESOURCE_KIND_FORWARD_NAME = 10;
 }
 
 // The kinds of record a zone can publish.
@@ -749,9 +751,10 @@ message Resource {
     StaticRecord static_record = 7;
     UpstreamResolver upstream_resolver = 8;
     DhcpOption dhcp_option = 9;
+    ForwardName forward_name = 10;
   }
 
-  // 10-12: held for the resources a later phase designs, the content
+  // 11-13: held for the resources a later phase designs, the content
   // blobs being the one foreseen. Nothing stands in for them here: a
   // message reserved for an interface that has not been designed is a
   // guess a consumer could compile against. A projected record is not
@@ -883,6 +886,57 @@ message DhcpOption {
   // 6-12: held for what a configured option may come to need -- most
   // likely a scope narrower than the network, which is the shape a
   // per-interface or per-client override would take.
+}
+
+// A name one network sends to a resolver instead of answering out of
+// its own zone.
+//
+// The exception a zone's authority is carved by, and the only
+// configuration here that lets a name inside a network's own name
+// space leave the box. Every other name in a zone is answered from
+// the daemon's own data and a miss is an authoritative denial that is
+// never forwarded, which is the right default and the exact opposite
+// of what one name needs: a certificate's challenge record is written
+// into the public DNS at a name *inside* a suffix the network is
+// otherwise authoritative for.
+//
+// The whole of this message except its bookkeeping is the resource's
+// identity -- the network, the name and the address -- because one
+// name may be sent to more than one resolver, so a row without its
+// address in its identity would make the second of two configured
+// resolvers overwrite the first. A forwarded name therefore has no
+// changeable part and so no update operation.
+message ForwardName {
+  string network = 1;
+
+  // The whole owner name, in the same canonical form a record's is
+  // held in, covering itself and every name beneath it at label
+  // boundaries with the longest configured name winning. One
+  // consequence of that rule is worth stating where an operator
+  // reads it, because the other reading is the natural one:
+  // `_acme-challenge.host.example` is *not* beneath
+  // `_acme-challenge.example` -- it is the same first label under a
+  // different parent -- so a per-host challenge name needs a row of
+  // its own.
+  //
+  // A name inside none of the network's zones is refused, because
+  // this says which names are excepted from a zone's authority
+  // rather than which resolver an unanswered name goes to. So is a
+  // name that is a zone's own suffix, which would cover the zone
+  // entire and leave every record in it unanswered.
+  string name = 2;
+
+  // The resolver that name is sent to. It is reached on the
+  // protocol's own port, as an upstream resolver is, and there is no
+  // field here saying otherwise.
+  fixed32 address = 3;
+
+  Cursor cursor = 4;
+  string written_by = 5;
+
+  // 6-12: held for what an exception may come to need -- most likely
+  // a type, so that one name's TXT could go upstream while its
+  // address record stayed local.
 }
 
 // A credential, without its secret.

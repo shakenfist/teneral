@@ -15,10 +15,10 @@ mod support;
 
 use prost::Message;
 use support::{
-    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, RECORD, RESOLVER, SUFFIX, TempDirectory,
-    actor, address, binding_in, collection_count, every_interface_request, every_name_read,
-    every_name_write, every_scoped_request, lease_in, mac, namespace, presenting, refusal_in,
-    resource_in, wire_address, wire_cursor,
+    ALPHA, BETA, BOUND, CLIENT, Daemon, FORWARDED, FREE, LEASED, RECORD, RESOLVER, SUFFIX,
+    TempDirectory, actor, address, binding_in, collection_count, every_interface_request,
+    every_name_read, every_name_write, every_scoped_request, lease_in, mac, namespace, presenting,
+    refusal_in, resource_in, wire_address, wire_cursor,
 };
 use teneral_api::proto::{self, RefusalCode, request, response};
 use teneral_api::{named_network, resource, wire};
@@ -1225,12 +1225,13 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
-    // The names each network publishes and the option value each
-    // answers with, which are the four kinds the fixture above does
-    // not write. Both networks get the same suffix, the same record
-    // name and the same option code at different addresses, so a state
-    // read out of the wrong network would be a failed comparison
-    // rather than a thing a reader has to notice.
+    // The names each network publishes, the option value each answers
+    // with and the name each sends upstream, which are the five kinds
+    // the fixture above does not write. Both networks get the same
+    // suffix, the same record name, the same option code and the same
+    // forwarded name at different addresses, so a state read out of
+    // the wrong network would be a failed comparison rather than a
+    // thing a reader has to notice.
     let store = daemon.store();
     for network in [ALPHA, BETA] {
         store
@@ -1260,6 +1261,15 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
             )
             .await
             .expect("a configured option value");
+        store
+            .create_forward_name(
+                &actor(),
+                network,
+                FORWARDED,
+                address(if network == ALPHA { BOUND } else { FREE }),
+            )
+            .await
+            .expect("a forwarded name");
     }
 
     // Read through the store rather than over the socket, because what
@@ -1360,6 +1370,21 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
                     .find(|option| option.code == DhcpOptionCode::Router)
                     .expect("the option value the snapshot named");
                 resource::of_dhcp_option(&found)
+            }
+            EventKind::ForwardName => {
+                // Through the collection, as a configured option
+                // value is, and for the same reason: what a front-end
+                // asks of this table is every name the network
+                // forwards, so there is no single read on the trait
+                // for a caller to use.
+                let found = view
+                    .forward_names(ALPHA)
+                    .await
+                    .expect("a network's forwarded names")
+                    .into_iter()
+                    .find(|forwarded| forwarded.name == FORWARDED)
+                    .expect("the forwarded name the snapshot named");
+                resource::of_forward_name(&found)
             }
         };
 

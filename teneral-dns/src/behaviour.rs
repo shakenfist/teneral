@@ -30,7 +30,8 @@ use teneral_store::BindingStore;
 use crate::test_support::{
     AA, ALPHA, ALPHA_ADDRESS, ALPHA_UPSTREAM_ANSWER, BETA, BETA_ADDRESS, BETA_UPSTREAM_ANSWER,
     LABEL, LEASE_SECONDS, Lab, NAME, NOERROR, NXDOMAIN, OUTSIDE, QR, RA, RD, REFUSED, Reply,
-    SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator, reply_from,
+    SERVER_ADDRESS, SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator,
+    reply_from,
 };
 
 /// The hardware address a test's client presents in alpha.
@@ -488,7 +489,18 @@ async fn the_apex_answers_an_soa_derived_from_its_own_suffix() {
 
         assert_eq!(reply.header.rcode(), NOERROR);
         assert!(reply.header.authoritative());
-        assert_eq!(reply.header.counts(), (1, 1, 0, 0));
+        // One authority record, and it is the zone's own NS. The
+        // library asks a successful SOA answer's handler for the NS at
+        // its origin and puts what comes back in the authority
+        // section, which is the shape the reference implementation was
+        // measured emitting for the same question -- one SOA answered,
+        // one NS beside it. Before the apex NS existed this count was
+        // nought and every apex SOA query left a warning in the log.
+        assert_eq!(reply.header.counts(), (1, 1, 1, 0));
+        match &reply.message.authorities[0].data {
+            RData::NS(ns) => assert_eq!(ns.to_ascii(), "ns.lan."),
+            other => panic!("an SOA answer's authority section holds {other:?}"),
+        }
 
         let soa = match &reply.message.answers[0].data {
             RData::SOA(soa) => soa,
@@ -1709,4 +1721,366 @@ async fn an_operators_alias_wins_over_a_name_a_binding_projects() {
     assert_eq!(alpha.cname_targets(), vec!["printer.lan."]);
     assert_eq!(alpha.addresses(), vec![ALPHA_ADDRESS]);
     assert_eq!(alpha.answer_names(), vec!["www.lan.", "printer.lan."]);
+}
+
+/// The one name inside the zone that an operator sends to a resolver
+/// instead of answering, and the shape it is named for: the challenge
+/// record a certificate authority writes into the public DNS at a name
+/// inside a suffix this network otherwise answers for itself.
+const FORWARDED: &str = "_acme-challenge.lan";
+
+/// A name beneath it, which the same row covers.
+const BENEATH_FORWARDED: &str = "deep.sub._acme-challenge.lan";
+
+/// The same first label under a different parent, which the same row
+/// does **not** cover -- the case a reader of the configuration is
+/// most likely to assume is covered, and the one the plan originally
+/// claimed a row would match.
+const BESIDE_FORWARDED: &str = "_acme-challenge.host.lan";
+
+/// A sibling inside the zone that no row covers.
+const SIBLING: &str = "sibling.lan";
+
+/// What a stub answers for the forwarded name, so that an answer can
+/// be told from a denial by its contents as well as by its code.
+const FORWARDED_ANSWER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+
+#[tokio::test]
+async fn a_forwarded_name_and_every_name_beneath_it_leave_the_box_and_nothing_else_does() {
+    // The one change in this front-end that lets a name inside its own
+    // zone leave the box, and so the one to test hardest.
+    //
+    // **There is no reference reply to compare any of this against.**
+    // The reference implementation's equivalent configuration was
+    // measured being ignored entirely once the suffix is a declared
+    // zone (`dns-forward-override-ignored-in-a-declared-zone`), and a
+    // teneral zone is a declared zone, so the differential corpus can
+    // hold no comparing case for it. What stands in for one is the
+    // stub's own record of exactly which names it was asked: every
+    // assertion below about a name *not* leaving is read off that
+    // list, never inferred from the answer that came back, because a
+    // front-end that asked upstream and then denied the name anyway
+    // would satisfy every assertion about the answer alone.
+    //
+    // Neither network forwards anything else: no upstream resolver is
+    // configured on either. The exception therefore stands on its own
+    // rather than riding on a network that was already recursive,
+    // which is also the configuration the household this was built for
+    // has -- it is authoritative for twelve zones and forwards to
+    // Pi-hole for nothing.
+    let lab = Lab::new("forward-name").await;
+    let upstream = StubUpstream::answering(FORWARDED, FORWARDED_ANSWER).await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+    lab.forward(ALPHA, FORWARDED, upstream.address()).await;
+
+    let served = lab.serve().await;
+
+    // The configured name itself leaves, and comes back with the
+    // stub's answer rather than with this zone's denial: NOERROR, the
+    // upstream's lifetime, and the `aa` bit clear because the answer
+    // is somebody else's.
+    let forwarded = served.alpha.reply(FORWARDED, RecordType::A).await;
+    assert_eq!(forwarded.header.rcode(), NOERROR);
+    assert_eq!(forwarded.addresses(), vec![FORWARDED_ANSWER]);
+    assert_eq!(forwarded.answer_ttls(), vec![UPSTREAM_TTL]);
+    assert!(
+        !forwarded.header.authoritative(),
+        "a forwarded answer is somebody else's"
+    );
+
+    // A name beneath it leaves too, which is the suffix half of the
+    // match. The stub holds nothing at that name, so what comes back
+    // is the stub's NXDOMAIN -- which is the point: the *answer* is
+    // the upstream's to give, and the assertion that matters is the
+    // datagram that left.
+    let beneath = served.alpha.reply(BENEATH_FORWARDED, RecordType::A).await;
+    assert_eq!(beneath.header.rcode(), NXDOMAIN);
+    assert!(
+        !beneath.header.authoritative(),
+        "a denial from the upstream is not this zone's to make authoritatively"
+    );
+
+    // A sibling in the same zone does not leave: the zone answers it,
+    // authoritatively, with its own SOA saying how long the denial is
+    // good for. This is phase 6's denial exactly as it was, which is
+    // what "no match changes nothing" means.
+    let sibling = served.alpha.reply(SIBLING, RecordType::A).await;
+    assert_eq!(sibling.header.rcode(), NXDOMAIN);
+    assert!(sibling.header.authoritative());
+    assert_eq!(sibling.header.counts(), (1, 0, 1, 0));
+    assert_eq!(sibling.authority_soa().mname.to_ascii(), "lan.");
+
+    // Nor does the name with the same first label under a different
+    // parent, which no row short of one per host can cover. The
+    // reference implementation answers it from the zone too
+    // (`dns-forward-override-matches-at-label-boundaries`), so this is
+    // the one part of the matching rule that does have a measurement
+    // behind it.
+    let beside = served.alpha.reply(BESIDE_FORWARDED, RecordType::A).await;
+    assert_eq!(beside.header.rcode(), NXDOMAIN);
+    assert!(beside.header.authoritative());
+    assert_eq!(beside.authority_soa().mname.to_ascii(), "lan.");
+
+    // Nor a name the zone holds, which is answered out of the store as
+    // it was before any of this.
+    let held = served.alpha.reply(NAME, RecordType::A).await;
+    assert_eq!(held.addresses(), vec![ALPHA_ADDRESS]);
+    assert!(held.header.authoritative());
+
+    // And a name outside every zone is still REFUSED, because this
+    // network forwards nothing in general. The exception is an
+    // exception and not a switch that turned recursion on.
+    let outside = served.alpha.reply(OUTSIDE, RecordType::A).await;
+    assert_eq!(outside.header.rcode(), REFUSED);
+
+    // The measurement: exactly the two names that were supposed to
+    // leave, and nothing else. An equality and not a `contains`,
+    // because what this test is for is the names that are absent.
+    assert_eq!(
+        upstream.asked(),
+        vec![FORWARDED.to_owned(), BENEATH_FORWARDED.to_owned()],
+        "the stub upstream was asked about something else"
+    );
+}
+
+#[tokio::test]
+async fn a_name_forwarded_in_one_network_is_not_forwarded_in_the_other() {
+    // The isolation half, and the one the plan calls the hole this
+    // phase could ship a leak through: two networks publishing the
+    // same suffix, with the exception configured in one of them only.
+    // A stub per network, so that "beta did not forward it" is read
+    // off beta's own stub rather than off beta's answer -- a catalog
+    // that had built alpha's forwarder into beta's would show up here
+    // as alpha's stub asked twice, and nowhere else.
+    let lab = Lab::new("forward-name-isolation").await;
+    let alpha_upstream = StubUpstream::answering(FORWARDED, ALPHA_UPSTREAM_ANSWER).await;
+    let beta_upstream = StubUpstream::answering(FORWARDED, BETA_UPSTREAM_ANSWER).await;
+
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+    lab.forward(ALPHA, FORWARDED, alpha_upstream.address())
+        .await;
+
+    // Beta is given the other stub as an ordinary upstream resolver,
+    // which is the harder arrangement: beta *can* forward, so a name
+    // it answered out of the zone cannot be mistaken for a name it had
+    // nowhere to send. It forwards what it is not authoritative for
+    // and this name is inside its own zone.
+    lab.resolver(BETA, beta_upstream.address()).await;
+
+    let served = lab.serve().await;
+
+    // Alpha sends it upstream.
+    let alpha = served.alpha.reply(FORWARDED, RecordType::A).await;
+    assert_eq!(alpha.addresses(), vec![ALPHA_UPSTREAM_ANSWER]);
+
+    // Beta denies it, out of its own zone, authoritatively.
+    let beta = served.beta.reply(FORWARDED, RecordType::A).await;
+    assert_eq!(beta.header.rcode(), NXDOMAIN);
+    assert!(beta.header.authoritative());
+    assert_eq!(beta.authority_soa().mname.to_ascii(), "lan.");
+
+    // Both ways round, and then asserted from the stubs: one name at
+    // alpha's, nothing at all at beta's. The second is the assertion
+    // this test exists for, and it is a measurement of a datagram that
+    // was not sent rather than a reading of a reply.
+    assert_eq!(alpha_upstream.asked(), vec![FORWARDED.to_owned()]);
+    beta_upstream.asked_nothing();
+}
+
+#[tokio::test]
+async fn a_name_that_merely_ends_in_a_forwarded_names_labels_is_not_forwarded() {
+    // The label boundary, which is the whole of the matching rule and
+    // is hickory's own routing rather than a comparison this crate
+    // makes: a query reaches the deepest entry its label walk finds,
+    // so `notchallenge.lan` never reaches an entry at `challenge.lan`.
+    // Measured on the reference implementation in the configuration
+    // where it consults an override at all
+    // (`dns-forward-override-matches-at-label-boundaries`).
+    let lab = Lab::new("forward-name-boundary").await;
+    let upstream = StubUpstream::answering("challenge.lan", FORWARDED_ANSWER).await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+    lab.forward(ALPHA, "challenge.lan", upstream.address())
+        .await;
+
+    let served = lab.serve().await;
+
+    let covered = served.alpha.reply("challenge.lan", RecordType::A).await;
+    assert_eq!(covered.addresses(), vec![FORWARDED_ANSWER]);
+
+    // The same characters, one label longer, and a different name.
+    let not_covered = served.alpha.reply("notchallenge.lan", RecordType::A).await;
+    assert_eq!(not_covered.header.rcode(), NXDOMAIN);
+    assert!(not_covered.header.authoritative());
+
+    assert_eq!(upstream.asked(), vec!["challenge.lan".to_owned()]);
+}
+
+#[tokio::test]
+async fn one_name_forwarded_to_two_resolvers_reaches_both_of_them() {
+    // Two rows for one name are two places to ask, not two exceptions:
+    // the catalog registers one entry per name built from every row of
+    // it, so what this notices is a loop over the rows, which would
+    // have left the name reaching only the resolver with the highest
+    // address and the other stub asked nothing at all.
+    //
+    // Both stubs seeing the query is the library's own concurrency --
+    // its resolver sends to two name servers at once by default -- so
+    // this asserts a behaviour of a dependency as well as one of ours.
+    // That is deliberate rather than overlooked: the assertion that
+    // distinguishes "both rows were used" from "the last row was used"
+    // is that *neither* list is empty, and a dependency that changed
+    // to asking them in sequence would fail here and say so rather
+    // than quietly weakening the test.
+    let lab = Lab::new("forward-name-two-resolvers").await;
+    let first = StubUpstream::answering(FORWARDED, FORWARDED_ANSWER).await;
+    let second = StubUpstream::answering(FORWARDED, FORWARDED_ANSWER).await;
+
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+    for address in [first.address(), second.address()] {
+        lab.forward(ALPHA, FORWARDED, address).await;
+    }
+
+    let served = lab.serve().await;
+
+    let reply = served.alpha.reply(FORWARDED, RecordType::A).await;
+    assert_eq!(reply.addresses(), vec![FORWARDED_ANSWER]);
+
+    for stub in [&first, &second] {
+        assert_eq!(
+            stub.asked(),
+            vec![FORWARDED.to_owned()],
+            "one of the two resolvers configured for {FORWARDED} was not reached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_apex_answers_an_ns_naming_a_host_the_zone_answers_an_address_for() {
+    // The two halves of the apex NS, and they are not the same kind of
+    // claim. The NS record *compares*: a declared authoritative zone
+    // on the reference implementation answers its apex with an NS
+    // built from the server's own name
+    // (`dns-authoritative-apex-ns-follows-the-auth-server-name`), and
+    // this is that record arrived at by derivation rather than by
+    // configuration. The address record **diverges, deliberately**:
+    // the reference publishes an apex NS naming a host inside its own
+    // zone and then answers NXDOMAIN for that host
+    // (`dns-authoritative-zone-does-not-answer-for-its-own-ns`), so
+    // its delegation is lame by construction, and answering for the
+    // host the query already reached is an improvement rather than a
+    // reproduction.
+    let lab = Lab::new("apex-ns").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let ns = listener.reply(SUFFIX, RecordType::NS).await;
+
+        assert_eq!(ns.header.rcode(), NOERROR);
+        assert!(ns.header.authoritative());
+        assert_eq!(ns.header.counts(), (1, 1, 0, 0));
+        assert_eq!(ns.answer_names(), vec!["lan."]);
+        assert_eq!(ns.answer_ttls(), vec![ZONE_TTL]);
+        match &ns.message.answers[0].data {
+            RData::NS(name) => assert_eq!(name.to_ascii(), "ns.lan."),
+            other => panic!("the apex answered {other:?} rather than an NS"),
+        }
+
+        // And the name it gives answers an address: the interface the
+        // query arrived on, which is the same address this network's
+        // clients are told is their resolver. Both networks, because
+        // both are served on that interface and the record is derived
+        // rather than configured -- there is no row either network
+        // could be missing.
+        let address = listener.reply("ns.lan", RecordType::A).await;
+        assert_eq!(address.header.rcode(), NOERROR);
+        assert!(address.header.authoritative());
+        assert_eq!(address.addresses(), vec![SERVER_ADDRESS]);
+        assert_eq!(address.answer_names(), vec!["ns.lan."]);
+
+        // A type that name does not hold is NODATA rather than a
+        // denial, because the name does exist.
+        let text = listener.reply("ns.lan", RecordType::TXT).await;
+        assert_eq!(text.header.rcode(), NOERROR);
+        assert_eq!(text.header.counts(), (1, 0, 1, 0));
+    }
+}
+
+#[tokio::test]
+async fn a_record_an_operator_wrote_at_the_name_servers_name_wins_over_the_derived_one() {
+    // The precedence every other name in the zone has, applied to the
+    // one name this handler derives an address for. An operator's
+    // record beats the derivation, because the alternative is a record
+    // an operator configured that no query is ever answered from --
+    // which is the silent drop this project's premises start from. The
+    // apex's own NS and SOA are not like this and cannot be: the store
+    // holds no NS and no SOA type, so there is nothing of an
+    // operator's at the apex to lose.
+    let lab = Lab::new("apex-ns-override").await;
+    lab.record(ALPHA, "ns.lan", ALPHA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    // Alpha answers what the operator wrote.
+    let configured = served.alpha.reply("ns.lan", RecordType::A).await;
+    assert_eq!(configured.addresses(), vec![ALPHA_ADDRESS]);
+
+    // Beta, which holds no such record, answers the derived address --
+    // so one test says both that the derivation is there and that it
+    // yields.
+    let derived = served.beta.reply("ns.lan", RecordType::A).await;
+    assert_eq!(derived.addresses(), vec![SERVER_ADDRESS]);
+
+    // The apex NS names the same host in both, because it is derived
+    // from the suffix and an operator cannot write one.
+    for listener in [&served.alpha, &served.beta] {
+        let ns = listener.reply(SUFFIX, RecordType::NS).await;
+        match &ns.message.answers[0].data {
+            RData::NS(name) => assert_eq!(name.to_ascii(), "ns.lan."),
+            other => panic!("the apex answered {other:?} rather than an NS"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reverse_zones_apex_answers_no_ns_where_a_forward_zones_does() {
+    // The reverse half of the apex NS, which is that there is none.
+    // A forward zone's NS is `ns.` in front of a suffix an operator
+    // configured; a reverse zone has no configured suffix and no row
+    // of any kind, so the only name an NS here could give would be
+    // borrowed from one of the network's forward zones -- a claim
+    // about which of them speaks for this address space that nobody
+    // has made. It is also what keeps the denials below carrying an
+    // empty authority section, which is the shape the reference
+    // implementation was measured emitting
+    // (`dns-reverse-from-a-lease-and-a-record`).
+    let lab = Lab::new("reverse-apex-ns").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        for rtype in [RecordType::NS, RecordType::SOA] {
+            let reply = listener.reply("0.0.10.in-addr.arpa", rtype).await;
+
+            assert_eq!(reply.header.rcode(), NOERROR);
+            assert_eq!(reply.header.counts(), (1, 0, 0, 0), "{rtype}");
+        }
+
+        // And a denial below it still carries nothing in its authority
+        // section, an NS there being the way this would have leaked
+        // into every reverse answer.
+        let denial = listener
+            .reply(&reverse(Ipv4Addr::new(10, 0, 0, 99)), RecordType::PTR)
+            .await;
+        assert_eq!(denial.header.rcode(), NXDOMAIN);
+        assert_eq!(denial.header.counts(), (1, 0, 0, 0));
+    }
 }

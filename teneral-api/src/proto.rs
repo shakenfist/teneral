@@ -146,6 +146,7 @@ pub fn resource_kind(kind: StoreEventKind) -> ResourceKind {
         StoreEventKind::StaticRecord => ResourceKind::StaticRecord,
         StoreEventKind::UpstreamResolver => ResourceKind::UpstreamResolver,
         StoreEventKind::DhcpOption => ResourceKind::DhcpOption,
+        StoreEventKind::ForwardName => ResourceKind::ForwardName,
     }
 }
 
@@ -169,6 +170,7 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
         ResourceKind::StaticRecord => Some(StoreEventKind::StaticRecord),
         ResourceKind::UpstreamResolver => Some(StoreEventKind::UpstreamResolver),
         ResourceKind::DhcpOption => Some(StoreEventKind::DhcpOption),
+        ResourceKind::ForwardName => Some(StoreEventKind::ForwardName),
         ResourceKind::Unspecified => None,
     }
 }

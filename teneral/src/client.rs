@@ -735,6 +735,7 @@ fn kind_from(kind: KindArg) -> ResourceKind {
         KindArg::StaticRecord => ResourceKind::StaticRecord,
         KindArg::UpstreamResolver => ResourceKind::UpstreamResolver,
         KindArg::DhcpOption => ResourceKind::DhcpOption,
+        KindArg::ForwardName => ResourceKind::ForwardName,
     }
 }
 

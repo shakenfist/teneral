@@ -91,6 +91,29 @@ pub enum Error {
         /// What the library said.
         detail: String,
     },
+
+    /// A forwarder could not be built for one name an operator
+    /// excepted from its own zone.
+    ///
+    /// The same case as [`Error::Forwarder`] one name further in, and
+    /// a variant of its own because the name is the thing to report:
+    /// a network may have several of these and they are configured
+    /// one at a time, so a message naming only the network would not
+    /// say which row to look at. Failing the whole catalog rather than
+    /// leaving the name out is deliberate -- a name an operator asked
+    /// to be sent upstream that was quietly answered from the zone
+    /// instead is the silent wrong answer this exception exists to
+    /// prevent.
+    ForwardedName {
+        /// The network the exception was configured in.
+        network: String,
+        /// The name it covers.
+        name: String,
+        /// How many resolvers were configured for it.
+        resolvers: usize,
+        /// What the library said.
+        detail: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -122,6 +145,16 @@ impl fmt::Display for Error {
                 "the {resolvers} upstream resolver(s) configured on the network {network:?} \
                  cannot be forwarded to, because {detail}"
             ),
+            Error::ForwardedName {
+                network,
+                name,
+                resolvers,
+                detail,
+            } => write!(
+                f,
+                "the {resolvers} resolver(s) configured for the name {name:?} in the network \
+                 {network:?} cannot be forwarded to, because {detail}"
+            ),
         }
     }
 }
@@ -136,7 +169,8 @@ impl std::error::Error for Error {
             Error::Suffix { .. }
             | Error::Prefix { .. }
             | Error::Record { .. }
-            | Error::Forwarder { .. } => None,
+            | Error::Forwarder { .. }
+            | Error::ForwardedName { .. } => None,
         }
     }
 }

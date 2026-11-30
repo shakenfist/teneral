@@ -90,8 +90,8 @@ use crate::history::{self, Digest, History, Retention, Snapshot};
 use crate::identity::{self, Epoch, StoreIdentity};
 use crate::lease;
 use crate::model::{
-    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, Lease, NameAnswer,
-    Network, RecordData, StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, ForwardName, Lease,
+    NameAnswer, Network, RecordData, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::ops::{self, Reading, Writing};
 use crate::selector::{ClientIdentity, Selector};
@@ -1371,6 +1371,56 @@ impl BindingStore for SqliteStore {
         .await
     }
 
+    async fn create_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Cursor> {
+        let network = network.to_owned();
+        let name = name.to_owned();
+
+        let actor = actor.clone();
+        let clock = Arc::clone(&self.clock);
+        let guard = Arc::clone(&self.guard);
+        let retention = self.retention;
+
+        self.write("forward a name", move |database| {
+            let (connection, writing) =
+                SqliteStore::writing(database, &actor, &clock, &guard, &retention);
+
+            ops::create_forward_name(connection, &writing, &network, &name, address)
+        })
+        .await
+    }
+
+    async fn delete_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+        expected: &Cursor,
+    ) -> Result<Cursor> {
+        let network = network.to_owned();
+        let name = name.to_owned();
+        let expected = expected.clone();
+
+        let actor = actor.clone();
+        let clock = Arc::clone(&self.clock);
+        let guard = Arc::clone(&self.guard);
+        let retention = self.retention;
+
+        self.write("stop forwarding a name", move |database| {
+            let (connection, writing) =
+                SqliteStore::writing(database, &actor, &clock, &guard, &retention);
+
+            ops::delete_forward_name(connection, &writing, &network, &name, address, &expected)
+        })
+        .await
+    }
+
     async fn mint_epoch(&self, actor: &Actor) -> Result<Cursor> {
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -2056,6 +2106,17 @@ impl ReadHandle for SnapshotView {
 
         self.query("list a network's DHCP options", move |connection| {
             ops::dhcp_options(connection, &reading(&epoch, &network, &guard))
+        })
+        .await
+    }
+
+    async fn forward_names(&self, network: &str) -> Result<Vec<ForwardName>> {
+        let epoch = self.epoch();
+        let guard = self.guard();
+        let network = network.to_owned();
+
+        self.query("list a network's forwarded names", move |connection| {
+            ops::forward_names(connection, &reading(&epoch, &network, &guard))
         })
         .await
     }

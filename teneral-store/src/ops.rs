@@ -65,8 +65,8 @@ use crate::identity::Epoch;
 use crate::lease;
 use crate::model::{
     AddressRange, Attachment, Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionShape,
-    DhcpOptionValue, Explanation, NameAnswer, NameOrigin, Network, RecordData, RecordType,
-    StaticRecord, UpstreamResolver, Zone,
+    DhcpOptionValue, Explanation, ForwardName, NameAnswer, NameOrigin, Network, RecordData,
+    RecordType, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -88,6 +88,9 @@ pub(crate) const STATIC_RECORD: &str = "static record";
 pub(crate) const UPSTREAM_RESOLVER: &str = "upstream resolver";
 /// What it calls a value an operator configured for a DHCP option.
 pub(crate) const DHCP_OPTION: &str = "DHCP option";
+/// What it calls a name a network sends to a resolver of its own
+/// instead of answering.
+pub(crate) const FORWARD_NAME: &str = "forwarded name";
 
 /// The identity an event reports a binding by: its selector, which is
 /// the whole of what makes it unique inside its network.
@@ -227,6 +230,20 @@ pub(crate) fn resolver_id(address: Ipv4Addr) -> String {
 /// value and not a sentence.
 pub(crate) fn dhcp_option_id(code: DhcpOptionCode) -> String {
     code.number().to_string()
+}
+
+/// A forwarded name's identity as an event and an error report it:
+/// the name and the resolver it goes to, the network being named
+/// separately by both.
+///
+/// Both halves, because both are in the key: one name sent to two
+/// resolvers is two rows, and an identity naming only the name would
+/// make a consumer applying the second of them overwrite the first.
+/// The separator is the one a static record's identity uses, and it
+/// is safe here for the same reason -- a canonical DNS name cannot
+/// hold it, and an address cannot either.
+pub(crate) fn forward_name_id(name: &str, address: Ipv4Addr) -> String {
+    format!("{name}{RECORD_SEPARATOR}{address}")
 }
 
 /// The longest a DNS name may be, in the octets it occupies on the
@@ -2511,6 +2528,97 @@ pub(crate) fn dhcp_option(
     }
 }
 
+/// Every name one network forwards, by name and then by address.
+///
+/// An empty list is the configuration where every name inside the
+/// network's zones is answered out of the zone, which is the default
+/// and needs no flag: the absence of these rows *is* the absence of
+/// the exception.
+///
+/// The order is the key's and costs nothing to ask for. It is not a
+/// precedence: which row covers a query is decided by how long the
+/// matching name is, so a caller reading this list in order and
+/// stopping at the first hit would have matched a shallower row than
+/// the operator configured. The front-end that routes by it says so
+/// where it does the matching.
+pub(crate) fn forward_names(conn: &Connection, reading: &Reading<'_>) -> Result<Vec<ForwardName>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT name, address, network, cursor_seq, written_by FROM forward_name
+             WHERE network = ?1 ORDER BY name, address",
+        )
+        .map_err(storage("preparing a read of a network's forwarded names"))?;
+
+    let rows = statement
+        .query_map(params![reading.network], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(storage("reading a network's forwarded names"))?;
+
+    let mut forwarded = Vec::new();
+    for row in rows {
+        let (name, address, network, cursor_seq, written_by) =
+            row.map_err(storage("reading a forwarded name"))?;
+        let address = address_from_row(address)?;
+        reading.guard(&network, FORWARD_NAME, || forward_name_id(&name, address))?;
+        forwarded.push(ForwardName {
+            network,
+            name,
+            address,
+            cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+            written_by,
+        });
+    }
+
+    Ok(forwarded)
+}
+
+/// One forwarded name of one network, or nothing.
+///
+/// Both halves of the identity are parameters because both are in the
+/// key. It is not on the store's trait: what a front-end asks of this
+/// table is the whole collection, and what this serves is the
+/// compare-and-set inside a removal.
+pub(crate) fn forward_name(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    name: &str,
+    address: Ipv4Addr,
+) -> Result<Option<ForwardName>> {
+    let name = canonical_record_name("forwarded name", name)?;
+
+    let found: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT network, cursor_seq, written_by FROM forward_name
+             WHERE network = ?1 AND name = ?2 AND address = ?3",
+            params![reading.network, name, u32::from(address)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage("reading a forwarded name"))?;
+
+    match found {
+        Some((network, cursor_seq, written_by)) => {
+            reading.guard(&network, FORWARD_NAME, || forward_name_id(&name, address))?;
+
+            Ok(Some(ForwardName {
+                network,
+                name,
+                address,
+                cursor: Cursor::from_row(reading.epoch, cursor_seq)?,
+                written_by,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The event log.
 //
@@ -2814,6 +2922,41 @@ fn event_dhcp_option_written(
             ],
         )
         .map_err(storage("recording a DHCP option"))?;
+
+    history::appended(transaction, writing.retention, now)
+}
+
+/// Append the event for a name a network now forwards.
+///
+/// The address goes into the state as the integer the row holds,
+/// exactly as a resolver's does, because the state is the post-state
+/// of the row and rendering an address for something to read belongs
+/// to whatever is doing the reading.
+fn event_forward_name_written(
+    transaction: &Transaction<'_>,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    address: Ipv4Addr,
+    now: i64,
+) -> Result<i64> {
+    transaction
+        .execute(
+            "INSERT INTO event_log (network, kind, resource_id, state, recorded_at, actor)
+             VALUES (?1, ?2, ?3,
+                     json_object('network', ?1, 'name', ?4, 'address', ?5,
+                                 'written_by', ?7), ?6, ?7)",
+            params![
+                network,
+                EventKind::ForwardName.as_str(),
+                forward_name_id(name, address),
+                name,
+                u32::from(address),
+                now,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(storage("recording a forwarded name"))?;
 
     history::appended(transaction, writing.retention, now)
 }
@@ -3984,6 +4127,63 @@ fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) ->
     Ok(())
 }
 
+/// Refuse a forwarded name that is not an exception inside one of its
+/// network's zones.
+///
+/// Two refusals, and they are the two halves of what "an exception
+/// carved out of a zone's authority" means.
+///
+/// A name inside no zone of this network is refused because the
+/// question it asks is a different one. This table beats a zone's
+/// authority over a name; which resolver a name the network was never
+/// authoritative for goes to is `upstream_resolver`'s question, which
+/// it answers for the network as a whole and is not being extended to
+/// answer per name. The reference implementation was measured
+/// accepting such a row and sending that name to the resolver the row
+/// names, so this is a narrowing with a reason and not a row that
+/// would have done nothing.
+///
+/// A name that *is* a zone's suffix is refused because it is not an
+/// exception at all: it covers the zone entire, and every record an
+/// operator configured inside that zone would stop being answered
+/// with nothing saying so -- the silent drop this store refuses at
+/// every other opportunity. An operator who wants a whole suffix sent
+/// upstream wants it not to be a zone.
+fn require_forwardable_name(
+    transaction: &Transaction<'_>,
+    network: &str,
+    name: &str,
+) -> Result<()> {
+    let found: Option<String> = transaction
+        .query_row(ZONE_FOR_NAME, params![network, name], |row| row.get(0))
+        .optional()
+        .map_err(storage("looking for the zone a forwarded name belongs to"))?;
+
+    let Some(suffix) = found else {
+        return Err(Error::Invalid {
+            what: FORWARD_NAME,
+            detail: format!(
+                "the name {name} falls inside none of the network {network}'s zones, and this is \
+                 how a name is excepted from a zone's own authority rather than how a resolver is \
+                 chosen for a name the network never answered for; configure the zone first"
+            ),
+        });
+    };
+
+    if suffix == name {
+        return Err(Error::Invalid {
+            what: FORWARD_NAME,
+            detail: format!(
+                "the name {name} is the whole of the network {network}'s zone {suffix}, so \
+                 forwarding it would leave every record configured in that zone unanswered; a \
+                 suffix that should go upstream entire should not be a zone"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 /// Give a network a zone.
 pub(crate) fn create_zone(
     conn: &mut Connection,
@@ -4615,6 +4815,148 @@ pub(crate) fn delete_dhcp_option(
     transaction
         .commit()
         .map_err(storage("committing the removal of a DHCP option"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Send one name inside a network's zones to a resolver instead of
+/// answering it.
+///
+/// The create is a compare-and-set against this name not already
+/// being sent to this resolver: the same pair twice is refused rather
+/// than written twice, as a resolver listed twice is. The same name
+/// with a *different* address is a second row and not a conflict,
+/// because that is two resolvers for one name, which is what the key
+/// says.
+///
+/// There is no update, for the reason a static record and a resolver
+/// have none: the whole of this resource is its identity, so a row
+/// whose name or address moved is a different row. Removing the last
+/// row of a name is how that name goes back to being answered out of
+/// its zone, and that is not a special case of anything -- the
+/// absence of these rows is the configuration that forwards nothing.
+pub(crate) fn create_forward_name(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    address: Ipv4Addr,
+) -> Result<Cursor> {
+    // A record's grammar rather than a host name's, because
+    // `_acme-challenge.<zone>` is the shape this table exists for. The
+    // canonical form is what goes in the column, so the spelling an
+    // operator typed cannot become a second row.
+    let name = canonical_record_name(FORWARD_NAME, name)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to forward a name"))?;
+
+    require_network(&transaction, network)?;
+    require_forwardable_name(&transaction, network, &name)?;
+
+    let sequence = event_forward_name_written(&transaction, writing, network, &name, address, now)?;
+
+    transaction
+        .execute(
+            "INSERT INTO forward_name (network, name, address, cursor_seq, written_by)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                network,
+                name,
+                u32::from(address),
+                sequence,
+                writing.actor.as_recorded()
+            ],
+        )
+        .map_err(|error| {
+            if is_constraint(&error) {
+                Error::Conflict {
+                    kind: FORWARD_NAME,
+                    id: forward_name_id(&name, address),
+                    held_by: format!("the network {network} already sends {name} to {address}"),
+                }
+            } else {
+                Error::storage("forwarding a name", error)
+            }
+        })?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing a forwarded name"))?;
+
+    Ok(Cursor::new(
+        writing.epoch.clone(),
+        sequence_as_position(sequence)?,
+    ))
+}
+
+/// Stop sending one name to one resolver, where the row is still
+/// where the caller read it.
+///
+/// Removing the last row of a name gives the name back to the zone,
+/// which answers it authoritatively again from the next query -- with
+/// nothing swept and no catalog rebuilt by this call. Which handler a
+/// name reaches is routing, and the front-end reads that when it
+/// builds a catalog, so a name given back to its zone is answered out
+/// of the zone once the interface serving it is next built. The same
+/// bound the zone list and the resolver list already have, and the
+/// front-end says so where it reads them.
+pub(crate) fn delete_forward_name(
+    conn: &mut Connection,
+    writing: &Writing<'_>,
+    network: &str,
+    name: &str,
+    address: Ipv4Addr,
+    expected: &Cursor,
+) -> Result<Cursor> {
+    let name = canonical_record_name(FORWARD_NAME, name)?;
+
+    let now = writing.clock.unix_seconds();
+    let transaction = conn
+        .transaction()
+        .map_err(storage("starting a transaction to stop forwarding a name"))?;
+
+    let current = forward_name(&transaction, &writing.reading(network), &name, address)?
+        .ok_or_else(|| Error::NotFound {
+            kind: FORWARD_NAME,
+            id: format!(
+                "{} in the network {network}",
+                forward_name_id(&name, address)
+            ),
+        })?;
+    if &current.cursor != expected {
+        return Err(Error::changed(
+            FORWARD_NAME,
+            forward_name_id(&name, address),
+            expected,
+            &current.cursor,
+        ));
+    }
+
+    let sequence = event_deleted(
+        &transaction,
+        writing,
+        network,
+        EventKind::ForwardName,
+        &forward_name_id(&name, address),
+        now,
+    )?;
+
+    transaction
+        .execute(
+            "DELETE FROM forward_name WHERE network = ?1 AND name = ?2 AND address = ?3",
+            params![network, name, u32::from(address)],
+        )
+        .map_err(storage("removing a forwarded name"))?;
+
+    transaction
+        .commit()
+        .map_err(storage("committing the removal of a forwarded name"))?;
 
     Ok(Cursor::new(
         writing.epoch.clone(),

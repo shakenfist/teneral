@@ -124,14 +124,19 @@ async fn ask(configuration: &Configuration, query: &[u8]) -> Result<Answered, St
     // network may be served on more than one interface.
     let prefix = Prefix::new(configuration.server_address, configuration.prefix_length)
         .map_err(|why| format!("the case's server address and prefix are not usable: {why}"))?;
-    let catalog = catalog_for(&bindings, &configuration.name, prefix)
-        .await
-        .map_err(|why| {
-            format!(
-                "cannot build a catalog for the network {}: {why}",
-                configuration.name
-            )
-        })?;
+    let catalog = catalog_for(
+        &bindings,
+        &configuration.name,
+        configuration.server_address,
+        prefix,
+    )
+    .await
+    .map_err(|why| {
+        format!(
+            "cannot build a catalog for the network {}: {why}",
+            configuration.name
+        )
+    })?;
 
     let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await

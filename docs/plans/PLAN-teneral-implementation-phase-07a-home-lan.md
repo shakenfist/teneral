@@ -582,7 +582,23 @@ requirement no row can express.
 The precedence is: the longest matching `forward_name` row wins;
 if none matches, the zone answers authoritatively. A row whose
 name is not inside any of the network's zones is refused on the
-write path. The original reason given for that refusal -- that
+write path.
+
+**7a-e found a second name that has to be refused for the same
+reason the first does, and this decision did not have one.** A row
+whose name *is* one of the network's zone suffixes passes the test
+above -- a zone's apex is inside the zone -- and covers the zone
+entire, which is not an exception to a zone's authority but the
+removal of it: every record an operator configured in that zone
+would stop being answered, with nothing saying so. That is the
+silent drop this plan is arranged against, so it is refused on the
+write path too, naming the zone, because the remedy is to stop
+publishing the zone rather than to spell the row differently. It is
+also what keeps the front-end's routing honest: with both refusals
+in place a forwarded name is strictly deeper than the suffix of the
+zone it sits in, so it cannot collide with a zone's own catalog
+entry and the longest-match rule needs no tie-break. The original
+reason given for that refusal -- that
 such a row changes nothing, because the network's upstream
 resolvers already forward a name it was never authoritative for --
 is **false against the reference**, which accepts such a row and
@@ -694,7 +710,7 @@ None of these may run in parallel in one worktree: two
 | 7a-b | high | opus | none | The store's DHCPv4 option table. A new migration `0013_dhcp_options.sql` beside `0010_zones.sql`, taking the schema to 13: `dhcp_option (network TEXT NOT NULL REFERENCES network(name) ON DELETE RESTRICT, code INTEGER NOT NULL, value TEXT NOT NULL, cursor_seq INTEGER NOT NULL, written_by TEXT NOT NULL, PRIMARY KEY (network, code))` `STRICT`, with `CHECK (code IN (3, 4, 6, 42, 44, 119, 121))` mirroring the `selector_kind` constraint in `0003_bindings.sql` and `static_record`'s `type` constraint in `0010_zones.sql:165` -- read both, and carry a comment saying the same thing theirs do about why the list is duplicated in the code. No index beside the primary key: the only question asked is "every option this network sets", which the key's leading column answers in the order the key holds. **Write-path validation per decision 4**, in `teneral-store/src/ops.rs` beside `canonical_dns_name` at `:325`, which is the pattern: parse the value by code, refuse what the encoder could not write, and store the one canonical rendering so a value cannot become two rows. Codes 3, 4, 6, 42 and 44 are lists of IPv4 addresses, at least one, canonically rendered dotted-quad and comma-separated; 119 is a list of domain names, each label letters, digits and hyphens per RFC 1123, refused if a label exceeds 63 octets or the name 255; 121 is a list of `<prefix-length>,<destination>,<router>` triples with the prefix length 0 to 32 and the destination's host bits zero. **Also refuse per decision 5** any value whose encoded length would exceed 255 octets; the encoder lands in 7a-c, so compute the length here from the canonical form and leave a test asserting the two agree once both exist. Trait methods on the store: a write, a remove and a per-network read, network-scoped and cursor-returning -- `scripts/check-store-trait.sh` enforces both and will fail the commit otherwise, so read it first. Behaviour tests in `teneral-store/src/behaviour.rs` including **two networks setting the same code to different values and each reading back its own**, which is the two-network isolation test the master plan requires of anything touching the store. Commit subject: "Hold a network's DHCP option values." |
 | 7a-c | high | opus | none | Encode and serve the options. `teneral-dhcp/src/wire/answer.rs`: read `encode` at `:572` and `ServerFacts` at `:160` first, including the doc comment at `:183` saying the address "is also the server identifier, the router and the nameserver", which is the sentence this step makes conditional. Add encoders for codes 4, 42 and 44 (RFC 2132 sections 3.6, 8.3 and 8.5 -- a list of addresses, four octets each, length a multiple of four), 119 (RFC 3397 section 2, with the compression question answered by 7a-a measurement (iii) rather than chosen) and 121 (RFC 3442 section 2: one prefix-length octet, then only the significant octets of the destination, then four octets of router; a prefix length of 0 contributes no destination octets, which is the LAN's default route and the case most likely to be got wrong). Mirror the existing `push_address`/`push_text` helpers and their round-trip tests. Configured values override the derived option 3 and 6 per decision 2; everything else stays derived, and options 1, 28 and the timers are not configurable. **The derived options' order is measured and is not yours to choose** -- phase 5 put option 15 tenth for this reason and `docs/dhcpv4.md:152` records why. **The order of the five configured codes that have no derived value is yours to choose, and this row claimed the opposite until 7a-c corrected it.** What 7a-a measured is that the reference's order for a configured option is the reverse of the order it appeared on its own command line (`dhcp-configured-option-order`), and that configuring 3 and 6 moves option 15 from tenth to eighth (`dhcp-configured-router-and-resolver-position`) -- an artefact of how a configuration file was written rather than a protocol fact, and nothing teneral could read off, its values arriving keyed `(network, code)` with no configuration order to reverse. So choose a deterministic order, document it where the encoder is, and have the rig assert the divergence for a configured answer rather than comparing it or deleting the case. `encode` stays infallible: the store refused anything unwritable. `LARGEST_OPTIONS_BYTES` is **not** grown to cover seven options at their maximum -- see decision 5's third behaviour and the risk below -- so the reservation becomes a per-answer computation and the test asserts it against the answer it builds. Differential cases in `teneral/tests/differential/`, citing the `docs/provenance.md` rows 7a-a wrote, for each new option alone and for the LAN's full set together. Commit subject: "Serve the options a LAN's own routers need." |
 | 7a-d | high | opus | none | CNAME and TXT records, and the name shape they need. Three places in one commit, which is what `docs/dns.md`'s limits table says adding a record type costs: the store's constraint, its record type, and the front-end's answer. (1) A migration `0014_record_types.sql` widening `static_record`'s `CHECK (type IN ('a'))` to `('a', 'cname', 'txt')` -- SQLite cannot alter a CHECK, so this is the table rebuild the migration writes out explicitly, forward-only like every other migration here. (2) The canonical rdata for each: a CNAME's is a canonical domain name, a TXT's is its character-strings, each at most 255 octets per RFC 1035 section 3.3, canonically rendered so equality stays sound -- the `rdata` column is a primary-key component and `0010_zones.sql`'s comment above it explains what that demands. (3) **Decision 8's split of the name validator**: `canonical_dns_name` at `teneral-store/src/ops.rs:325` becomes two functions, one for a record name allowing an underscore in any label (RFC 2181 section 11), one for a hostname that does not (RFC 1123 section 2.1), with every existing caller re-pointed deliberately -- the client-supplied option 12 name and a binding's hostname keep the strict rule and their refusal tests must pass unchanged. (4) **Decision 7's collision rule** on the write path, both directions, with the projection case asserted on the read path instead. (5) `teneral-dns`: answer CNAME and TXT, and chase a CNAME per decision 6 as 7a-a measured it -- within the network's own zones, bounded at eight hops, stopping at a target that is not ours. (6) `teneral/src/cli.rs:583` documents the record type as "`a`, which is the only one a zone publishes"; that sentence and the surrounding help text change here. Two-network tests throughout: the same alias in two networks pointing at different targets, each answered from its own. Differential cases citing 7a-a's rows (vi), (vii) and (x). Commit subject: "Answer the types a real zone holds." |
-| 7a-e | high | opus | none | The forward override and the apex NS. (1) A migration `0015_forward_names.sql`: `forward_name (network, name, address)` per decisions 9 and 10, with `cursor_seq` and `written_by`, the network leading the key, the name canonical per 7a-d's record-name validator, the address carrying the two CHECK constraints every address column in this schema carries, and no port column -- `0010_zones.sql`'s comment on `upstream_resolver`'s missing port explains the precedent. Refuse on the write path a name not inside any of the network's zones. (2) `teneral-dns`: the longest matching row wins and sends the query to that row's addresses; no match leaves phase 6's authoritative denial exactly as it is. **This is the one change in this phase that lets a name inside our own zone leave the box, so it is the one to test hardest**: a stub upstream that records what it was asked, per phase 6's pattern, binding a distinct loopback address on port 53 because an upstream is keyed `(network, address)` with no port column; assertions that the configured name and a name beneath it leave, that a sibling does not, and that **a name configured in one network does not leave in the other** -- two networks, same zone suffix, override in one only. Read phase 6's `teneral-dns/src/upstream.rs` and its tests before starting, since the per-network forwarder and its unshared cache are the structure this hangs off. (3) The apex NS per decision 11: `ns.<suffix>` at the apex, with an A record for that name at the arrival interface's address, derived like the SOA. `teneral-dns/src/reverse.rs:118` and `:328` already match `SOA | NS` at the origin and are where the reverse zone's half goes. Replace the rig's divergence assertion for the apex NS with a comparison, and update the row in `docs/dns.md`'s limits table rather than deleting it. Commit subject: "Forward one name, and name the zone's server." |
+| 7a-e | high | opus | none | The forward override and the apex NS. (1) A migration `0015_forward_names.sql`: `forward_name (network, name, address)` per decisions 9 and 10, with `cursor_seq` and `written_by`, the network leading the key, the name canonical per 7a-d's record-name validator, the address carrying the two CHECK constraints every address column in this schema carries, and no port column -- `0010_zones.sql`'s comment on `upstream_resolver`'s missing port explains the precedent. Refuse on the write path a name not inside any of the network's zones. (2) `teneral-dns`: the longest matching row wins and sends the query to that row's addresses; no match leaves phase 6's authoritative denial exactly as it is. **This is the one change in this phase that lets a name inside our own zone leave the box, so it is the one to test hardest**: a stub upstream that records what it was asked, per phase 6's pattern, binding a distinct loopback address on port 53 because an upstream is keyed `(network, address)` with no port column; assertions that the configured name and a name beneath it leave, that a sibling does not, and that **a name configured in one network does not leave in the other** -- two networks, same zone suffix, override in one only. Read phase 6's `teneral-dns/src/upstream.rs` and its tests before starting, since the per-network forwarder and its unshared cache are the structure this hangs off. (3) The apex NS per decision 11: `ns.<suffix>` at the apex, with an A record for that name at the arrival interface's address, derived like the SOA. `teneral-dns/src/reverse.rs:118` and `:328` already match `SOA | NS` at the origin and are where the reverse zone's half goes. Replace the rig's divergence assertion for the apex NS with a comparison. **The rest of this instruction contradicted 7a-i's row and is corrected here.** It said to update the apex-NS row in `docs/dns.md`'s limits table rather than deleting it, where 7a-i's row and definition of done item 26 both say the row goes; the row goes. Its content -- "a zone's apex holds its SOA and nothing else, so an NS query at the apex is NODATA" -- is simply false once the record is derived, and the limits table is a list of what this front-end does *not* do, so an apex NS that now works is not an entry in it. The divergence worth keeping is the opposite one, where teneral does *more* than the reference by answering an address for the name the NS gives, and that is not a limit either: it lives in the rig as a declared divergence and in `docs/dns.md`'s prose about the apex, both of which 7a-i's row already covers. 7a-e therefore leaves `docs/dns.md` entirely to 7a-i, as 7a-d did. Commit subject: "Forward one name, and name the zone's server." |
 | 7a-f | medium | sonnet | none | Notice a dead DNS socket, per decision 12. `docs/dns.md`'s limits table row "Noticing that a DNS socket has died" states the problem and the shape of the fix: the library reports a dead socket only to whoever awaits the server, so this needs a task and a cancellation handle per served network. Read `teneral/src/dns.rs` for how the servers are started and `teneral/src/dhcp.rs` for what the DHCPv4 side does when its socket fails, which is the behaviour to match -- fatal, with an error naming the interface and the network. The daemon's shutdown path must still be graceful for the ordinary case; what changes is that an unexpected server exit becomes an error rather than a value nobody reads until the daemon stops. Delete the limits-table row and the sentence in `docs/dns.md` that offers the authoritative-answer counter as the field signal for this, since it stops being the only signal. Commit subject: "Stop when the DNS server stops." |
 | 7a-g | high | opus | none | The control API and the debugging client. Operations over the two new resources -- `dhcp_option` from 7a-b and `forward_name` from 7a-e -- following exactly the shape phase 6 used for zones, records and upstreams: read `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md` together, because `scripts/check-api-docs.sh` asserts every operation is documented and every documented operation exists, and it will fail the commit for either half. The widened record types from 7a-d change the existing record operations' validation rather than adding operations. Capabilities unchanged: these are per-network resources, so `read`/`write`/`watch` over the token's scope, with a refusal test per operation for a token scoped to another network -- the pattern phase 4 established and the only thing that makes the scope real. Widen `teneral/src/client.rs` and `teneral/src/cli.rs` to reach every new operation; the existing test that names every operation in the schema rather than counting subcommands is what proves it, so that test is the one to extend. Watch events for both new resources, with the event kinds following the existing naming. Commit subject: "Reach the new resources over the API." |
 | 7a-h | high | opus | none | The lab, serving a replica. Deploy `playbooks/linux-bridge-lab-debian-13.yml` again, record the deployment identifier with its kernel and package versions, and run **teneral** on it configured as a replica of `192.168.1.0/24`: option 3 at a router that is not the server, option 6 at a resolver that is not the server, options 4, 42 and 44 at that resolver, option 119 with two search domains, option 121 with a default route; a zone with A records, at least three CNAMEs including one pointing outside the zone, a TXT record, an `_acme-challenge` forward override pointing at a stub upstream, reverse answers, and **at least 64 reservations**, which is the LAN's real count and the difference between a population and an example. Configure all of it with the debugging client and nothing else, as phase 6's lab was, and keep the second network configured differently throughout so every result is also an isolation result. Measure: a client receiving the full option set and a capture proving the bytes; `dig` showing the CNAME chase, the TXT, the apex NS and an authoritative denial for a sibling of the forwarded name; the stub upstream's record of exactly which names reached it; and the store read per query for a chased CNAME against phase 6's figures of 5025 and 2113 queries a second, which is the number decision 6's cost should be argued from. Then **kill the DNS server's socket from outside and confirm the daemon stops**, which is 7a-f's only end-to-end proof. Tear the lab down and say so. Where the replica cannot be made faithful, say which part and why rather than narrowing the claim quietly. Commit subject: "Serve a replica of the LAN in the lab." |
@@ -949,7 +965,15 @@ rather than ticking it.
     a name outside the network's zones is refused on the write
     path; and a name forwarded in one network is **not**
     forwarded in the other, with the stub recording nothing for
-    it.
+    it. **Two things are added to this item where it was
+    written.** A row whose name *is* a zone's suffix is refused
+    too, for the reason decision 10 now gives, and the refusal
+    names the zone. And the name with the same first label under a
+    different parent -- `_acme-challenge.<host>.<zone>` against a
+    row at `_acme-challenge.<zone>` -- is asserted as *not*
+    forwarded, because that is the case decision 10 was first
+    written claiming a row would cover and the one a reader of the
+    configuration assumes.
 21. A query for the zone's apex NS answers `ns.<suffix>`
     authoritatively and an A query for that name answers the
     arrival interface's address. The rig's apex-NS case compares
@@ -1395,3 +1419,132 @@ across fourteen suites, against 536 at the end of 7a-c; `make lint` and
 `AGENTS.md`'s note on the split validator are 7a-i's, where the step
 table puts them, so the limits table still says an address record is
 the only type a query can be answered for.
+
+**2026-11-30, AEDT. Step 7a-e: one name leaves the zone, and the zone
+names its server.** Migration `0015_forward_names.sql` takes the schema
+to 15 with one `STRICT` table keyed `(network, name, address)`, the two
+address CHECKs every address column here carries, no port column and no
+index beside the key -- the whole of `0010_zones.sql`'s reasoning above
+`upstream_resolver`, applied one name further in. The address is in the
+key rather than beside it because one name sent to two resolvers is two
+places to ask and not two exceptions, which is also what the catalog
+has to be careful about: it groups the rows by name and builds one
+forwarder from all of a name's rows, where a loop over the rows would
+have left the name reaching only the resolver with the highest address.
+
+**The write path refuses two names, and the second is a refusal this
+plan did not ask for.** A name inside none of the network's zones is
+refused on decision 10's narrowed reason. A name that *is* one of the
+zones is refused too: it passes the first test, since an apex is inside
+its zone, and it would cover the zone entire -- every record an
+operator configured in it unanswerable, with nothing saying so.
+Decision 10 now carries both, and the second has a structural payoff
+worth having: with it in place a forwarded name is strictly deeper than
+the suffix of the zone it sits in, so it cannot collide with a zone's
+catalog entry.
+
+**The longest match is hickory's own routing and not a matcher.** A
+forwarder is registered at each forwarded name, and `Catalog::find`
+walks labels off a query name until it finds an entry -- so the deepest
+configured name covering a query is the entry it reaches first, a
+sibling never reaches one, and `_acme-challenge.<host>.<zone>` never
+reaches a row at `_acme-challenge.<zone>` because a label walk from
+that query does not pass through it. That is the same mechanism a zone
+inside a zone already uses. No match reaches no forwarder at all, so
+phase 6's authoritative denial is not merely unchanged, it is
+untouched: there is no code on that path.
+
+**What the tests assert, and why they are the whole of the evidence.**
+Decision 9 records that the reference cannot do this in the
+configuration teneral is in, so there is no comparing case for it and
+the corpus has none; `upstream.rs`'s own documentation says so where a
+reader will look for it, and the one part that *is* measured -- the
+label boundary -- cites its row. Five tests in `teneral-dns`, each
+asserting from the stub's record of what it was asked rather than from
+an absent answer:
+`a_forwarded_name_and_every_name_beneath_it_leave_the_box_and_nothing_else_does`
+(the configured name and a name beneath it leave; a sibling, the
+same-first-label name under a different parent, and a name the zone
+holds do not; a name outside every zone is still REFUSED, because this
+network has no upstream resolvers at all and the exception rides on
+nothing; and the stub's list is asserted by *equality* with the two
+names, so a third name leaving fails it);
+`a_name_forwarded_in_one_network_is_not_forwarded_in_the_other` (two
+networks publishing one suffix, the row in one only, a stub each --
+beta is given the other stub as an ordinary upstream resolver so that
+its denial cannot be mistaken for having nowhere to send, and
+`asked_nothing()` on beta's stub is the assertion the whole phase's
+isolation risk comes down to);
+`a_name_that_merely_ends_in_a_forwarded_names_labels_is_not_forwarded`;
+`one_name_forwarded_to_two_resolvers_reaches_both_of_them`; and
+`a_reverse_zones_apex_answers_no_ns_where_a_forward_zones_does`.
+
+**The apex NS is one derived record and the reverse zones deliberately
+have none.** `ns.<suffix>` at the apex, and that name answers an address
+at the arrival interface's address -- which the catalog now takes as a
+parameter beside the prefix, because `Prefix::new` clears the host bits
+by design and the two are different facts. The store's answer wins at
+`ns.<suffix>` where there is one, which is the precedence every other
+name in the zone has; the apex's own NS is not overridable and cannot
+be, the store holding no NS type. Both reverse apexes keep answering
+SOA and NS with nothing, and that is a decision rather than an
+omission: there is no configured suffix to derive a name from, a name
+borrowed from one of the network's forward zones would be a claim
+nobody made, and an NS there would put an authority record in every
+reverse denial -- where the empty authority section is a measured
+comparison.
+
+Three smaller findings. **The apex SOA answer was logging a warning on
+every query**: the library asks a successful SOA answer's handler for
+the NS at its origin, and the NODATA it used to get produced an
+`ns_lookup errored` line. It now carries the NS in its authority
+section, which is the shape the reference was measured emitting, so a
+phase 6 test's counts move from `(1, 1, 0, 0)` to `(1, 1, 1, 0)`.
+**The SOA's MNAME is deliberately not changed to match the NS.** The
+reference builds both from one configured name; here the SOA names the
+apex and the NS names `ns.` in front of it. Nothing consumes MNAME --
+no transfer, no secondary, no notify -- the SOA's shape is itself a
+measured comparison, and `docs/dns.md`'s paragraph about it belongs to
+7a-i, so aligning them would be a change to a comparison for no
+consumer's benefit. It is written down where the record is derived
+rather than left to be noticed. And
+**`the_records_a_table_rebuild_found_are_the_records_it_left` was
+pinned to version 13**: it was written as `SCHEMA_VERSION - 1`,
+which was right while 7a-d's rebuild was the last migration and would
+have quietly made the test apply the rebuild itself and then assert
+that opening the database changed nothing.
+
+**The `docs/dns.md` contradiction between this row and 7a-i's is
+resolved in 7a-i's favour**, and both rows now say so; the reasoning is
+in this row. `docs/dns.md` is untouched here, as 7a-d left it. Four
+things 7a-i inherits from this step: the apex-NS row *goes* rather than
+being updated, the catalog's reading list and the answer table gain the
+forwarded name, the bound that a forwarded name added after the daemon
+started has no handler until the daemon restarts -- the same bound the
+zone list and the resolver list already have and which that page
+already documents for both -- and the sentence enumerating what the
+startup line names, which now also names the forwarded names.
+
+**The startup line names them, which is where an operator finds out
+about that bound.** The daemon reads the rows once more than the
+catalog does, purely to say what it started with: a row written while
+the daemon is running does nothing until it restarts, and the one way
+to tell a daemon that knows about a row from one that does not is to be
+told. The list is named rather than counted, as the zones are, because
+these are the names that leave the box; it is printed empty rather than
+omitted, so "none" is distinguishable from an older daemon; and the
+daemon's own test asserts that part of the line. `ARCHITECTURE.md` is
+corrected here, because its sentence "an authoritative NXDOMAIN for a
+name inside a
+zone that nothing holds" became false rather than incomplete.
+`docs/binding-store.md` is left to 7a-i with `dhcp_option`, as 7a-b
+left it.
+
+The commit reaches `teneral-api` and `teneral` for 7a-b's reason and no
+further: the event kind is matched exhaustively, so the resource kind,
+the `ForwardName` message, the converters and the watch's `--kind`
+value land here while the operations stay in 7a-g, and
+`docs/control-api.md` says so in the sentence 7a-b wrote. `make test`
+passes 567 tests across fourteen suites and 33 rig cases, against 555
+and 31 at the end of 7a-d; `make lint` and `pre-commit run --all-files` are
+clean.

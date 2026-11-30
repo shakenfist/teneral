@@ -28,8 +28,8 @@ use crate::model::{
 use crate::selector::{ClientIdentity, Selector, SelectorKind};
 use crate::store::BindingStore;
 use crate::test_support::{
-    ALPHA, ALPHA_NAMESPACE, BETA, BETA_NAMESPACE, FIXTURE_NOW, IFNAME, OPERATOR, POOL, POOL_FIRST,
-    POOL_LAST, SHARED_NAME, TwoNetworks, ZONE_SUFFIX, ZONE_TTL,
+    ALPHA, ALPHA_NAMESPACE, BETA, BETA_NAMESPACE, FIXTURE_NOW, FORWARDED_NAME, IFNAME, OPERATOR,
+    POOL, POOL_FIRST, POOL_LAST, SHARED_NAME, TwoNetworks, ZONE_SUFFIX, ZONE_TTL,
 };
 use crate::tokens::{Caller, Capability, MintedToken, TokenId, TokenScope, TokenStore};
 
@@ -3299,6 +3299,16 @@ async fn a_snapshots_events_say_what_the_live_events_said() {
         )
         .await
         .unwrap();
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            FORWARDED_NAME,
+            Ipv4Addr::new(192, 168, 1, 1),
+        )
+        .await
+        .unwrap();
 
     let view = fixture.store.read().await.unwrap();
     let snapshot = view.snapshot(ALPHA).await.unwrap();
@@ -6042,6 +6052,253 @@ async fn a_resolver_a_network_already_forwards_to_is_refused_and_a_stale_removal
 }
 
 #[tokio::test]
+async fn two_networks_forward_their_own_names_and_none_means_the_zone_answers() {
+    let fixture = TwoNetworks::new("forward-names-two-networks").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // No rows is the configuration in which every name inside the
+    // zone is answered out of the zone, and the absence of these rows
+    // is the whole of that rather than a flag beside it.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.forward_names(network).await.unwrap().is_empty());
+    }
+    drop(view);
+
+    // The same name in both networks, sent to a different resolver by
+    // each. This is the two-network shape the whole suite is built
+    // around applied to the one configuration that lets a name leave
+    // the box: a row read out of the wrong network would send a
+    // household's challenge name to somebody else's resolver.
+    let resolvers = [
+        (ALPHA, Ipv4Addr::new(192, 168, 1, 1)),
+        (BETA, Ipv4Addr::new(192, 168, 2, 1)),
+    ];
+    for (network, address) in resolvers {
+        fixture
+            .store
+            .create_forward_name(&OPERATOR, network, FORWARDED_NAME, address)
+            .await
+            .unwrap();
+    }
+
+    // And one name only alpha forwards, so that the length of each
+    // list is an assertion too: beta holding two rows would be beta
+    // holding alpha's.
+    let only_alpha = format!("deep.{FORWARDED_NAME}");
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &only_alpha, Ipv4Addr::new(192, 168, 1, 2))
+        .await
+        .unwrap();
+
+    let view = fixture.store.read().await.unwrap();
+    for (network, address) in resolvers {
+        let found = view.forward_names(network).await.unwrap();
+        let expected = if network == ALPHA { 2 } else { 1 };
+
+        assert_eq!(found.len(), expected, "the forwarded names of {network}");
+        let at_the_shared_name = found
+            .iter()
+            .find(|row| row.name == FORWARDED_NAME)
+            .unwrap_or_else(|| panic!("{FORWARDED_NAME} is not forwarded in {network}"));
+        assert_eq!(at_the_shared_name.network, network);
+        assert_eq!(at_the_shared_name.address, address);
+        assert_eq!(at_the_shared_name.written_by, OPERATOR.as_recorded());
+    }
+
+    assert_eq!(
+        view.forward_names(BETA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect::<Vec<String>>(),
+        vec![FORWARDED_NAME.to_owned()],
+        "beta can see a name only alpha forwards"
+    );
+}
+
+#[tokio::test]
+async fn one_name_sent_to_two_resolvers_is_two_rows_and_the_same_pair_twice_is_refused() {
+    let fixture = TwoNetworks::new("forward-names-conflict").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let first = Ipv4Addr::new(1, 1, 1, 1);
+    let second = Ipv4Addr::new(8, 8, 8, 8);
+
+    // Two resolvers for one name is the ordinary case -- the address
+    // is in the key, so this is one exception with two places to ask
+    // -- and the same pair again is not.
+    for address in [first, second] {
+        fixture
+            .store
+            .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, address)
+            .await
+            .unwrap();
+    }
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, id, .. }
+                 if *kind == "forwarded name" && id == "_acme-challenge.lan/1.1.1.1"),
+        "{refusal:?}"
+    );
+
+    let view = fixture.store.read().await.unwrap();
+    let held = view.forward_names(ALPHA).await.unwrap();
+    assert_eq!(
+        held.iter()
+            .map(|row| row.address)
+            .collect::<Vec<Ipv4Addr>>(),
+        vec![first, second]
+    );
+    drop(view);
+
+    // A removal from a position the row is no longer at is refused,
+    // although nothing about one of these can be changed: what moves
+    // the position a caller holds is another write, and a caller
+    // acting on a stale read is told rather than silently removing
+    // the exception a second operator had just put back.
+    fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first, &held[0].cursor)
+        .await
+        .unwrap();
+
+    let refusal = fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first, &held[0].cursor)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::NotFound { kind, .. } if *kind == "forwarded name"),
+        "{refusal:?}"
+    );
+
+    // And the other resolver for that name is untouched, which is
+    // what makes the address part of the identity rather than a
+    // column: removing one place to ask is not removing the
+    // exception.
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.forward_names(ALPHA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.address)
+            .collect::<Vec<Ipv4Addr>>(),
+        vec![second]
+    );
+}
+
+#[tokio::test]
+async fn a_forwarded_name_outside_every_zone_is_refused_and_so_is_one_at_a_zones_apex() {
+    let fixture = TwoNetworks::new("forward-names-refusals").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    // A name no zone of this network contains. Refused because this
+    // table says which names are excepted from a zone's authority,
+    // and a name the network was never authoritative for has no
+    // authority to be excepted from -- which resolver *it* goes to is
+    // the upstream resolver list's question.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "challenge.example.org", resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, detail }
+                 if *what == "forwarded name" && detail.contains("falls inside none")),
+        "{refusal:?}"
+    );
+
+    // And the zone's own apex, which would cover the zone entire and
+    // leave every record in it unanswered with nothing saying so. The
+    // refusal names the zone, because the remedy is to stop
+    // publishing it rather than to spell the row differently.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, ZONE_SUFFIX, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, detail }
+                 if *what == "forwarded name" && detail.contains("is the whole of")),
+        "{refusal:?}"
+    );
+
+    // Neither wrote anything, in either network.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.forward_names(network).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_name_takes_a_records_grammar_and_not_a_host_names() {
+    let fixture = TwoNetworks::new("forward-names-grammar").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    // The underscore is the whole point of the grammar this name
+    // takes: the configuration this table exists for is spelled with
+    // one, and a host name's rule would refuse the only shape anybody
+    // has asked for. The spelling is canonicalised on the way in, so
+    // a name typed with a trailing dot and in capitals is the same row
+    // as one typed plainly.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "_ACME-Challenge.LAN.", resolver)
+        .await
+        .unwrap();
+
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.forward_names(ALPHA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect::<Vec<String>>(),
+        vec![FORWARDED_NAME.to_owned()]
+    );
+    drop(view);
+
+    // A second write of the same name spelled differently is the
+    // conflict rather than a second row, which is what canonicalising
+    // on the way in buys.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, .. } if *kind == "forwarded name"),
+        "{refusal:?}"
+    );
+
+    // And a name the wire format cannot carry is refused here rather
+    // than in whatever tried to route by it.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "what ever.lan", resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, .. } if *what == "forwarded name"),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_network_that_publishes_names_refuses_to_be_deleted_and_names_what_is_in_the_way() {
     let fixture = TwoNetworks::new("zones-restrict").await;
     publish(&fixture, ZONE_TTL).await;
@@ -6052,12 +6309,24 @@ async fn a_network_that_publishes_names_refuses_to_be_deleted_and_names_what_is_
         .create_upstream_resolver(&OPERATOR, ALPHA, Ipv4Addr::new(192, 168, 1, 1))
         .await
         .unwrap();
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            FORWARDED_NAME,
+            Ipv4Addr::new(192, 168, 1, 1),
+        )
+        .await
+        .unwrap();
 
     // Every child table in this schema refuses the delete rather than
-    // being quietly discarded with its parent, and the three added
+    // being quietly discarded with its parent, and the four added
     // here are no exception: a zone dropped with its network would
     // take a whole name space with it and the first symptom would be
-    // a client resolving nothing.
+    // a client resolving nothing, while a forwarded name dropped with
+    // it would be a certificate renewal that stopped seeing its own
+    // challenge record.
     let view = fixture.store.read().await.unwrap();
     let mut networks = Vec::new();
     for network in [ALPHA, BETA] {

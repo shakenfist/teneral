@@ -799,6 +799,52 @@ pub struct DhcpOption {
     pub written_by: String,
 }
 
+/// A name inside one of a network's own zones that is sent to a
+/// resolver instead of being answered.
+///
+/// The exception a zone's authority is carved by. Every other name
+/// inside a zone is this daemon's to answer, and a miss is an
+/// authoritative denial that is never forwarded -- which is the right
+/// default and the exact opposite of what one name needs: a challenge
+/// record written into the public DNS by whoever issues a certificate
+/// lives *inside* a suffix the network is otherwise authoritative for,
+/// and a renewal that cannot see its own challenge is a renewal that
+/// fails.
+///
+/// It is not an [`UpstreamResolver`] with a name on it. A resolver is
+/// where a network sends what it is not authoritative for; this beats
+/// the authority. The whole of the resource is its identity -- the
+/// network, the name and the address -- so there is nothing about one
+/// to change, and several rows for one name are several resolvers for
+/// that name.
+///
+/// A row covers its name and every name beneath it at label
+/// boundaries, with the longest matching row winning and no row
+/// leaving the zone's own answer exactly as it was. That matching is
+/// the front-end's and not this type's, and one consequence of it is
+/// worth carrying here because it is the thing a reader assumes
+/// otherwise: `_acme-challenge.host.example` is not beneath
+/// `_acme-challenge.example`, being the same first label under a
+/// different parent, so a per-host challenge name needs a row of its
+/// own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardName {
+    /// The network the exception was configured in.
+    pub network: String,
+    /// The owner name, in full and in lower case, covering itself and
+    /// everything beneath it.
+    pub name: String,
+    /// The resolver that name is sent to, which with the name is the
+    /// rest of the identity. It is reached on the protocol's own port;
+    /// there is nothing here to say otherwise.
+    pub address: Ipv4Addr,
+    /// Where this row's write sits in the store's order.
+    pub cursor: Cursor,
+    /// Who made the write that produced this state, as the store
+    /// recorded it.
+    pub written_by: String,
+}
+
 /// An address a client is using in a network, as against one an
 /// operator configured for it.
 ///

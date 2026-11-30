@@ -725,4 +725,5 @@ pub enum KindArg {
     StaticRecord,
     UpstreamResolver,
     DhcpOption,
+    ForwardName,
 }

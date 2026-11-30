@@ -1,0 +1,25 @@
+# The DNS message a BIND `dig` sent, as the capture recorded it,
+# twenty-three seconds after the query in the case beside this one and
+# against the same running server.
+#
+# Header: id 2781, flags 0x0120 (rd, ad), 1 question
+0a dd 01 20 00 01 00 00 00 00 00 01
+
+# Question: ns.n1.lab. IN A -- the very host the reply in
+# `dns-apex-ns-names-the-server` nominated as this zone's name server.
+02 6e 73                                   # "ns"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The additional section's EDNS OPT, as every query in this capture
+# carries: a 1232 octet payload size and a cookie neither server
+# echoes.
+00                                         # root name
+00 29                                      # type OPT
+04 d0                                      # udp payload size 1232
+00 00 00 00                                # extended rcode and flags
+00 0c                                      # 12 octets of options
+00 0a 00 08 e1 ea 40 e2 8b a9 89 66        # option 10, COOKIE

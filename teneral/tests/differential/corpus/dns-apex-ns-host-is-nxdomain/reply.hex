@@ -1,0 +1,31 @@
+# What dnsmasq 2.91 answered, as the capture recorded it: an
+# authoritative denial of the name its own apex NS record gives.
+#
+# Header: id 2781, flags 0x8503 (qr, aa, rd; rcode 3, NXDOMAIN), one
+# question restated, no answer, one authority, one additional.
+0a dd 85 03 00 01 00 00 00 01 00 01
+
+# The question, restated.
+02 6e 73 02 6e 31 03 6c 61 62 00
+00 01 00 01
+
+# The authority section: the zone's SOA, saying how long the denial is
+# good for. Its MNAME and RNAME are built from the configured server
+# name -- `ns.n1.lab.` and `hostmaster.ns.n1.lab.` -- which is the
+# same name the apex NS gives and the name being denied here.
+02 6e 31 03 6c 61 62 00                    # owner: n1.lab.
+00 06                                      # type SOA
+00 01                                      # class IN
+00 00 02 58                                # ttl 600
+00 35                                      # fifty-three octets of data
+02 6e 73 02 6e 31 03 6c 61 62 00           # mname: ns.n1.lab.
+0a 68 6f 73 74 6d 61 73 74 65 72           # "hostmaster"
+02 6e 73 02 6e 31 03 6c 61 62 00           # rname: hostmaster.ns.n1.lab.
+6b 0d 02 f2                                # serial 1796014834
+00 00 04 b0                                # refresh 1200
+00 00 00 b4                                # retry 180
+00 12 75 00                                # expire 1209600
+00 00 02 58                                # minimum 600
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

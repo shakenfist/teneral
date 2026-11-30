@@ -230,6 +230,17 @@ async fn serve_on(
     let resolvers = view.upstream_resolvers(network).await.map_err(|error| {
         format!("reading the upstream resolvers of the network {network}: {error}")
     })?;
+    // Read here only to say so in the line below. Which names a
+    // network excepts from its own zones is routing, so the catalog
+    // reads it for itself when it is built; what this read is for is
+    // the operator, because a row written while the daemon is running
+    // has no handler until the daemon restarts -- the same bound the
+    // zone list and the resolver list have -- and the one way to find
+    // out whether the daemon knows about a row is to be told what it
+    // started with.
+    let forwarded = view.forward_names(network).await.map_err(|error| {
+        format!("reading the forwarded names of the network {network}: {error}")
+    })?;
     drop(view);
 
     // The interface and the catalog before the sockets, so that an
@@ -242,7 +253,7 @@ async fn serve_on(
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
     let bindings = Arc::clone(store) as Arc<dyn BindingStore>;
-    let catalog = catalog_for(&bindings, network, prefix)
+    let catalog = catalog_for(&bindings, network, facts.address(), prefix)
         .await
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
@@ -265,12 +276,18 @@ async fn serve_on(
 
     log(&format!(
         "serving DNS on {ifname} in the namespace {namespace}: network {network}, \
-         address {}/{}, zones [{}], {} upstream resolvers, client names {}, \
-         udp and tcp on port {port}",
+         address {}/{}, zones [{}], {} upstream resolvers, forwarded names [{}], \
+         client names {}, udp and tcp on port {port}",
         facts.address(),
         facts.prefix_length(),
         suffixes.join(", "),
         resolvers.len(),
+        // Named rather than counted, which the zones are too and for
+        // the same reason: these are the names this network sends out
+        // of its own name space, so an operator reading this line is
+        // reading the whole of what leaves, and a name that is not
+        // here is a name this daemon is answering itself.
+        forwarded_names(&forwarded).join(", "),
         if configured.accept_client_names {
             "accepted"
         } else {
@@ -282,6 +299,24 @@ async fn serve_on(
         ifname: ifname.to_owned(),
         server,
     })
+}
+
+/// The distinct names a network forwards, in the order the store
+/// returned them.
+///
+/// Distinct, because a name sent to two resolvers is two rows and one
+/// exception: a line that named it twice would read as two names
+/// leaving where one does.
+fn forwarded_names(forwarded: &[teneral_store::ForwardName]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+
+    for row in forwarded {
+        if names.last() != Some(&row.name.as_str()) {
+            names.push(&row.name);
+        }
+    }
+
+    names
 }
 
 /// How many connections may be waiting to be accepted at once.

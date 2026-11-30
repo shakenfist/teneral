@@ -60,8 +60,8 @@ use crate::error::Result;
 use crate::history::{Digest, History, Snapshot};
 use crate::identity::{Epoch, StoreIdentity};
 use crate::model::{
-    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, Lease, NameAnswer,
-    Network, RecordData, StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, ForwardName, Lease,
+    NameAnswer, Network, RecordData, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -837,6 +837,54 @@ pub trait BindingStore: Send + Sync {
         expected: &Cursor,
     ) -> Result<Cursor>;
 
+    /// Have `network` send `name`, and every name beneath it, to the
+    /// resolver at `address` instead of answering it.
+    ///
+    /// Serves demands 1, 3 and 4. This is the one piece of
+    /// configuration in this trait that lets a name inside a
+    /// network's own zone leave the box, so it is worth saying
+    /// exactly what it is: an *exception* to a zone's authority, for
+    /// a name an operator names, and nothing else. Every other name
+    /// in the zone is still answered out of the zone, and a miss is
+    /// still an authoritative denial that is never forwarded.
+    ///
+    /// The name takes a record's grammar rather than a host name's,
+    /// an underscore being a name's business and the shape this
+    /// exists for. Two names are refused: one inside none of the
+    /// network's zones, because which resolver such a name goes to is
+    /// [`BindingStore::create_upstream_resolver`]'s question rather
+    /// than this one; and one that *is* a zone's suffix, because a
+    /// row covering a zone entire would leave every record in it
+    /// unanswered with nothing saying so.
+    ///
+    /// The same name sent to a second resolver is a second row rather
+    /// than a conflict -- the key is the network, the name and the
+    /// address together -- and the same pair twice is refused.
+    async fn create_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Cursor>;
+
+    /// Stop `network` sending `name` to `address`, which must still
+    /// be at `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. No update, for the reason a
+    /// resolver has none: the whole of this resource is its identity.
+    /// Removing the last row of a name gives the name back to the
+    /// zone that publishes it, and that is not a special case of
+    /// anything.
+    async fn delete_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
     /// Give this store a new epoch, and say where the new order
     /// starts.
     ///
@@ -1371,6 +1419,26 @@ pub trait ReadHandle: Send {
     /// configuration order. So a caller that read this list as a
     /// packet's layout would have invented one.
     async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>>;
+
+    /// Every name `network` sends to a resolver instead of answering,
+    /// by name and then by address.
+    ///
+    /// Serves demand 4, and it is the whole of what a front-end asks
+    /// of this table: the question is "every name this network
+    /// forwards", asked once when a catalog is built, which is why
+    /// the primary key's leading column is the only index there is.
+    /// An empty list is a complete answer and the configuration in
+    /// which every name inside the network's zones is answered out of
+    /// the zone.
+    ///
+    /// The order is the key's and is not a precedence. Which row
+    /// covers a query is decided by how many labels of it the row's
+    /// name matches, longest first, so a caller walking this list and
+    /// stopping at the first name the query ends in would answer from
+    /// a shallower row than the operator configured. The front-end
+    /// that routes by it does the matching in one place and says so
+    /// there.
+    async fn forward_names(&self, network: &str) -> Result<Vec<ForwardName>>;
 
     /// One value for `network`'s configuration, at this position.
     ///
