@@ -425,6 +425,25 @@ there is no moment at which the whole graph is in front of a
 validator; but a reader who wonders why teneral does not simply
 refuse the loop should know that the reference does.
 
+**7a-h priced the chase in the lab, and the eight reads cost less
+than a denial this project already ships.** On one machine, with
+one worker and a window of 32: a static address record answers 3054
+queries a second, a chase of one hop to an address 3085 -- inside
+the run-to-run spread, so the second read is not visible at all
+when nothing is competing for the cores -- a chase of two hops
+2838, a chase cut at the bound of eight 1817, and a name inside the
+zone that nothing holds, which walks the whole precedence and
+derives an SOA to deny with, 1440. So the worst case this decision
+permits for a CNAME is **cheaper than the authoritative NXDOMAIN
+phase 6 shipped**, and the argument that chasing is too expensive
+has to be made against that denial first. At two workers on two
+vCPUs, where the generator and the daemon contend, one hop costs
+about 18% against the static record and eight hops about 38%. The
+figures are in the lab repository's experiment 10 with their method;
+phase 6's own 5025 and 2113 were taken on a faster processor, which
+is why the comparison that matters is between the rows rather than
+between the tables.
+
 ### 7. A CNAME and another type at the same name are refused on
 the write path
 
@@ -673,6 +692,21 @@ about, one layer further in. The granularity is therefore one
 server and one watcher per **socket**, two per served interface,
 sharing one catalog and one set of counters. The sentence above
 stands as the intent and this is how it is met.
+
+**"The first socket to fail" is the first socket to be *read* after
+it failed, which 7a-h measured and this decision did not say.** A
+socket destroyed under the process from outside is not a socket that
+reports anything by itself: the error is delivered to the next read,
+so in the lab the daemon sat for sixty seconds with both of its UDP
+sockets destroyed and nothing to answer on them, and stopped one
+second after the next query arrived. The detection is therefore
+sound and prompt where queries are arriving -- a household's clients
+ask constantly -- and the window on an idle network is bounded by
+whatever next asks a question rather than by this daemon. Closing it
+would mean polling a socket nobody is using, which is a cost on
+every served interface for a failure nothing is yet noticing; it is
+not done here, and the bound is written down so that a reader of the
+log dates the failure to the destroy and not to the line.
 
 ### 13. The lab proves it, and the house waits for 7b
 
@@ -996,7 +1030,13 @@ rather than ticking it.
 22. Killing the DNS server's socket stops the daemon with an
     error naming the interface and the network, proved in 7a-h
     against a real run; an ordinary shutdown is still graceful
-    and still silent.
+    and still silent. **7a-h adds when, which this item did not
+    ask and a reader of it would have assumed.** The error reaches
+    the daemon on the next read of the dead socket, not at the
+    moment it dies: in the lab the process was still running sixty
+    seconds after `ss --kill` destroyed both UDP sockets and
+    stopped one second after the next query. Decision 12 now
+    carries the bound.
 23. 7a-h's lab served a network carrying the LAN's full option
     set, at least 64 reservations, three CNAMEs, a TXT record, an
     `_acme-challenge` forward override and reverse answers, with
@@ -1712,3 +1752,194 @@ told by a named assertion rather than by a confusing pass.
 against 569 and 33 at the end of 7a-f; `make lint` and
 `pre-commit run --all-files` are clean, including `check-api-docs.sh`
 over 56 operations in both directions.
+
+### 7a-h: the lab, serving a replica
+
+**2026-11-30, AEDT. A replica of the household LAN was served in the
+lab, configured with the debugging client and nothing else, and every
+measurement this step was asked for was taken.** Deployment
+`lbrlab-home-1796027687`, from
+`playbooks/linux-bridge-lab-debian-13.yml`, kernel
+`6.12.118+deb13-amd64` on Debian 13.8, with dnsmasq-base 2.91-1+deb13u2,
+bind9-dnsutils 1:9.20.30-1~deb13u1, isc-dhcp-client 4.4.3-P1-8, busybox
+1:1.37.0-6+b9, tcpdump 4.99.5-2, strace 6.13+ds-1 and CPython 3.13.5 --
+the fifth deployment of that playbook and the second of this phase. No
+dnsmasq ran at any point: the package versions are recorded because the
+deployment is, not because the reference was consulted. The lab was torn
+down and its absence confirmed with `sf-client instance list` and
+`sf-client namespace list`. Experiment 10 is in the lab repository's
+`docs/linux-bridge-lab.md`, with nine captures and fourteen logs and
+harness scripts outside both repositories at
+`~/lab-captures/lbrlab-home-1796027687-exp10/` beside their digests.
+
+**This step changed no code.** `make test` was therefore not re-run and
+the counts stand at 7a-g's 573 tests across fourteen suites and 33 rig
+cases. What it changed is this file and the lab repository's experiment
+log; `pre-commit run --all-files` is clean.
+
+**One finding, and it is about the processor rather than the software.**
+The instance landed on a Ryzen 5 3600 where phase 6's lab was an i9-12900,
+and the static-record figure is 3054 queries a second here against that
+lab's 5025. Every throughput number below was therefore re-measured on
+this host for the shapes phase 6 had already measured, so that the chase
+is compared against same-hardware figures rather than against a faster
+machine's. The shape ratios reproduce across the two: an in-zone miss is
+0.46 of the static figure here and 0.44 there, a reservation's name 0.84
+against 0.83.
+
+**The replica, and where it is not faithful.** Network `lan` on `gw-n1`
+carries all seven option values -- router `10.0.0.3` and
+domain-name-server `10.0.0.8`, neither of them the serving interface's
+`10.0.0.1`; time-server, ntp-server and netbios-name-server at that same
+resolver; a domain search of `home.stillhq.com,stillhq.com`; and a
+default route `0,0.0.0.0,10.0.0.3` -- a zone at `home.stillhq.com` with
+six address records, three aliases of which one points outside every zone
+the network publishes, three text records of which one sits at an
+underscored name and one holds two character-strings, a forward override
+at `_acme-challenge.home.stillhq.com` pointing at a recording stub, and
+**sixty-five reservations**. Network `guest` on `gw-n2` publishes the same
+suffix with its own TTL, its own addresses behind the same names, an
+alias pointing somewhere else, an hour's lease rather than twelve, client
+names refused rather than accepted, an ordinary upstream resolver, no
+forwarded name and **no configured option at all**. Four parts of the
+replica are not faithful and each is a property of the lab rather than a
+narrowing:
+
+- **The addresses are the lab's `10.0.0.0/24`, not the household's
+  `192.168.1.0/24`.** The playbook gives both bridges `10.0.0.1/24` on
+  purpose, a reservation has to be inside the serving interface's prefix,
+  and renumbering a bridge would delete the overlapping-address condition
+  the lab exists to measure. The roles are preserved in the last octet:
+  the router is `.3` and the resolver `.8`, as they are in the
+  configuration replicated, and neither is the server.
+- **Eighteen names in the zone, not a hundred and seventy-five.** What a
+  record type and a chase cost is per query and is measured; a larger
+  table is the same read.
+- **One zone, not twelve.** The forwarded name, the apex NS and the chase
+  are per-zone behaviours; twelve zones would measure catalog size, which
+  this phase does not change.
+- **The upstream is a recording stub on a loopback address, not a public
+  resolver.** That is the evidential basis of the forwarding result rather
+  than a shortcut: the stub writes down what it was asked.
+
+**A client received the whole option set and three decoders agree about
+it.** The crafted probe -- an `AF_PACKET` client that prints every option
+occurrence of a reply in wire order with its hex, so a split value would
+be visible as one -- got seventeen options in the ACK, with option 3 at
+`10.0.0.3`, option 6 at `10.0.0.8` and option 54 at `10.0.0.1`, which is
+the whole point of the phase in one reply. Option 119 is **twenty octets
+and compressed**, `04 68 6f 6d 65 07 73 74 69 6c 6c 68 71 03 63 6f 6d 00
+c0 05`, where writing both names out would cost thirty-one; option 121 is
+**five octets**, `00 0a 00 00 03`, one length octet of zero, no
+destination octets and four of router, which is done item 10 proved end to
+end. ISC `dhclient` 4.4.3 decoded both from the wire into its lease file
+-- `option domain-search "home.stillhq.com.", "stillhq.com.";` and
+`option rfc3442-classless-static-routes 0,10,0,0,3;` -- and `tcpdump`
+decoded 121 as `(default:10.0.0.3)`. The ACK is 373 octets of DHCP
+message, the OFFER 357, against the 548 RFC 2131 section 2 obliges a
+client to accept. `busybox udhcpc` took a pool address with the same
+reply. The same probe in `guest` got **eleven** options: the derived
+`10.0.0.1` for both codes, none of the five others, the hour's lease, and
+no echo of the name it asked to be called. One daemon, two bridges holding
+one address, and not one value crossed between them.
+
+**`dig` showed the chase, the types, the apex and the denial.** Twenty-nine
+queries, the whole transcript beside the captures. A one-hop chase returns
+the alias and the address in one answer with `aa` set; a two-hop chase the
+same one record longer; a target outside the network's zones returns the
+alias alone with NOERROR, not NXDOMAIN and not forwarded. `+norecurse`
+changes nothing, and asking for the CNAME type returns the alias without
+chasing. Text records came back as one string, as two, and at an
+underscored name. The apex answers NS `ns.home.stillhq.com` and that name
+answers A `10.0.0.1` -- the half of decision 11 the reference does not do,
+since 7a-a measured dnsmasq answering NXDOMAIN for the name in its own
+apex NS -- and the SOA answer carries the NS in its authority section. PTR
+answers come from the records and from the reservations alike, and the
+address a client held a lease on answered with the reservation's name
+rather than the client's, which is phase 6's precedence seen from outside.
+
+**The chase's bound bites at eight records and says so in the log.** A
+chain of ten aliases was written *while the daemon was running*, which the
+records being read per query is what allows. The fourth hop walks seven
+aliases and the address at the end of them, eight records, complete; the
+first hop cannot reach the address in eight and returns the chain so far
+with NOERROR and a log line naming the network, the zone, the alias, the
+target and the hop count.
+
+**The stub's record is exactly three names, and the other network's stub
+was asked nothing.** `_acme-challenge.home.stillhq.com` and the two names
+beneath it were answered from upstream with the stub's recognisable TTL of
+111, `ra` set and `aa` clear. Four names a reader of the configuration
+might expect to be forwarded were not, each with an authoritative NXDOMAIN
+carrying the zone's SOA: a sibling, the same first label under a different
+parent (`_acme-challenge.cam1.<zone>`, which is the case decision 10 was
+first written claiming a row would cover), a name merely ending in the
+same labels, and -- REFUSED rather than denied -- a name outside every
+zone, because this network has no upstream resolvers at all and the
+exception rides on nothing. The stub `lan` forwards to logged those three
+names and nothing else; the stub `guest` holds as an ordinary upstream
+resolver, willing and configured, **logged nothing at all**, and the
+uplink capture has no frames in it. The same name in `guest`, which
+publishes the same suffix, is denied authoritatively. That list read
+against what was configured is the whole of the evidence for this feature,
+as decision 9 says it has to be, and it comes out exact.
+
+The daemon's three DNS counters partition every query that reached a
+socket -- 25 answered authoritatively, 3 forwarded, 1 refused, against the
+29 `dig` asked -- and both cross-network counters were zero at the end of
+the experiment, after 287,085 answers.
+
+**Decision 6's cost is measured and the decision now carries it.** One
+worker, window 32: static record 3054, one-hop chase 3085, two-hop chase
+2838, a chase cut at the bound of eight 1817, in-zone miss 1440. The
+worst case the bound permits is cheaper than the authoritative NXDOMAIN
+phase 6 shipped, which is the form that argument should take.
+
+**The socket kill worked and told us when, which decision 12 did not
+say.** `ss -K -uan "sport = :53 and src 10.0.0.1"` destroys the UDP
+sockets from outside the process: the socket stays open, keeps its
+address and **loses its interface binding**, so the server answers nothing
+while looking almost right in `ss`. The daemon did not notice. It was
+still running sixty seconds later with nothing sent to it, and stopped one
+second after the next query -- `error receiving message on udp_socket
+(error=Software caused connection abort (os error 103))`, then "the UDP
+server DNS was served on for gw-n2 in the network guest failed: unexpected
+close of UDP socket", then the daemon's own stopping line, then "stopped".
+The message names the transport, the interface and the network, which is
+what the decision asked for; the delivery is at the next read, which it did
+not. Decision 12 and done item 22 now carry the bound and the reasoning
+for leaving it. An ordinary `SIGTERM` is unchanged: "stopping on SIGTERM",
+"stopped", and nothing about a socket. Two smaller notes on the tooling are
+in the lab repository's gotchas: `ss -K` needs `-a` to match a server's
+socket at all, so the invocation without it looks like a kill that left its
+target alive, and its filter language cannot name an interface, so one
+invocation destroys both sockets holding one address and the daemon reports
+whichever its own read reached first.
+
+**Done items this step proves, against a running daemon rather than a
+test**: 8 (the lab was configured with the client and nothing else), 9
+(the option bytes, against a capture), 10 (a default route in five
+octets), 11 (a configured code 3 against a derived one, in two networks at
+once), 15 and 16 (the chase, its bound, a target not held, and two
+networks' own answers), 17's round trip of one and two character-strings,
+19's accepted record name with an underscore, 20 (the forwarded name, the
+names beneath it, the sibling, the same-first-label name, and nothing in
+the other network), 21 (the apex NS and an address for it), 22 (the socket
+kill, with the qualification above), 23 and 24. **What it could not
+prove**: every item whose subject is a refusal on the write path or a
+value the store will not hold -- 12, 13, 17's over-long string, 18, 19's
+hostname half and 20's two write-path refusals -- because a lab measures
+what a daemon answers and a refusal is asserted where the operator is
+standing; those are the test suite's, and they pass there. Items 1 to 7,
+14, 25 to 28 are the management session's.
+
+**One aside that is not this phase's business and is worth writing
+down.** The crafted probe sends a client identifier and `dhclient` sends
+none, so one hardware address arrived as two identities: the probe's lease
+on the reserved address was held by `client-id:01:fa:16:3e:…` and
+`dhclient` matched the same `mac:` reservation and was refused the address
+with the lease that held it named. A reservation keyed on a hardware
+address does not cover both identities at once while a lease is live.
+Taking the lease away with `revoke-lease` was what let the second client
+have it. That is phase 4's identity model behaving as designed, met from
+outside for the first time.
