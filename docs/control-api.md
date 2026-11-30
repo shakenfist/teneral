@@ -550,11 +550,28 @@ a record no query could reach is a configured answer that is silently
 never given -- which is the failure this project is arranged against,
 expressed as configuration.
 
-A record's type is `a`, which is the only type a zone publishes today
-and the only one this daemon can be asked for: a type here that nothing
-answers would be a record an operator could configure and no query
-would ever reach, so a type this build does not serve is refused rather
-than stored.
+A record's type is `a`, `cname` or `txt`, which are the types a zone
+publishes and the only ones this daemon can be asked for: a type here
+that nothing answers would be a record an operator could configure and
+no query would ever reach, so a type this build does not serve is
+refused rather than stored. The `rdata` field carries the type's
+presentation form -- a dotted quad, a domain name, or a text record's
+character-strings written as quoted strings separated by spaces, where
+`"one" "two"` is one record holding two strings. It is stored
+canonically, the field being part of the record's identity, so what a
+read gives back is the one spelling of what was written rather than the
+text as typed.
+
+**An alias may not share a name with any other record**, per RFC 1034
+section 3.6.2, and the refusal is in both directions: a `cname`
+refused where the name already holds a record of another type, and a
+record of another type refused where the name holds a `cname`. A
+second `cname` at one name is refused too, that being other data as
+far as the first is concerned. What the write path cannot refuse is a
+collision with a name a binding or a lease projects, there being no row
+for it and no moment at which one is written; that collision is
+decided on the read path, where an operator's record wins as it always
+has.
 
 **A name derived from a binding or a lease has no operations at all**,
 and never will. The forward and reverse records for a client are a

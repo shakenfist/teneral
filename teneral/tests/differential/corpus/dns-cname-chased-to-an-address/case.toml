@@ -1,0 +1,120 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "An alias asked for an address: the alias and the target's address, chased in one answer."
+
+protocol = "dns"
+
+# The first row is these bytes: the chase itself. The second is why
+# this reply's authority section is empty where a miss in the same zone
+# carries an SOA, and the third is where the 600 in the zone below
+# comes from -- the reference's locally-served domain has no TTL of its
+# own, and 600 is what it publishes a *declared* authoritative zone's
+# records at. A teneral zone is a declared zone, so the TTL divergence
+# here is between the two configurations as much as between the two
+# implementations.
+provenance = [
+    "dns-cname-chased-within-held-names",
+    "dns-authoritative-zone-miss-carries-the-soa",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --cname=alias.n1.lab,printer.n1.lab --cname=hop1.n1.lab,hop2.n1.lab --cname=hop2.n1.lab,printer.n1.lab --cname=outside.n1.lab,www.example.org --cname=missing.n1.lab,nosuch.n1.lab --server=127.0.0.3 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "n1-cname.pcap"
+pcap_sha256 = "81bc71ceec9e3b4877823f69c9097fe08b38ad2f736271ad7d0ae6817c4d3652"
+frames = "1 and 2 of 12"
+write_up = "linux-bridge-lab.md, experiment 9 -> A CNAME is chased, and the chase stops where the names stop"
+request_bytes = 53
+response_bytes = 85
+
+# The configuration the capture was taken against, narrowed to what
+# this question is a function of. The capture's server held five
+# aliases; the two that this exchange cannot reach -- the chain and the
+# dead ends -- have cases of their own, and a configuration carrying
+# records no question here touches would be a configuration this case
+# does not need to claim was in force.
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["127.0.0.3"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.records]]
+name = "alias.n1.lab"
+cname = "printer.n1.lab"
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections"]
+diverges = ["flags", "ra", "answer-ttls", "message-length"]
+asserts = """
+The measurement this case carries is that an alias to a name the
+server itself holds is **chased**, and that both records come back in
+one authoritative answer rather than the alias alone. Every part of
+that is compared against the bytes: NOERROR, `aa` set, the question
+restated, two answer records and no authority record, and the two
+records themselves in order -- `alias.n1.lab. IN CNAME printer.n1.lab.`
+followed by `printer.n1.lab. IN A 10.0.0.31`.
+
+The order is the assertion most worth having and it is what
+`answer-records` compares, the comparison being a list in order. An
+implementation that returned the address first, or the alias alone and
+an empty address, would pass an answer-count comparison and fail here.
+
+`answer-names-the-question` is deliberately **not** in the agreed list,
+although every other answering DNS case asserts it. A chase's second
+record is owned by the target and not by the question, which is the
+whole shape of a chain; an agreement that held here would be an
+agreement that could not tell a chase from a reply naming the wrong
+host.
+
+The authority section being empty is worth a word, because the sibling
+NODATA and NXDOMAIN cases carry an SOA there in teneral's answer and
+diverge from the capture over it. Here the name exists and answers, so
+there is nothing to say how long an absence is good for, and the two
+implementations agree on an empty authority section for the first time
+in this corpus.
+
+Four fields diverge, and they are the four every answering DNS case in
+this corpus diverges on, for the reasons set out in full on
+`dns-local-name-answered-authoritatively`: `ra` and the flags word that
+holds it, which is a defect recorded rather than hidden -- recursion is
+available on a network with an upstream and teneral clears the bit
+anyway; `answer-ttls`, where the reference publishes a locally-served
+name at 0 and teneral publishes an operator's record at the zone's own
+lifetime; and `message-length`, where the reference writes two owner
+names as pointers and hickory writes them out in full.
+"""

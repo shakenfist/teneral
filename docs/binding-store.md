@@ -221,10 +221,13 @@ questions that make a dotted quad wrong -- the lowest free address
 in a span, and whether a span contains an address -- are never asked
 of a record's data. What *is* asked is equality, which is why the
 data is part of the record's key, and the column has to be able to
-hold whatever a later record type's data turns out to be. What keeps
-the equality sound is that the text is canonical: an address record's
-data is parsed as an address on the way in and written back as the
-one rendering of it, so `10.0.0.5` cannot become two rows.
+hold whatever the next record type's data turns out to be -- which it
+has already had to do twice. What keeps the equality sound is that the
+text is canonical: the data is parsed according to the record's type
+on the way in and written back as the one rendering of it, so
+`10.0.0.5` cannot become two rows, an alias is held lower case and
+without a trailing dot, and a text record's character-strings are held
+as one quoted line.
 
 Every configured row carries a `cursor_seq`, the sequence number of
 the event the write that produced its state emitted. A reader gets
@@ -394,12 +397,19 @@ configurations of one thing with nothing saying which a query would
 match. A name the wire format could not carry -- an empty label, a
 label over 63 octets, a name over 255 octets once each label's length
 byte is counted -- is refused where it arrives rather than stored and
-discovered by whatever tried to answer from it. The accepted
-character set is narrower than the wire format's, being letters,
-digits and hyphens with no leading or trailing hyphen: the only
-record type the store holds is a host's address, so a name that
-cannot be a host name would be a record configured for a query that
-never arrives.
+discovered by whatever tried to answer from it.
+
+The accepted character set is narrower than the wire format's, and
+there are two of them rather than one. A name that will be published
+as a host's own -- a binding's, a lease's, the one a client asks for
+in option 12, a zone's suffix, a name in a domain search list -- is
+letters, digits and hyphens with no leading or trailing hyphen, which
+is RFC 1123 section 2.1's rule about a host name. A record's owner
+name and an alias's target may also hold an underscore, in any label,
+because RFC 2181 section 11 says plainly that the letter-digit-hyphen
+rule restricts host names rather than names, and `_acme-challenge` is
+a real record name. The split is two functions rather than one with a
+mode, so that a caller picks a rule by naming it.
 
 The writes refuse such a name and the **reads answer with nothing
 held**, and the asymmetry is deliberate. A query name is chosen by
@@ -1184,13 +1194,14 @@ decide about rather than discover.
   getting its old address back**, the second step of the selection
   order reading the lapsed lease row that the sweep deletes. Whoever
   chooses the sweep interval is choosing both.
-- **The only record type an operator can configure is an address
-  record.** The resource model's example of a static record that is
-  not a host -- an alias to something off-network -- is therefore not
-  writable yet. The constraint is deliberate rather than an omission:
+- **The record types an operator can configure are the address
+  record, the alias and the text record.** `aaaa`, `srv` and `mx` are
+  not writable. The constraint is deliberate rather than an omission:
   a type the store accepted and nothing answered would be a
   configured answer silently never given, so a type arrives in the
-  same change as the code that serves it.
+  same change as the code that serves it -- which is how these three
+  arrived, the constrained column, the record type and the
+  front-end's answer in one commit.
 - **An upstream resolver is reached on the protocol's own port, and
   the resolvers of a network are consulted in address order.** There
   is no port column and no preference column, because no deployment

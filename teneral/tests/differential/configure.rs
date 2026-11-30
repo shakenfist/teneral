@@ -20,8 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use teneral_dhcp::datapath::UNNAMESPACED;
 use teneral_store::{
-    Actor, BindingStore, ClientIdentity, Clock, DhcpOptionCode, RecordData, Selector, SelectorKind,
-    SqliteStore,
+    Actor, BindingStore, ClientIdentity, Clock, DhcpOptionCode, Selector, SelectorKind, SqliteStore,
 };
 
 use crate::corpus::Configuration;
@@ -159,12 +158,7 @@ async fn write(store: &SqliteStore, configuration: &Configuration) -> Result<(),
 
     for record in &configuration.records {
         store
-            .create_static_record(
-                &OPERATOR,
-                network,
-                &record.name,
-                &RecordData::A(record.address),
-            )
+            .create_static_record(&OPERATOR, network, &record.name, &record.data()?)
             .await
             .map_err(|why| format!("cannot create the record {}: {why}", record.name))?;
     }

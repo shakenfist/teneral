@@ -58,6 +58,23 @@ pub enum Error {
         detail: String,
     },
 
+    /// A record an operator configured cannot be carried on the wire.
+    ///
+    /// Configuration rather than traffic, and a case the store's own
+    /// write path is meant to have made impossible: it refuses a name
+    /// the wire format cannot carry and bounds a text record's strings
+    /// to what a character-string can hold. What is left for this
+    /// variant is a row that reached the column some other way, and a
+    /// query for it answers SERVFAIL with this sentence in the log --
+    /// which is the only place an operator could find out that a
+    /// record they configured is not being answered.
+    Record {
+        /// The owner name of the record that would not go on the wire.
+        name: String,
+        /// What about it would not, and why.
+        detail: String,
+    },
+
     /// A forwarder could not be built from a network's upstream
     /// resolvers.
     ///
@@ -92,6 +109,10 @@ impl fmt::Display for Error {
                 f,
                 "the prefix {address}/{length} cannot be served, because {detail}"
             ),
+            Error::Record { name, detail } => write!(
+                f,
+                "the record configured at {name:?} cannot be answered, because {detail}"
+            ),
             Error::Forwarder {
                 network,
                 resolvers,
@@ -112,7 +133,10 @@ impl std::error::Error for Error {
             // Each of these carries what it was told as text rather
             // than as a source, because what it was told came from a
             // library whose error type is not this crate's to expose.
-            Error::Suffix { .. } | Error::Prefix { .. } | Error::Forwarder { .. } => None,
+            Error::Suffix { .. }
+            | Error::Prefix { .. }
+            | Error::Record { .. }
+            | Error::Forwarder { .. } => None,
         }
     }
 }

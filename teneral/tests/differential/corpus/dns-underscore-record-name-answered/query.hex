@@ -1,0 +1,16 @@
+# Header: id 29596, flags 0x0120 (rd, ad), one question, one additional.
+73 9c 01 20 00 01 00 00 00 00 00 01
+
+# Question: _acme-challenge.n1.lab. IN TXT -- a name whose first label
+# begins with an underscore, which no host name may hold and which this
+# store refused outright until the record types arrived that need it.
+0f 5f 61 63 6d 65 2d 63 68 61 6c 6c 65 6e 67 65   # "_acme-challenge"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 10                                      # type TXT
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 8a dd e3 c0 9d f5 2f 77

@@ -181,6 +181,8 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
 pub fn record_type(kind: StoreRecordType) -> RecordType {
     match kind {
         StoreRecordType::A => RecordType::A,
+        StoreRecordType::Cname => RecordType::Cname,
+        StoreRecordType::Txt => RecordType::Txt,
     }
 }
 
@@ -195,6 +197,8 @@ pub fn record_type(kind: StoreRecordType) -> RecordType {
 pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
     match value {
         RecordType::A => Some(StoreRecordType::A),
+        RecordType::Cname => Some(StoreRecordType::Cname),
+        RecordType::Txt => Some(StoreRecordType::Txt),
         RecordType::Unspecified => None,
     }
 }
@@ -206,12 +210,17 @@ pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
 /// leaves as one value, which is what makes a type and a payload that
 /// disagree unrepresentable rather than merely refused: the store
 /// holds `RecordData`, so there is no way to write a record whose data
-/// is not of its type. Exhaustive on the type, so a type this build
-/// comes to serve and has no reading for does not compile.
+/// is not of its type.
+///
+/// Through the store's own parser rather than one written here, which
+/// is what makes the rdata this crate hands over canonical: the store
+/// holds `rdata` as a component of the record's primary key, so a
+/// second reading of an operator's text would be a second spelling of
+/// one record. The refusal it returns is dropped to `None` because
+/// this function's caller already builds the sentence a request is
+/// refused with, naming the type.
 pub fn record_data_from_wire(kind: StoreRecordType, rdata: &str) -> Option<StoreRecordData> {
-    match kind {
-        StoreRecordType::A => rdata.parse().ok().map(StoreRecordData::A),
-    }
+    StoreRecordData::parse(kind, rdata).ok()
 }
 
 /// The record type the store spells `name`, or `None` for a spelling
@@ -225,6 +234,19 @@ pub fn record_type_named(name: &str) -> Option<StoreRecordType> {
     StoreRecordType::ALL
         .into_iter()
         .find(|kind| kind.as_str() == name)
+}
+
+/// Every spelling a record type has, for a message that has to list
+/// them.
+///
+/// Derived from the store's own list rather than written out, so a
+/// refusal naming the types this build serves cannot name a different
+/// set from the one it accepts.
+pub fn record_type_spellings() -> Vec<&'static str> {
+    StoreRecordType::ALL
+        .into_iter()
+        .map(StoreRecordType::as_str)
+        .collect()
 }
 
 /// A DHCP option code, as the wire carries it.

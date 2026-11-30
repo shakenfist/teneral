@@ -1,0 +1,15 @@
+# Header: id 6191, flags 0x0120 (rd, ad), one question, one additional.
+18 2f 01 20 00 01 00 00 00 00 00 01
+
+# Question: outside.n1.lab. IN A -- an alias whose target is a name on
+# the public internet, which this server does not hold.
+07 6f 75 74 73 69 64 65                    # "outside"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 49 76 87 9b 8c 4a db c0

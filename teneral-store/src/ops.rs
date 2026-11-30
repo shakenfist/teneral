@@ -65,8 +65,8 @@ use crate::identity::Epoch;
 use crate::lease;
 use crate::model::{
     AddressRange, Attachment, Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionShape,
-    DhcpOptionValue, Explanation, NameAnswer, NameOrigin, Network, RecordData, StaticRecord,
-    UpstreamResolver, Zone,
+    DhcpOptionValue, Explanation, NameAnswer, NameOrigin, Network, RecordData, RecordType,
+    StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -191,14 +191,17 @@ const RECORD_SEPARATOR: char = '/';
 /// its name, its type and its data, the network being named
 /// separately by both.
 ///
-/// The three are joined with a separator none of them can contain,
-/// which needs no refusal to arrange: a name has been through
-/// [`canonical_dns_name`], so it holds only letters, digits, hyphens
-/// and dots; a type comes from a column constrained to one word; and
-/// the data is rendered by the record's own type, which for an
-/// address is a dotted quad. The attachment identity above has to
-/// refuse its separator instead, because both of its halves are
-/// operator-supplied names with no grammar of their own.
+/// The first two parts cannot contain the separator and that is what
+/// makes this injective: a name has been through
+/// [`canonical_record_name`], so it holds only letters, digits,
+/// hyphens, underscores and dots, and a type comes from a column
+/// constrained to one word. The data, which is the last part, may
+/// contain it -- a text record's character-strings are an operator's
+/// own text and a slash in one is ordinary -- and that costs nothing,
+/// because everything after the second separator is the data. The
+/// attachment identity above has to refuse its separator instead,
+/// because both of its halves are operator-supplied names with no
+/// grammar of their own.
 pub(crate) fn static_record_id(name: &str, data: &RecordData) -> String {
     format!(
         "{name}{RECORD_SEPARATOR}{}{RECORD_SEPARATOR}{}",
@@ -245,22 +248,38 @@ const DNS_NAME_LIMIT: usize = 255;
 const DNS_LABEL_LIMIT: usize = 63;
 
 /// The canonical form of a DNS name, or a sentence saying what is
-/// wrong with it.
+/// wrong with it, with the rule about a label's characters supplied by
+/// the caller.
 ///
-/// This is the one place the grammar is written, and it is stricter
-/// than the wire format in one respect that is worth being plain
-/// about. Everything it refuses for a length -- an empty label, a
-/// label over sixty-three octets, a name that would not fit in
-/// two hundred and fifty-five -- is a name the wire format cannot
-/// carry at all. The character rule is narrower than that: the wire
-/// format carries arbitrary octets in a label, and what is accepted
-/// here is the preferred host name syntax of RFC 1035 section 2.3.1
-/// with RFC 1123 section 2.1's relaxation that a label may begin with
-/// a digit. The narrowing is deliberate, because the only record type
-/// this store holds is a host's address, and a name that cannot be a
-/// host name would be a record configured for a query that will never
-/// arrive. The day a record type that needs an underscore arrives,
-/// the rule relaxes in the same change as the type.
+/// This is where the wire format's own rules are written, once:
+/// everything refused here for a length -- an empty label, a label
+/// over sixty-three octets, a name that would not fit in two hundred
+/// and fifty-five -- is a name the wire format cannot carry at all, so
+/// there is no caller for which a different answer would be right.
+///
+/// **Which characters a label may hold is the one rule that is not
+/// the wire format's, and it is therefore not decided here.** The wire
+/// carries arbitrary octets in a label (RFC 1035 section 2.3.4), and
+/// RFC 2181 section 11 says plainly that the letter-digit-hyphen rule
+/// is a restriction on *host names* rather than on names. So a name an
+/// operator writes as a record's owner or as an alias's target may
+/// hold an underscore, and a name that will be published as a host's
+/// own -- a binding's, a lease's, or the one a client asks for in
+/// option 12 -- may not. Both go through the arithmetic below and
+/// differ in the one rule that differs, which is passed in rather than
+/// branched on: a caller names [`canonical_record_name`] or
+/// [`canonical_host_name`] and gets that rule, where a single function
+/// with a mode would be one place for the wrong caller to be given the
+/// wrong one.
+///
+/// An earlier version of this comment predicted this change. It said
+/// the narrow rule was right "because the only record type this store
+/// holds is a host's address", and that "the day a record type that
+/// needs an underscore arrives, the rule relaxes in the same change as
+/// the type". The alias and the text record arrived in that change,
+/// and `_acme-challenge` is a text record's owner name on the network
+/// that asked for them, so the prediction is spent and the split above
+/// is what it became.
 ///
 /// Three things it does rather than refuses. A trailing dot is
 /// removed, because a name with one and a name without are the same
@@ -272,7 +291,10 @@ const DNS_LABEL_LIMIT: usize = 63;
 /// encoded: the wire carries the encoded form, so that is what an
 /// operator configures, and a store that encoded on the way in would
 /// hand back something nobody wrote.
-fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
+fn canonicalise_dns_name(
+    value: &str,
+    label_characters: fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<String, String> {
     if value.is_empty() {
         return Err("it is empty".to_owned());
     }
@@ -302,15 +324,7 @@ fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
             ));
         }
 
-        if let Some(offending) = label
-            .chars()
-            .find(|c| !c.is_ascii_alphanumeric() && *c != '-')
-        {
-            return Err(format!(
-                "its label {label:?} contains {offending:?}, and a name here is letters, digits \
-                 and hyphens"
-            ));
-        }
+        label_characters(label)?;
 
         if label.starts_with('-') || label.ends_with('-') {
             return Err(format!("its label {label:?} begins or ends with a hyphen"));
@@ -325,6 +339,59 @@ fn canonicalise_dns_name(value: &str) -> std::result::Result<String, String> {
     }
 
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// What one label of a host's own name may hold.
+///
+/// RFC 1035 section 2.3.1's preferred syntax with RFC 1123 section
+/// 2.1's relaxation that a label may begin with a digit: letters,
+/// digits and hyphens. This is the rule for a name that will be
+/// published as a host's -- which is what RFC 1123 restricts -- and
+/// not for a name in general.
+fn host_name_label(label: &str) -> std::result::Result<(), String> {
+    if let Some(offending) = label
+        .chars()
+        .find(|c| !c.is_ascii_alphanumeric() && *c != '-')
+    {
+        return Err(format!(
+            "its label {label:?} contains {offending:?}, and a host's name is letters, digits \
+             and hyphens"
+        ));
+    }
+
+    Ok(())
+}
+
+/// What one label of a record's owner name or an alias's target may
+/// hold.
+///
+/// The host name's characters and the underscore, in any label rather
+/// than only the first. RFC 2181 section 11 is the authority for a
+/// name being allowed to hold a label the host name syntax would not,
+/// and the reference implementation agrees: an underscore was measured
+/// accepted in any label of a configured name, for every record type,
+/// and answered unrewritten
+/// (`dns-underscore-accepted-in-a-configured-record-name`).
+///
+/// The underscore and not arbitrary octets, which is a narrowing with
+/// a reason. A label the wire can carry and this refuses is a name an
+/// operator could configure here and could not type into any tool that
+/// would query it; the underscore is the one such character a real
+/// configuration uses, `_acme-challenge` and the `_service._proto`
+/// shape of a service record being what it is used for. A further one
+/// arrives when something asks, as this one did.
+fn record_name_label(label: &str) -> std::result::Result<(), String> {
+    if let Some(offending) = label
+        .chars()
+        .find(|c| !c.is_ascii_alphanumeric() && *c != '-' && *c != '_')
+    {
+        return Err(format!(
+            "its label {label:?} contains {offending:?}, and a record's name is letters, digits, \
+             hyphens and underscores"
+        ));
+    }
+
+    Ok(())
 }
 
 /// How many octets a name with no trailing dot occupies on the wire,
@@ -345,34 +412,72 @@ pub(crate) fn dns_name_octets(name: &str) -> usize {
     name.split('.').map(|label| label.len() + 1).sum::<usize>() + 1
 }
 
-/// The canonical form of a DNS name a caller is writing, or a refusal
-/// naming what was wrong with it.
+/// The canonical form of a record's owner name or an alias's target, or
+/// a refusal naming what was wrong with it.
 ///
-/// Every write that takes a name goes through here, which is where
-/// `validate_hostname`'s deferral of "which characters a zone will
-/// accept" to "the zones that publish it" is answered. A name the DNS
-/// wire format cannot carry is refused at the boundary rather than
-/// stored and discovered by whatever tried to build an answer out of
-/// it.
-pub(crate) fn canonical_dns_name(what: &'static str, value: &str) -> Result<String> {
+/// One of the two validators the write path has, and the one for a
+/// name that is a name and nothing more: a static record's owner, and
+/// the target a `cname` points at. An underscore in any label is
+/// accepted here, per [`record_name_label`].
+pub(crate) fn canonical_record_name(what: &'static str, value: &str) -> Result<String> {
     validate_name(what, value)?;
 
-    canonicalise_dns_name(value).map_err(|detail| Error::Invalid { what, detail })
+    canonicalise_dns_name(value, record_name_label)
+        .map_err(|detail| Error::Invalid { what, detail })
+}
+
+/// The canonical form of a name that will be published as a host's
+/// own, or a refusal naming what was wrong with it.
+///
+/// The other of the two, and the stricter: a binding's host name, the
+/// name a client asks for in option 12, a name in a domain search
+/// list, and **a zone's suffix**.
+///
+/// The suffix is the one caller of this pair that is neither a record's
+/// name nor a host's, and it takes this rule deliberately. A zone's
+/// suffix is what is appended to a one-label host name to make the name
+/// teneral publishes for a binding or a lease, and RFC 1123 section 2.1
+/// restricts a host name entire rather than its first label -- so a
+/// suffix holding an underscore would make every host name the zone
+/// publishes a name that cannot be a host name, which is exactly the
+/// refusal the strict rule exists for. The relaxation that the alias
+/// and the text record needed is per record name and is unaffected: a
+/// zone whose suffix is letters, digits and hyphens publishes
+/// `_acme-challenge` inside itself without difficulty.
+///
+/// What it costs is a zone whose suffix itself needs an underscore,
+/// and nothing has asked for one. The configuration that looked as
+/// though it had -- a per-name forward for `_acme-challenge` inside an
+/// authoritative suffix, which the implementation this replaces spells
+/// as a zone of its own -- is a forward override here and not a zone,
+/// so the suffix it needs is the enclosing one.
+pub(crate) fn canonical_host_name(what: &'static str, value: &str) -> Result<String> {
+    validate_name(what, value)?;
+
+    canonicalise_dns_name(value, host_name_label).map_err(|detail| Error::Invalid { what, detail })
 }
 
 /// The canonical form of a DNS name a caller is asking about, or
 /// `None` for a value that is not a name at all.
 ///
 /// A read is answered rather than refused, and the asymmetry with the
-/// function above is the point. A query name arrives from the wire,
-/// chosen by whoever sent the packet, and the front-end's question is
-/// "what does this network hold for this name". A name no zone could
-/// hold is answered with nothing held, because the alternative is an
-/// unauthenticated byte on the wire reaching an error path -- and a
-/// store that returned an error there would have the front-end
-/// deciding what to do about a hostile name on its own.
+/// two functions above is the point. A query name arrives from the
+/// wire, chosen by whoever sent the packet, and the front-end's
+/// question is "what does this network hold for this name". A name no
+/// zone could hold is answered with nothing held, because the
+/// alternative is an unauthenticated byte on the wire reaching an error
+/// path -- and a store that returned an error there would have the
+/// front-end deciding what to do about a hostile name on its own.
+///
+/// The record name's character rule and not the host name's, because
+/// this is the read a *query* reaches and the names it has to be able
+/// to look up are the names the store can hold. A query for the text
+/// record at `_acme-challenge.home.example` would otherwise be
+/// answered as a name nothing holds, which is a record an operator
+/// configured and no query could reach -- and the relaxation this
+/// change is for would have been undone on the read path.
 fn dns_name_read(value: &str) -> Option<String> {
-    canonicalise_dns_name(value).ok()
+    canonicalise_dns_name(value, record_name_label).ok()
 }
 
 /// The canonical form of a name a client asked to be called, or
@@ -391,22 +496,34 @@ fn dns_name_read(value: &str) -> Option<String> {
 /// store would not hold as a selector value.
 ///
 /// One label, which is the whole of the difference from the names an
-/// operator writes. Everything else -- the character set, the hyphen
-/// rule, the sixty-three octets -- is [`canonicalise_dns_name`]'s and
-/// is not restated here, so there is one grammar in this crate rather
-/// than two that could drift. The dot is refused before that function
-/// sees the value, because what it would otherwise do with `kettle.`
-/// is strip the dot and accept it, and with `me.lan` is accept a
-/// two-label name. That refusal is the guarantee that matters most:
-/// the zone's suffix is appended by whatever publishes the name, so a
-/// client that cannot send a dot cannot place itself inside another
-/// zone, deeper in its own, or at the top of one.
+/// operator writes. Everything else -- the hyphen rule, the sixty-three
+/// octets -- is [`canonicalise_dns_name`]'s and is not restated here,
+/// so there is one grammar in this crate rather than two that could
+/// drift. The dot is refused before that function sees the value,
+/// because what it would otherwise do with `kettle.` is strip the dot
+/// and accept it, and with `me.lan` is accept a two-label name. That
+/// refusal is the guarantee that matters most: the zone's suffix is
+/// appended by whatever publishes the name, so a client that cannot
+/// send a dot cannot place itself inside another zone, deeper in its
+/// own, or at the top of one.
+///
+/// The character rule is the host name's, and deliberately not the
+/// record name's that [`dns_name_read`] takes. A name a client asks for
+/// is published as that host's own name, so RFC 1123 section 2.1
+/// applies to it -- and an underscore is refused here even though the
+/// reference implementation was measured accepting one from a client,
+/// echoing it back, writing it to its lease file and publishing it
+/// forward and reverse without a word in its log
+/// (`dhcp-underscore-accepted-in-a-client-supplied-name`). That is
+/// teneral choosing the specification over the reference's behaviour,
+/// which the differential corpus records as a divergence rather than
+/// omitting.
 pub fn client_name(value: &str) -> Option<String> {
     if value.contains('.') {
         return None;
     }
 
-    dns_name_read(value)
+    canonicalise_dns_name(value, host_name_label).ok()
 }
 
 /// The canonical form of a client's name for a write, or a refusal
@@ -416,32 +533,237 @@ pub fn client_name(value: &str) -> Option<String> {
 /// callers that are not a packet. A front-end drops a name it cannot
 /// use and so never reaches this; a consumer writing a lease through
 /// the store directly gets the sentence, which is the same division
-/// [`canonical_dns_name`] and [`dns_name_read`] draw for the names an
+/// [`canonical_host_name`] and [`dns_name_read`] draw for the names an
 /// operator configures.
-fn canonical_client_name(value: &str) -> Result<String> {
-    const WHAT: &str = "client name";
-
-    validate_name(WHAT, value)?;
+fn canonical_client_name(what: &'static str, value: &str) -> Result<String> {
+    validate_name(what, value)?;
 
     if value.contains('.') {
         return Err(Error::Invalid {
-            what: WHAT,
+            what,
             detail: format!(
-                "{value:?} has more than one label, and the name a client asks for is one \
-                 label with its zone's suffix appended on the way out"
+                "{value:?} has more than one label, and a name published inside a zone is one \
+                 label with that zone's suffix appended on the way out"
             ),
         });
     }
 
-    canonicalise_dns_name(value).map_err(|detail| Error::Invalid { what: WHAT, detail })
+    canonicalise_dns_name(value, host_name_label).map_err(|detail| Error::Invalid { what, detail })
 }
 
 /// The name a lease is to be written with, canonical, or nothing.
 pub(crate) fn canonical_lease_hostname(hostname: Option<&str>) -> Result<Option<String>> {
     match hostname {
-        Some(hostname) => Ok(Some(canonical_client_name(hostname)?)),
+        Some(hostname) => Ok(Some(canonical_client_name("client name", hostname)?)),
         None => Ok(None),
     }
+}
+
+/// The longest one character-string of a text record may be, in
+/// octets.
+///
+/// RFC 1035 section 3.3: a character-string is a single length octet
+/// followed by that many characters, so a longer string is one the
+/// format has no way to describe. A text record carrying more than
+/// this is written as several strings in one record, which is what the
+/// format is for and what the reference implementation was measured
+/// doing with two (`dns-txt-rdata-is-character-strings`).
+const TXT_STRING_LIMIT: usize = 255;
+
+/// The longest the whole rdata of one record may be, in octets.
+///
+/// `rdlength` is sixteen bits (RFC 1035 section 4.1.3), so a record
+/// whose data exceeds this cannot say how long it is. Nothing a
+/// household configures comes near it; it is here because the bound
+/// exists and a store that did not hold a value to it would be storing
+/// a record no answer could be built from.
+const TXT_RDATA_LIMIT: usize = 65_535;
+
+/// The record a type and the text an operator wrote describe, or a
+/// sentence saying what is wrong with the text.
+///
+/// The one place a record's data is parsed, and therefore the one
+/// place its canonical rendering is decided: everything the store
+/// writes to the `rdata` column has been through here and back out
+/// through [`RecordData::rdata`], so one configured record is one row.
+/// That matters more for a record than for most values, because
+/// `rdata` is a component of the table's primary key.
+///
+/// Exhaustive on the type, so a type this store comes to hold and has
+/// no reading for does not compile.
+pub(crate) fn parse_record_data(
+    kind: RecordType,
+    rdata: &str,
+) -> std::result::Result<RecordData, String> {
+    match kind {
+        RecordType::A => rdata
+            .parse()
+            .map(RecordData::A)
+            .map_err(|_| format!("{rdata:?} is not an IPv4 address")),
+        // A target is a name and nothing more, so it takes the record
+        // name's rule: an alias may point at `_acme-challenge.example`
+        // as readily as at a host. It is deliberately not required to
+        // be inside one of the network's zones -- a target outside them
+        // is the case a chase stops at, answered with the alias alone.
+        RecordType::Cname => canonicalise_dns_name(rdata, record_name_label).map(RecordData::Cname),
+        RecordType::Txt => parse_character_strings(rdata).map(RecordData::Txt),
+    }
+}
+
+/// The character-strings a text record's presentation form describes,
+/// or a sentence saying what is wrong with it.
+///
+/// RFC 1035 section 5.1's syntax, read rather than invented: strings
+/// separated by spaces, each either quoted or a bare run of
+/// non-space characters, with `\"` and `\\` the two escapes a quoted
+/// string may carry. An operator writing `hello` gets one string and
+/// one writing `"one" "two"` gets two, which is the distinction the
+/// format exists to make and the one the reference implementation was
+/// measured carrying inside a single record.
+///
+/// Three refusals, each because the alternative is a record that is
+/// stored and cannot be answered or cannot be read back.
+///
+/// A string over [`TXT_STRING_LIMIT`] octets, because the length
+/// travels in one octet. The bound is octets and not characters: a
+/// multibyte character costs what it costs on the wire, which is what
+/// the length octet counts.
+///
+/// A control character anywhere, which RFC 1035 would have escaped as
+/// `\DDD` and this does not. Two reasons, and the second is the one
+/// that decides it: an operator typing a control character into a text
+/// record is a configuration nothing has asked for, and admitting the
+/// `\DDD` escape would admit octet sequences that are not text at all
+/// -- which the column could hold and a `String` could not, so the
+/// value would not survive being read back. A newline in particular is
+/// how one log line becomes two that both look well-formed, which is
+/// what `validate_name` refuses for the same reason.
+///
+/// And a list with nothing in it, because RFC 1035 section 3.3.14
+/// makes the rdata one or more character-strings. `""` is a different
+/// thing and is accepted: that is one string, empty, and one octet of
+/// rdata.
+fn parse_character_strings(value: &str) -> std::result::Result<Vec<String>, String> {
+    let mut strings: Vec<String> = Vec::new();
+    let mut characters = value.chars().peekable();
+
+    loop {
+        while characters.peek() == Some(&' ') {
+            characters.next();
+        }
+        if characters.peek().is_none() {
+            break;
+        }
+
+        let string = if characters.peek() == Some(&'"') {
+            characters.next();
+            let mut taken = String::new();
+            loop {
+                match characters.next() {
+                    None => {
+                        return Err(format!(
+                            "its quoted string {taken:?} is never closed by a second quote"
+                        ));
+                    }
+                    Some('"') => break,
+                    Some('\\') => match characters.next() {
+                        Some(escaped @ ('"' | '\\')) => taken.push(escaped),
+                        Some(other) => {
+                            return Err(format!(
+                                "it escapes {other:?}, and the only escapes a string here \
+                                 carries are a quote and a backslash"
+                            ));
+                        }
+                        None => {
+                            return Err("it ends in a backslash with nothing after it".to_owned());
+                        }
+                    },
+                    Some(other) => taken.push(other),
+                }
+            }
+            taken
+        } else {
+            let mut taken = String::new();
+            while let Some(&character) = characters.peek() {
+                if character == ' ' {
+                    break;
+                }
+                if character == '"' || character == '\\' {
+                    return Err(format!(
+                        "it holds {character:?} inside an unquoted string; a string carrying \
+                         one is written in quotes"
+                    ));
+                }
+                taken.push(character);
+                characters.next();
+            }
+            taken
+        };
+
+        if let Some(control) = string.chars().find(|character| character.is_control()) {
+            return Err(format!(
+                "its string {string:?} holds the control character {control:?}, which a record \
+                 here does not carry"
+            ));
+        }
+
+        if string.len() > TXT_STRING_LIMIT {
+            return Err(format!(
+                "its string {string:?} is {} octets long, and one character-string cannot \
+                 exceed {TXT_STRING_LIMIT}; write a longer value as several strings",
+                string.len()
+            ));
+        }
+
+        strings.push(string);
+    }
+
+    if strings.is_empty() {
+        return Err(
+            "it holds no string at all, and a text record carries one or more of them".to_owned(),
+        );
+    }
+
+    let rdata = strings.iter().map(|string| 1 + string.len()).sum::<usize>();
+    if rdata > TXT_RDATA_LIMIT {
+        return Err(format!(
+            "its strings occupy {rdata} octets, and one record's data cannot exceed \
+             {TXT_RDATA_LIMIT}"
+        ));
+    }
+
+    Ok(strings)
+}
+
+/// A record's data in the one form the column holds, or a refusal
+/// naming what was wrong with it.
+///
+/// Every write that takes a record goes through here, and the shape is
+/// deliberately a round trip: the value is rendered and parsed again,
+/// so what reaches the column is whatever [`parse_record_data`]
+/// produces rather than whatever a caller built. That matters because
+/// the type is public and a caller can construct a `RecordData`
+/// directly -- `Cname("PRINTER.LAN.")` and `Txt` with a string too
+/// long for a character-string are both representable, and neither is
+/// something the column may hold. Canonicalising on the way in is what
+/// keeps one configured record one row, `rdata` being a component of
+/// the key, and it is where an operator is present to be told which
+/// part of the value would not do.
+pub(crate) fn canonical_record_data(data: &RecordData) -> Result<RecordData> {
+    RecordData::parse(data.record_type(), &data.rdata())
+}
+
+/// A record's data as the column holds it for a read, or `None` for a
+/// value no row could carry.
+///
+/// The read-path half of [`canonical_record_data`], and the asymmetry
+/// is [`dns_name_read`]'s: a read is answered rather than refused, so
+/// a caller asking about a record the store could not hold is told
+/// that it holds none. The canonicalisation is the same, which is what
+/// lets a caller ask with the spelling it typed and find the row the
+/// write canonicalised.
+fn record_data_read(data: &RecordData) -> Option<RecordData> {
+    canonical_record_data(data).ok()
 }
 
 /// The longest an option's value may be, in octets.
@@ -534,10 +856,17 @@ fn parse_address_list(value: &str) -> std::result::Result<Vec<Ipv4Addr>, String>
 /// domain name, so the labels, their length and the name's own length
 /// are [`canonicalise_dns_name`]'s rules, and the lower case and the
 /// stripped trailing dot are what make the stored value canonical.
+///
+/// The host name's character rule, which is the stricter of the two.
+/// A search list is what a client appends to a name a person typed in
+/// order to reach a host, and RFC 3397 section 2 carries the names in
+/// RFC 1035 section 3.1's encoding of a host name -- so the relaxation
+/// a record's owner name gets would admit a suffix no host could be
+/// reached under.
 fn parse_name_list(value: &str) -> std::result::Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in option_entries(value, OPTION_LIST_SEPARATOR)? {
-        names.push(canonicalise_dns_name(entry)?);
+        names.push(canonicalise_dns_name(entry, host_name_label)?);
     }
 
     Ok(names)
@@ -660,7 +989,7 @@ pub(crate) fn parse_dhcp_option_value(
 /// The value an operator is configuring for `code`, parsed and
 /// canonical, or a refusal naming the code and what was wrong.
 ///
-/// [`canonical_dns_name`]'s bargain, for a different kind of value: a
+/// [`canonical_record_name`]'s bargain, for a different kind of value: a
 /// value the front-end could not encode is refused at the boundary,
 /// at the moment an operator is present to be told, rather than
 /// stored and discovered by whatever tried to build a packet out of
@@ -1604,6 +1933,9 @@ pub(crate) fn static_record(
     let Some(name) = dns_name_read(name) else {
         return Ok(None);
     };
+    let Some(data) = record_data_read(data) else {
+        return Ok(None);
+    };
 
     let mut statement = conn
         .prepare_cached(&format!(
@@ -1647,21 +1979,22 @@ pub(crate) fn static_record(
 // the next query with nothing swept and nothing restarted.
 // ---------------------------------------------------------------------
 
-/// The addresses a set of static records answers with, and the
-/// furthest on of their positions.
+/// What a set of static records answers with, and the furthest on of
+/// their positions.
 ///
-/// Every record this store holds is an address record, so the match
-/// is exhaustive rather than a filter; a type that is not an address
-/// arriving here is a type whose answer has to be decided rather than
-/// silently dropped, and the compiler is what will say so.
-fn addresses_of(records: &[StaticRecord]) -> (Vec<Ipv4Addr>, Option<Cursor>) {
-    let mut addresses = Vec::with_capacity(records.len());
+/// Every record is carried through whatever its type, and the order is
+/// the one the read already produced -- by type and then by data,
+/// which is the table's key. The filtering by type belongs to the
+/// caller that has a question about a type: an address query, a text
+/// query, a reverse probe. A function here that kept only the
+/// addresses would be the place a second record type goes missing
+/// without anything saying so, which is what this one used to be.
+fn records_of(records: &[StaticRecord]) -> (Vec<RecordData>, Option<Cursor>) {
+    let mut held = Vec::with_capacity(records.len());
     let mut furthest: Option<Cursor> = None;
 
     for record in records {
-        match record.data {
-            RecordData::A(address) => addresses.push(address),
-        }
+        held.push(record.data.clone());
 
         if furthest
             .as_ref()
@@ -1671,9 +2004,7 @@ fn addresses_of(records: &[StaticRecord]) -> (Vec<Ipv4Addr>, Option<Cursor>) {
         }
     }
 
-    addresses.sort_unstable();
-
-    (addresses, furthest)
+    (held, furthest)
 }
 
 /// Who holds the one-label name `name` in this network, if anybody.
@@ -1723,12 +2054,19 @@ pub(crate) fn client_name_holder(
             &format!("{label}.{}", zone.suffix),
         )?);
     }
-    if let (addresses, Some(cursor)) = addresses_of(&records) {
+    // Any record and not only an address record, which is the whole
+    // of what widening the type column changed here. A label an
+    // operator wrote an alias or a text record at is a label the
+    // operator has taken, so a client asking for it is not told it has
+    // it -- where a test for addresses alone would have handed the
+    // label to the client and left the operator's own record
+    // unanswered.
+    if let (held, Some(cursor)) = records_of(&records) {
         return Ok(Some(NameAnswer {
             network: reading.network.to_owned(),
             name: label,
             origin: NameOrigin::StaticRecord,
-            addresses,
+            records: held,
             cursor,
         }));
     }
@@ -1762,7 +2100,11 @@ pub(crate) fn client_name_holder(
         })
         .map_err(storage("reading the bindings holding a name"))?;
 
-    let mut addresses = Vec::new();
+    // One address record per binding that carries the name. An
+    // address is the whole of what a projection can say about a name,
+    // which is why there is no alias or text record here and no way
+    // for a binding to produce one.
+    let mut held = Vec::new();
     let mut furthest: Option<Cursor> = None;
     for row in rows {
         let (hostname, address, network, cursor_seq) =
@@ -1779,14 +2121,14 @@ pub(crate) fn client_name_holder(
         {
             furthest = Some(cursor);
         }
-        addresses.push(address);
+        held.push(RecordData::A(address));
     }
     if let Some(cursor) = furthest {
         return Ok(Some(NameAnswer {
             network: reading.network.to_owned(),
             name: label,
             origin: NameOrigin::Binding,
-            addresses,
+            records: held,
             cursor,
         }));
     }
@@ -1807,7 +2149,7 @@ pub(crate) fn client_name_holder(
 
 /// What this network answers for the owner name `name`, if anything.
 ///
-/// The forward probe: one name, the addresses it answers with, and
+/// The forward probe: one name, the records it answers with, and
 /// which of the three sources they came from, so that a caller
 /// building a reply can give a record from a lease a different
 /// lifetime from one an operator configured without asking a second
@@ -1830,12 +2172,12 @@ pub(crate) fn published_name(
     // which is how it is stored, and it answers whatever shape the
     // name is: a record may be deeper in a zone than one label.
     let records = static_records_named(conn, reading, &name)?;
-    if let (addresses, Some(cursor)) = addresses_of(&records) {
+    if let (held, Some(cursor)) = records_of(&records) {
         return Ok(Some(NameAnswer {
             network: reading.network.to_owned(),
             name,
             origin: NameOrigin::StaticRecord,
-            addresses,
+            records: held,
             cursor,
         }));
     }
@@ -1907,7 +2249,7 @@ pub(crate) fn published_address(
         // operator's record has taken answers nothing here, because
         // asking forward for it answers nothing there.
         if let Some(answer) = published_name(conn, reading, now, &candidate)?
-            && answer.addresses.contains(&address)
+            && answer.addresses().contains(&address)
         {
             return Ok(Some(answer));
         }
@@ -3136,17 +3478,32 @@ pub(crate) fn delete_address_range(
     ))
 }
 
-/// Refuse a hostname the store would not be able to report back.
+/// Refuse a hostname this network could not publish.
 ///
-/// The same three rules every other name gets, and no more. A
-/// hostname has a stricter grammar than this -- labels, lengths,
-/// which characters a zone will accept -- and that grammar belongs
-/// with the zones that publish it rather than here, where refusing a
-/// name on a rule the DNS side has not been written yet would be
-/// guessing at it.
+/// The host name's own grammar, which is the same grammar the name a
+/// client asks for goes through: one label, letters, digits and
+/// hyphens, inside the lengths the wire format can carry. **This was
+/// three rules weaker, and the comment that stood here said the
+/// stricter grammar "belongs with the zones that publish it rather
+/// than here, where refusing a name on a rule the DNS side has not
+/// been written yet would be guessing at it."** That was right when
+/// the DNS side had no rule to borrow. It now has two, and the
+/// consequence of leaving this weak was a silent one: a binding whose
+/// hostname was `kettle_1` or `me.lan` was accepted, stored, and then
+/// skipped by the read that publishes it -- a name an operator
+/// configured, that no query is ever answered from, and that nothing
+/// anywhere said a word about.
+///
+/// So it is refused here, where an operator is standing, and the rule
+/// it is refused on is the host name's rather than the record name's:
+/// a binding's hostname is published as that host's own name, which is
+/// what RFC 1123 section 2.1 restricts. The value is still stored as
+/// the operator typed it -- the lowering happens on the read, which is
+/// where a binding's hostname has always been compared -- so this
+/// refuses a name without changing what a binding holds.
 fn validate_hostname(hostname: Option<&str>) -> Result<()> {
     match hostname {
-        Some(hostname) => validate_name("hostname", hostname),
+        Some(hostname) => canonical_client_name("hostname", hostname).map(|_| ()),
         None => Ok(()),
     }
 }
@@ -3501,10 +3858,16 @@ pub(crate) fn delete_binding(
 /// a plain "ends with" would accept, and it is why this is not a
 /// `LIKE` on its own.
 ///
-/// The pattern is built from a stored suffix and the parameter from a
-/// canonical name, and neither can hold a `LIKE` wildcard: both have
-/// been through [`canonical_dns_name`], so they hold only letters,
-/// digits, hyphens and dots, and `_` and `%` are impossible in them.
+/// The **pattern** side of the `LIKE` is built from a stored zone
+/// suffix, and that is what makes this safe rather than the parameter:
+/// a suffix has been through [`canonical_host_name`], so it holds only
+/// letters, digits, hyphens and dots, and `_` and `%` -- the two
+/// wildcards -- are impossible in it. The parameter is the value being
+/// matched, where a wildcard means nothing, so a record name holding
+/// an underscore is matched literally and the relaxation
+/// [`canonical_record_name`] allows costs this statement nothing. The
+/// two sides being different grammars is the point; swapping them
+/// would make `_` in a record name match any character.
 const ZONE_FOR_NAME: &str = "SELECT suffix FROM zone
      WHERE network = ?1 AND (?2 = suffix OR ?2 LIKE '%.' || suffix)
      ORDER BY length(suffix) DESC LIMIT 1";
@@ -3512,10 +3875,93 @@ const ZONE_FOR_NAME: &str = "SELECT suffix FROM zone
 /// A record inside a zone, where the *zone* is the parameter: the
 /// same comparison as above with the two sides swapped, because this
 /// caller has the zone and wants a record rather than the other way
-/// round.
+/// round. The pattern is still built from the suffix, so the reasoning
+/// above about which side a wildcard could reach is unchanged.
 const RECORD_INSIDE_ZONE: &str = "SELECT name FROM static_record
      WHERE network = ?1 AND (name = ?2 OR name LIKE '%.' || ?2)
      ORDER BY name LIMIT 1";
+
+/// The types a network already holds records of at one name.
+///
+/// The question RFC 1034 section 3.6.2 makes the write path ask: an
+/// alias may not share a node with any other data. Distinct types
+/// rather than rows, because the rule is about what kinds are there
+/// and a name legitimately holds several records of one kind.
+const RECORD_TYPES_AT_NAME: &str =
+    "SELECT DISTINCT type FROM static_record WHERE network = ?1 AND name = ?2 ORDER BY type";
+
+/// Refuse a record that would share a name with an alias, in either
+/// direction.
+///
+/// RFC 1034 section 3.6.2: "If a CNAME RR is present at a node, no
+/// other data should be present." The store's key is
+/// `(network, name, type, rdata)` and would hold both perfectly
+/// happily, so the rule is the write path's to enforce -- and it is
+/// enforced in both directions, because an operator writes the two
+/// records in whichever order they happen to write them and a rule
+/// that held in only one would be a rule that depended on that order.
+///
+/// A second alias at a name holding one is refused too, by the same
+/// sentence read the same way: an alias is other data as far as an
+/// existing alias is concerned, two of them at one name would make
+/// "the canonical name of this name" two answers, and a chase would
+/// have to pick one by row order.
+///
+/// What this cannot reach is a collision with a *projected* name --
+/// one a binding or a lease contributes -- because that is not a row
+/// in this table and the set of them changes without anything being
+/// written here. The precedence between an operator's record and a
+/// projection is therefore where it was already decided, on the read
+/// path, and an operator's alias wins there exactly as an operator's
+/// address record does.
+fn require_no_alias_collision(
+    transaction: &Transaction<'_>,
+    network: &str,
+    name: &str,
+    data: &RecordData,
+) -> Result<()> {
+    let mut statement = transaction
+        .prepare_cached(RECORD_TYPES_AT_NAME)
+        .map_err(storage("preparing a read of the types held at a name"))?;
+    let rows = statement
+        .query_map(params![network, name], |row| row.get::<_, String>(0))
+        .map_err(storage("reading the types held at a name"))?;
+
+    let mut held = Vec::new();
+    for row in rows {
+        held.push(row.map_err(storage("reading a type held at a name"))?);
+    }
+
+    let writing_alias = data.record_type() == RecordType::Cname;
+    let alias_held = held.iter().any(|kind| kind == RecordType::Cname.as_str());
+
+    let conflict = if writing_alias {
+        held.first().map(|kind| {
+            format!(
+                "the network {network} already holds a record of type {kind} at {name}, and RFC \
+                 1034 section 3.6.2 allows no other data at a name an alias is held at"
+            )
+        })
+    } else if alias_held {
+        Some(format!(
+            "the network {network} already holds a record of type {} at {name}, and RFC 1034 \
+             section 3.6.2 allows no other data at a name an alias is held at",
+            RecordType::Cname
+        ))
+    } else {
+        None
+    };
+
+    if let Some(held_by) = conflict {
+        return Err(Error::Conflict {
+            kind: STATIC_RECORD,
+            id: static_record_id(name, data),
+            held_by,
+        });
+    }
+
+    Ok(())
+}
 
 /// Refuse a record whose name falls inside none of its network's
 /// zones.
@@ -3546,7 +3992,7 @@ pub(crate) fn create_zone(
     suffix: &str,
     ttl_seconds: i64,
 ) -> Result<Cursor> {
-    let suffix = canonical_dns_name("zone suffix", suffix)?;
+    let suffix = canonical_host_name("zone suffix", suffix)?;
     validate_ttl_seconds(ttl_seconds)?;
 
     let now = writing.clock.unix_seconds();
@@ -3612,7 +4058,7 @@ pub(crate) fn update_zone(
     expected: &Cursor,
     ttl_seconds: i64,
 ) -> Result<Cursor> {
-    let suffix = canonical_dns_name("zone suffix", suffix)?;
+    let suffix = canonical_host_name("zone suffix", suffix)?;
     validate_ttl_seconds(ttl_seconds)?;
 
     let now = writing.clock.unix_seconds();
@@ -3667,7 +4113,7 @@ pub(crate) fn delete_zone(
     suffix: &str,
     expected: &Cursor,
 ) -> Result<Cursor> {
-    let suffix = canonical_dns_name("zone suffix", suffix)?;
+    let suffix = canonical_host_name("zone suffix", suffix)?;
 
     let now = writing.clock.unix_seconds();
     let transaction = conn
@@ -3747,7 +4193,8 @@ pub(crate) fn create_static_record(
     name: &str,
     data: &RecordData,
 ) -> Result<Cursor> {
-    let name = canonical_dns_name("record name", name)?;
+    let name = canonical_record_name("record name", name)?;
+    let data = &canonical_record_data(data)?;
 
     let now = writing.clock.unix_seconds();
     let transaction = conn
@@ -3756,6 +4203,7 @@ pub(crate) fn create_static_record(
 
     require_network(&transaction, network)?;
     require_zone_for(&transaction, network, &name)?;
+    require_no_alias_collision(&transaction, network, &name, data)?;
 
     let sequence = event_static_record_written(&transaction, writing, network, &name, data, now)?;
 
@@ -3804,7 +4252,8 @@ pub(crate) fn delete_static_record(
     data: &RecordData,
     expected: &Cursor,
 ) -> Result<Cursor> {
-    let name = canonical_dns_name("record name", name)?;
+    let name = canonical_record_name("record name", name)?;
+    let data = &canonical_record_data(data)?;
 
     let now = writing.clock.unix_seconds();
     let transaction = conn
@@ -4208,8 +4657,8 @@ pub(crate) fn sequence_as_position(sequence: i64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        attachment_id, canonical_dns_name, canonical_lease_hostname, client_name, validate_name,
-        validate_name_part,
+        attachment_id, canonical_host_name, canonical_lease_hostname, canonical_record_name,
+        client_name, validate_name, validate_name_part,
     };
     use crate::error::Error;
 
@@ -4228,7 +4677,7 @@ mod tests {
             ("0leading-digit.lan", "0leading-digit.lan"),
         ] {
             assert_eq!(
-                canonical_dns_name("zone suffix", written).unwrap(),
+                canonical_host_name("zone suffix", written).unwrap(),
                 canonical,
                 "{written}"
             );
@@ -4246,6 +4695,10 @@ mod tests {
         let deep = ["a"; 128].join(".");
         assert_eq!(deep.len(), 255);
 
+        // The length and shape rules are the wire format's, so both
+        // validators refuse these and the loop asserts both: a rule
+        // that moved into one of them would be a rule the other had
+        // quietly lost.
         for refused in [
             "",
             ".",
@@ -4253,23 +4706,75 @@ mod tests {
             "..",
             &"a".repeat(64),
             &deep,
-            "under_score.lan",
             "-leading.lan",
             "trailing-.lan",
             "pr\u{00ed}nter.lan",
         ] {
             assert!(
                 matches!(
-                    canonical_dns_name("record name", refused),
+                    canonical_record_name("record name", refused),
                     Err(Error::Invalid { .. })
                 ),
-                "{refused:?} was accepted"
+                "{refused:?} was accepted as a record name"
+            );
+            assert!(
+                matches!(
+                    canonical_host_name("zone suffix", refused),
+                    Err(Error::Invalid { .. })
+                ),
+                "{refused:?} was accepted as a host name"
             );
         }
 
         // And the boundary is where it says it is: sixty-three octets
         // is a label and sixty-four is not.
-        assert!(canonical_dns_name("record name", &"a".repeat(63)).is_ok());
+        assert!(canonical_record_name("record name", &"a".repeat(63)).is_ok());
+    }
+
+    #[test]
+    fn an_underscore_is_a_record_names_business_and_not_a_host_names() {
+        // The one rule the two validators differ on, asserted from
+        // both sides in one test so that a change to either fails
+        // here. A record's owner name may hold an underscore in any
+        // label -- RFC 2181 section 11, and the reference
+        // implementation was measured agreeing -- and a name that will
+        // be published as a host's own may not, per RFC 1123 section
+        // 2.1.
+        for accepted in [
+            "_acme-challenge.example",
+            "_acme-challenge.host.example",
+            "mid._sub.example",
+            "_under.example",
+        ] {
+            assert!(
+                canonical_record_name("record name", accepted).is_ok(),
+                "{accepted:?} was refused as a record name"
+            );
+            assert!(
+                matches!(
+                    canonical_host_name("zone suffix", accepted),
+                    Err(Error::Invalid { .. })
+                ),
+                "{accepted:?} was accepted as a host name"
+            );
+        }
+
+        // The refusal says which character and whose rule it is,
+        // because an operator reading it is deciding whether they
+        // wanted a record or a host.
+        let refusal = canonical_host_name("zone suffix", "_acme-challenge.example").unwrap_err();
+        match refusal {
+            Error::Invalid { detail, .. } => {
+                assert!(detail.contains('_'), "{detail}");
+                assert!(detail.contains("host's name"), "{detail}");
+            }
+            other => panic!("the refusal was {other:?}"),
+        }
+
+        // And a client's own name, which is the read path's half of
+        // the same split: one label, and the host name's characters.
+        assert_eq!(client_name("kettle"), Some("kettle".to_owned()));
+        assert_eq!(client_name("kettle_1"), None);
     }
 
     #[test]

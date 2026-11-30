@@ -607,7 +607,14 @@ async fn a_query_name_no_zone_could_hold_is_denied_rather_than_erroring() {
 
     let served = lab.serve().await;
 
-    for name in ["under_score.lan", "-leading.lan", "trailing-.lan"] {
+    // A character outside either rule, a leading hyphen and a trailing
+    // one: three names the grammar refuses whichever of its two
+    // character rules is applied, so none of them depends on the split
+    // between a record's name and a host's. An underscore is
+    // deliberately *not* here any more -- it is a legal record name,
+    // and what it gets is the ordinary denial of a name nothing holds,
+    // asserted where the text record that uses one is.
+    for name in ["pr!nter.lan", "-leading.lan", "trailing-.lan"] {
         for listener in [&served.alpha, &served.beta] {
             let reply = listener.reply(name, RecordType::A).await;
 
@@ -1310,4 +1317,396 @@ async fn a_miss_inside_a_published_zone_is_not_forwarded_although_the_network_fo
     for upstream in [&alpha_upstream, &beta_upstream] {
         upstream.asked_nothing();
     }
+}
+
+/// The alias every chase test asks about.
+const ALIAS: &str = "www.lan";
+
+/// A name inside the zone that no test configures, for the chase that
+/// stops at a target the network does not hold.
+const MISSING: &str = "nothing.lan";
+
+#[tokio::test]
+async fn an_alias_is_chased_within_the_networks_own_zones_and_both_records_come_back() {
+    // What a chase is for, and the half the reference implementation
+    // agrees with: the alias and the target's address in one
+    // authoritative answer, so a resolver does not have to ask again
+    // (`dns-cname-chased-within-held-names`).
+    let lab = Lab::new("cname-chase").await;
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        lab.record(network, NAME, address).await;
+        lab.alias(network, ALIAS, NAME).await;
+    }
+
+    let served = lab.serve().await;
+
+    for (listener, address) in [(&served.alpha, ALPHA_ADDRESS), (&served.beta, BETA_ADDRESS)] {
+        let reply = listener.reply(ALIAS, RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert!(
+            reply.header.authoritative(),
+            "a chase inside our own zones is still our own answer"
+        );
+        assert_eq!(reply.header.counts(), (1, 2, 0, 0));
+        assert_eq!(reply.cname_targets(), vec!["printer.lan."]);
+        assert_eq!(reply.addresses(), vec![address]);
+        // The alias first and the target after it, which is the order
+        // a client reads the chain in.
+        assert_eq!(reply.answer_names(), vec!["www.lan.", "printer.lan."]);
+        assert_eq!(reply.answer_ttls(), vec![ZONE_TTL, ZONE_TTL]);
+    }
+}
+
+#[tokio::test]
+async fn an_alias_whose_target_the_other_network_holds_is_answered_with_the_alias_alone() {
+    // The cross-network case for this record type, and the reason the
+    // chase is network-scoped rather than store-wide. Both networks
+    // publish `lan`; only beta holds the target; alpha's alias points
+    // at it. Alpha must answer its own alias and nothing else -- a
+    // chase that reached beta's row would publish another network's
+    // address under alpha's name, which is a working connection to
+    // somebody else's machine.
+    let lab = Lab::new("cname-cross-network").await;
+    lab.alias(ALPHA, ALIAS, NAME).await;
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    let alpha = served.alpha.reply(ALIAS, RecordType::A).await;
+    assert_eq!(
+        alpha.header.rcode(),
+        NOERROR,
+        "not a denial: the alias exists"
+    );
+    assert_eq!(alpha.header.counts(), (1, 1, 0, 0));
+    assert_eq!(alpha.cname_targets(), vec!["printer.lan."]);
+    assert!(
+        alpha.addresses().is_empty(),
+        "alpha answered with an address only beta holds"
+    );
+
+    // And beta answers the target on its own account, which is what
+    // makes the absence above an isolation result rather than a
+    // misconfiguration.
+    assert_eq!(
+        served.beta.reply(NAME, RecordType::A).await.addresses(),
+        vec![BETA_ADDRESS]
+    );
+
+    // Beta holds no alias of its own, so the same question there is
+    // the ordinary denial.
+    assert_eq!(
+        served.beta.reply(ALIAS, RecordType::A).await.header.rcode(),
+        NXDOMAIN
+    );
+}
+
+#[tokio::test]
+async fn the_same_alias_in_two_networks_is_answered_from_its_own() {
+    // One name, two targets, two addresses, each read out of its own
+    // network: the two-network assertion this phase requires of
+    // anything that answers a name.
+    let lab = Lab::new("cname-two-networks").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.record(BETA, "scanner.lan", BETA_ADDRESS).await;
+    lab.alias(ALPHA, ALIAS, NAME).await;
+    lab.alias(BETA, ALIAS, "scanner.lan").await;
+
+    let served = lab.serve().await;
+
+    let alpha = served.alpha.reply(ALIAS, RecordType::A).await;
+    assert_eq!(alpha.cname_targets(), vec!["printer.lan."]);
+    assert_eq!(alpha.addresses(), vec![ALPHA_ADDRESS]);
+
+    let beta = served.beta.reply(ALIAS, RecordType::A).await;
+    assert_eq!(beta.cname_targets(), vec!["scanner.lan."]);
+    assert_eq!(beta.addresses(), vec![BETA_ADDRESS]);
+}
+
+#[tokio::test]
+async fn a_chase_that_stops_at_a_name_nothing_holds_answers_with_the_alias_alone() {
+    // Measured on the reference for a public target and for a
+    // non-existent name inside its own domain, with a willing upstream
+    // configured and both recording stubs silent
+    // (`dns-cname-to-a-name-not-held-answered-alone`): NOERROR with the
+    // alias, not NXDOMAIN, not SERVFAIL, and not forwarded.
+    let lab = Lab::new("cname-dead-end").await;
+    lab.alias(ALPHA, ALIAS, MISSING).await;
+    lab.alias(BETA, ALIAS, "www.example.org").await;
+
+    let served = lab.serve().await;
+
+    for (listener, target) in [
+        (&served.alpha, "nothing.lan."),
+        (&served.beta, "www.example.org."),
+    ] {
+        let reply = listener.reply(ALIAS, RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert!(reply.header.authoritative());
+        assert_eq!(reply.header.counts(), (1, 1, 0, 0));
+        assert_eq!(reply.cname_targets(), vec![target]);
+    }
+}
+
+#[tokio::test]
+async fn a_chase_is_bounded_at_eight_hops_and_a_loop_answers_with_what_it_gathered() {
+    // **Both halves of this are teneral's own and neither compares.**
+    // The reference has no small bound -- a thirteen-hop chain came
+    // back as fourteen records -- and it never answers a looping chase
+    // at all, because a configured loop stops it starting
+    // (`dns-cname-loop-refused-at-startup`). Teneral cannot refuse a
+    // loop where it is configured: records arrive one at a time over an
+    // API, so there is no moment at which the whole graph is in front
+    // of a validator. So the bound is a narrowing and the loop's answer
+    // is an invention, and both are asserted here rather than left to
+    // be discovered.
+    let lab = Lab::new("cname-bound").await;
+
+    // Ten hops in alpha, ending at an address record: longer than the
+    // bound, so the answer is cut and the address never arrives.
+    for hop in 0..10 {
+        lab.alias(
+            ALPHA,
+            &format!("hop{hop}.lan"),
+            &format!("hop{}.lan", hop + 1),
+        )
+        .await;
+    }
+    lab.record(ALPHA, "hop10.lan", ALPHA_ADDRESS).await;
+
+    // A three-name cycle in beta, which no configuration order could
+    // have refused: each of the three writes is legal on its own.
+    lab.alias(BETA, "a.lan", "b.lan").await;
+    lab.alias(BETA, "b.lan", "c.lan").await;
+    lab.alias(BETA, "c.lan", "a.lan").await;
+
+    let served = lab.serve().await;
+
+    let cut = served.alpha.reply("hop0.lan", RecordType::A).await;
+    assert_eq!(cut.header.rcode(), NOERROR);
+    assert_eq!(cut.header.counts(), (1, 8, 0, 0), "eight hops and no more");
+    assert_eq!(
+        cut.cname_targets(),
+        vec![
+            "hop1.lan.",
+            "hop2.lan.",
+            "hop3.lan.",
+            "hop4.lan.",
+            "hop5.lan.",
+            "hop6.lan.",
+            "hop7.lan.",
+            "hop8.lan.",
+        ]
+    );
+    assert!(
+        cut.addresses().is_empty(),
+        "the address at the tenth hop is past the bound"
+    );
+
+    // A chain inside the bound still reaches its address, so the cut
+    // above is the bound and not a failure to chase.
+    let whole = served.alpha.reply("hop7.lan", RecordType::A).await;
+    assert_eq!(whole.addresses(), vec![ALPHA_ADDRESS]);
+
+    // And the loop answers with the chain up to the name that closes
+    // it: three records, NOERROR, no address. A SERVFAIL would tell an
+    // operator that something is wrong and not what.
+    let looped = served.beta.reply("a.lan", RecordType::A).await;
+    assert_eq!(looped.header.rcode(), NOERROR);
+    assert_eq!(looped.header.counts(), (1, 3, 0, 0));
+    assert_eq!(
+        looped.cname_targets(),
+        vec!["b.lan.", "c.lan.", "a.lan."],
+        "the chain stops where it returns to a name already in it"
+    );
+    assert!(looped.addresses().is_empty());
+}
+
+#[tokio::test]
+async fn an_explicit_alias_query_answers_the_alias_and_chases_nothing() {
+    // Measured: "An explicit CNAME query returns the alias alone and
+    // chases nothing." A client asking for the alias is asking about
+    // the node rather than about what it stands for.
+    let lab = Lab::new("cname-explicit").await;
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        lab.record(network, NAME, address).await;
+        lab.alias(network, ALIAS, NAME).await;
+    }
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply(ALIAS, RecordType::CNAME).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert_eq!(reply.header.counts(), (1, 1, 0, 0));
+        assert_eq!(reply.cname_targets(), vec!["printer.lan."]);
+        assert!(reply.addresses().is_empty());
+    }
+
+    // And an alias query for a name holding an address is NODATA, the
+    // name existing and holding no alias.
+    let reply = served.alpha.reply(NAME, RecordType::CNAME).await;
+    assert_eq!(reply.header.rcode(), NOERROR);
+    assert_eq!(reply.header.counts(), (1, 0, 1, 0));
+}
+
+#[tokio::test]
+async fn a_text_record_answers_one_string_and_two_in_one_record() {
+    // One record holding two character-strings and not two records,
+    // which is what RFC 1035 section 3.3.14 specifies and what the
+    // reference implementation was measured emitting
+    // (`dns-txt-rdata-is-character-strings`).
+    let lab = Lab::new("txt").await;
+    lab.text(ALPHA, NAME, &["hello"]).await;
+    lab.text(BETA, NAME, &["one", "two"]).await;
+
+    let served = lab.serve().await;
+
+    let alpha = served.alpha.reply(NAME, RecordType::TXT).await;
+    assert_eq!(alpha.header.rcode(), NOERROR);
+    assert!(alpha.header.authoritative());
+    assert_eq!(alpha.header.counts(), (1, 1, 0, 0));
+    assert_eq!(alpha.txt_strings(), vec![vec!["hello".to_owned()]]);
+
+    let beta = served.beta.reply(NAME, RecordType::TXT).await;
+    assert_eq!(
+        beta.header.counts(),
+        (1, 1, 0, 0),
+        "one record, two strings"
+    );
+    assert_eq!(
+        beta.txt_strings(),
+        vec![vec!["one".to_owned(), "two".to_owned()]]
+    );
+    assert_eq!(beta.answer_ttls(), vec![ZONE_TTL]);
+}
+
+#[tokio::test]
+async fn an_address_query_for_a_name_holding_only_a_text_record_is_nodata() {
+    // Measured as NODATA rather than NXDOMAIN, and in a declared
+    // authoritative configuration with `aa` set and the zone's SOA in
+    // the authority section (`dns-txt-only-name-a-query-is-nodata`).
+    // The name exists, so a client is not told to give up on every
+    // other type at once.
+    let lab = Lab::new("txt-nodata").await;
+    lab.text(ALPHA, NAME, &["hello"]).await;
+    lab.text(BETA, NAME, &["hello"]).await;
+
+    let served = lab.serve().await;
+
+    for listener in [&served.alpha, &served.beta] {
+        let reply = listener.reply(NAME, RecordType::A).await;
+
+        assert_eq!(reply.header.rcode(), NOERROR);
+        assert_eq!(reply.header.counts(), (1, 0, 1, 0));
+        assert!(reply.header.authoritative());
+        assert_eq!(reply.authority_soa().mname.to_ascii(), "lan.");
+    }
+
+    // A name nothing holds is still NXDOMAIN, which is what makes the
+    // replies above an absence of a type rather than of a name.
+    assert_eq!(
+        served
+            .alpha
+            .reply(MISSING, RecordType::A)
+            .await
+            .header
+            .rcode(),
+        NXDOMAIN
+    );
+}
+
+#[tokio::test]
+async fn an_underscore_name_is_answered_and_held_by_each_network_separately() {
+    // The name the household's certificate renewal needs, as a record
+    // name rather than as a host name: accepted in any label and
+    // answered unrewritten, which the reference implementation was
+    // measured doing for every record type
+    // (`dns-underscore-accepted-in-a-configured-record-name`).
+    let lab = Lab::new("underscore").await;
+    lab.text(ALPHA, "_acme-challenge.lan", &["alpha-token"])
+        .await;
+    lab.text(BETA, "_acme-challenge.host.lan", &["beta-token"])
+        .await;
+
+    let served = lab.serve().await;
+
+    let alpha = served
+        .alpha
+        .reply("_acme-challenge.lan", RecordType::TXT)
+        .await;
+    assert_eq!(alpha.txt_strings(), vec![vec!["alpha-token".to_owned()]]);
+    assert_eq!(alpha.answer_names(), vec!["_acme-challenge.lan."]);
+
+    // The name a label deeper, which is not beneath the name above --
+    // it is the same first label under a different parent -- and which
+    // only the second network holds.
+    let beta = served
+        .beta
+        .reply("_acme-challenge.host.lan", RecordType::TXT)
+        .await;
+    assert_eq!(beta.txt_strings(), vec![vec!["beta-token".to_owned()]]);
+
+    // And neither holds the other's, which is the isolation result on
+    // a name shape the validator used to refuse outright.
+    assert_eq!(
+        served
+            .beta
+            .reply("_acme-challenge.lan", RecordType::TXT)
+            .await
+            .header
+            .rcode(),
+        NXDOMAIN
+    );
+    assert_eq!(
+        served
+            .alpha
+            .reply("_acme-challenge.host.lan", RecordType::TXT)
+            .await
+            .header
+            .rcode(),
+        NXDOMAIN
+    );
+}
+
+#[tokio::test]
+async fn an_operators_alias_wins_over_a_name_a_binding_projects() {
+    // The collision the write path cannot refuse, because a projected
+    // name is not a row in the record table and the set of them changes
+    // without anything being written there. So it is decided on the
+    // read path, at the position the query arrives, and the precedence
+    // is the one that already held for an address record: an
+    // operator's record beats a binding's name. An alias that lost
+    // here would be a record an operator configured and no query is
+    // ever answered from.
+    let lab = Lab::new("cname-over-binding").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.binding(ALPHA, ALPHA_MAC, ALPHA_ADDRESS, LABEL).await;
+    lab.alias(ALPHA, ALIAS, NAME).await;
+
+    // Beta reserves the alias's own label, and alpha writes the alias
+    // at it: one name, two sources, in two networks, so the answer
+    // says which source won as well as which network.
+    lab.record(BETA, NAME, BETA_ADDRESS).await;
+    lab.binding(BETA, BETA_MAC, BETA_ADDRESS, "www").await;
+
+    let served = lab.serve().await;
+
+    // Beta's binding projects `www.lan` as an address, nothing having
+    // taken it there.
+    assert_eq!(
+        served.beta.reply(ALIAS, RecordType::A).await.addresses(),
+        vec![BETA_ADDRESS]
+    );
+
+    // Now alpha, where an operator's alias holds the same name. The
+    // alias answers and is chased; the binding's projection of the
+    // label is not in the reply at all.
+    let alpha = served.alpha.reply(ALIAS, RecordType::A).await;
+    assert_eq!(alpha.cname_targets(), vec!["printer.lan."]);
+    assert_eq!(alpha.addresses(), vec![ALPHA_ADDRESS]);
+    assert_eq!(alpha.answer_names(), vec!["www.lan.", "printer.lan."]);
 }

@@ -617,7 +617,13 @@ async fn an_event_written_while_a_stream_was_opening_is_delivered_rather_than_lo
     /// daemon cannot have finished its first read until the consumer
     /// starts reading, and the consumer below does not start until
     /// the writes are in and the daemon's one reader has passed them.
-    const CONFIGURED: usize = 1_200;
+    ///
+    /// The number is a function of how large each event is, and the
+    /// event got smaller when a binding's hostname stopped being any
+    /// name of 255 octets and became one label of a host's name: the
+    /// longest is 63 octets now, so roughly twice as many events are
+    /// needed to fill the same buffer.
+    const CONFIGURED: usize = 2_400;
 
     /// How many events land while the stream is opening.
     const DURING: usize = 5;
@@ -628,7 +634,11 @@ async fn an_event_written_while_a_stream_was_opening_is_delivered_rather_than_lo
 
     // A hostname at the length the store will take, which is what
     // makes each event large enough for the count above to be enough.
-    let hostname = "h".repeat(255);
+    // One label of sixty-three octets: a binding's hostname is
+    // published as a host's own name inside a zone, so what bounds it
+    // is RFC 1035 section 2.3.4's label rather than this store's own
+    // limit on a name it only has to report back.
+    let hostname = "h".repeat(63);
     for index in 0..CONFIGURED {
         daemon
             .store()

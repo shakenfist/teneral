@@ -1225,7 +1225,7 @@ impl BindingStore for SqliteStore {
     ) -> Result<Cursor> {
         let network = network.to_owned();
         let name = name.to_owned();
-        let data = *data;
+        let data = data.clone();
 
         let actor = actor.clone();
         let clock = Arc::clone(&self.clock);
@@ -1251,7 +1251,7 @@ impl BindingStore for SqliteStore {
     ) -> Result<Cursor> {
         let network = network.to_owned();
         let name = name.to_owned();
-        let data = *data;
+        let data = data.clone();
         let expected = expected.clone();
 
         let actor = actor.clone();
@@ -1962,7 +1962,7 @@ impl ReadHandle for SnapshotView {
         let guard = self.guard();
         let network = network.to_owned();
         let name = name.to_owned();
-        let data = *data;
+        let data = data.clone();
 
         self.query("read a static record", move |connection| {
             ops::static_record(connection, &reading(&epoch, &network, &guard), &name, &data)

@@ -1,0 +1,25 @@
+# What dnsmasq 2.91 answered: the alias and nothing else. NOERROR, not
+# NXDOMAIN and not SERVFAIL -- and nothing was asked of the upstream,
+# which the run's two recording stubs and its empty uplink capture are
+# the evidence for.
+#
+# Header: id 6191, flags 0x8580 -- qr, aa, rd, ra, rcode 0. The counts
+# are one question, one answer, no authority, one additional.
+18 2f 85 80 00 01 00 01 00 00 00 01
+
+# The question, restated.
+07 6f 75 74 73 69 64 65 02 6e 31 03 6c 61 62 00
+00 01 00 01
+
+# The alias alone. The chase stopped at the target because the server
+# does not hold it, and the resolver that asked is left to ask again
+# for `www.example.org` wherever that name is answered.
+c0 0c                                      # outside.n1.lab, compressed
+00 05                                      # type CNAME
+00 01                                      # class IN
+00 00 00 00                                # TTL 0
+00 11                                      # 17 octets of rdata
+03 77 77 77 07 65 78 61 6d 70 6c 65 03 6f 72 67 00   # www.example.org.
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

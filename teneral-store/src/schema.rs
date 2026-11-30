@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -91,6 +91,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 13,
         sql: include_str!("migrations/0013_dhcp_options.sql"),
+    },
+    Migration {
+        version: 14,
+        sql: include_str!("migrations/0014_record_types.sql"),
     },
 ];
 
@@ -389,11 +393,12 @@ mod tests {
         // because that is how a snapshot and an event of one write are
         // compared, and a key has to sit where the writer puts it
         // rather than merely be present. The last migration that
-        // rewrote these states is four versions back now, and this
-        // version's rewrites nothing at all -- it adds a table -- so
-        // what these two assertions say is that the states came through
-        // the upgrade exactly as they were written. The test below
-        // starts from before the rewrites and is about those.
+        // rewrote these states is five versions back now, and this
+        // version rewrites a *table* rather than anything in the log
+        // -- so what these two assertions say is that the states came
+        // through the upgrade exactly as they were written. The test
+        // below starts from before the rewrites and is about those,
+        // and the one after it is about the table rebuild.
         let states: Vec<Option<String>> = connection
             .prepare("SELECT state FROM event_log WHERE kind = 'network' ORDER BY seq")
             .unwrap()
@@ -433,6 +438,154 @@ mod tests {
             Some(
                 r#"{"network":"alpha","address":167772170,"holder_kind":"mac","holder_value":"aa:bb:cc:dd:ee:ff","lease_id":0,"acquired_at":1700000000,"expires_at":1700043200,"hostname":null,"written_by":"peer:0"}"#
             )
+        );
+    }
+
+    #[test]
+    fn the_records_a_table_rebuild_found_are_the_records_it_left() {
+        // The one migration here that rebuilds a table rather than
+        // adding one, because SQLite cannot alter a CHECK. A rebuild
+        // is the step where rows go missing, come back with the wrong
+        // bookkeeping, or lose the index that was dropped with the
+        // table, and none of those would fail any other test: the
+        // widened column would work perfectly for records written
+        // afterwards.
+        //
+        // Two networks holding the same name at different addresses,
+        // which is this suite's standing shape and the one where a
+        // rebuild that joined the rows wrongly would be visible.
+        let store = TempStore::new("record-types");
+        let previous = SCHEMA_VERSION - 1;
+
+        {
+            let connection = Connection::open(store.path()).unwrap();
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .unwrap();
+
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= previous) {
+                connection.execute_batch(migration.sql).unwrap();
+            }
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {previous};"))
+                .unwrap();
+
+            connection
+                .execute_batch(
+                    "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
+                     INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+                     VALUES ('alpha', 'lan', 600, 0, 'peer:0'),
+                            ('beta', 'lan', 600, 0, 'peer:0');
+                     INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 3, 'peer:1000'),
+                            ('alpha', 'printer.lan', 'a', '10.0.0.6', 4, 'peer:1000'),
+                            ('beta', 'printer.lan', 'a', '10.0.0.7', 5, 'peer:1001');",
+                )
+                .unwrap();
+        }
+
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let connection = Connection::open(store.path()).unwrap();
+
+        // Every row, with its bookkeeping: the position it was written
+        // at and who wrote it are columns a copy could silently drop
+        // or shift, and a record whose cursor moved would move its
+        // zone's serial with it.
+        let rows: Vec<(String, String, String, i64, String)> = connection
+            .prepare(
+                "SELECT network, name, rdata, cursor_seq, written_by FROM static_record
+                 ORDER BY network, rdata",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "alpha".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.5".to_owned(),
+                    3,
+                    "peer:1000".to_owned()
+                ),
+                (
+                    "alpha".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.6".to_owned(),
+                    4,
+                    "peer:1000".to_owned()
+                ),
+                (
+                    "beta".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.7".to_owned(),
+                    5,
+                    "peer:1001".to_owned()
+                ),
+            ]
+        );
+
+        // The index the drop took with it is back. Named rather than
+        // counted, because a reverse query that fell back to a scan
+        // would answer correctly and only slowly -- which is exactly
+        // the kind of regression no other test would notice.
+        let index: Option<String> = connection
+            .query_row(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'static_record' AND name = ?1",
+                ["static_record_by_rdata"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index.as_deref(), Some("static_record_by_rdata"));
+
+        // The widened constraint is the point of the rebuild, and the
+        // narrowing it kept is the other half: three types in and a
+        // fourth refused.
+        for (kind, rdata) in [("cname", "host.lan"), ("txt", "\"hello\"")] {
+            connection
+                .execute(
+                    "INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'www.lan', ?1, ?2, 6, 'peer:1000')",
+                    rusqlite::params![kind, rdata],
+                )
+                .unwrap_or_else(|error| panic!("the rebuilt table refused {kind}: {error}"));
+        }
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'www.lan', 'aaaa', '::1', 7, 'peer:1000')",
+                    [],
+                )
+                .is_err(),
+            "the rebuilt table accepted a type nothing answers"
+        );
+
+        // And the child relationship survived: a network whose records
+        // are configured still refuses to be deleted, rather than
+        // taking a name space with it.
+        assert!(
+            connection
+                .execute("DELETE FROM network WHERE name = 'alpha'", [])
+                .is_err(),
+            "the rebuilt table lost its foreign key"
         );
     }
 

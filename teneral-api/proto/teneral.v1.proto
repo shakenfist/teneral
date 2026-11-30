@@ -209,14 +209,22 @@ enum ResourceKind {
 
 // The kinds of record a zone can publish.
 //
-// One, because one is what a query can be answered from: a type here
-// that nothing answers would be a record an operator could configure
-// and that no query would ever reach. 2 onwards is held for the types
-// a later phase serves, and a value this daemon does not know is
-// refused rather than stored.
+// Three, because three is what a query can be answered from: a type
+// here that nothing answers would be a record an operator could
+// configure and that no query would ever reach. 4 onwards is held for
+// the types a later phase serves, and a value this daemon does not
+// know is refused rather than stored.
+//
+// The rdata that goes with each is `StaticRecord.rdata`'s presentation
+// form: a dotted quad for an address, a domain name for an alias, and
+// the character-strings of a text record written as quoted strings
+// separated by spaces -- `"one" "two"` being one record holding two
+// strings rather than two records.
 enum RecordType {
   RECORD_TYPE_UNSPECIFIED = 0;
   RECORD_TYPE_A = 1;
+  RECORD_TYPE_CNAME = 2;
+  RECORD_TYPE_TXT = 3;
 }
 
 // The DHCP options a network can be given a value for.

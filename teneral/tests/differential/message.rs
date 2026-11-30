@@ -330,6 +330,33 @@ fn rdata(bytes: &[u8], rtype: u16, data: &[u8], at: usize) -> Result<String, Str
                     .join(" ")
             ))
         }
+        // TXT: one or more character-strings, each a length octet and
+        // that many octets of text (RFC 1035 section 3.3.14). Rendered
+        // as the quoted strings rather than as hex, because the thing
+        // a case about a text record asserts is *which strings and how
+        // many* -- one record holding two strings and one holding the
+        // two joined by a space are different answers with the same
+        // text in them, and a hex rendering compares them correctly
+        // and says nothing to whoever reads the failure.
+        16 => {
+            let mut strings = Vec::new();
+            let mut offset = 0;
+            while offset < data.len() {
+                let length = usize::from(data[offset]);
+                offset += 1;
+                let string = data.get(offset..offset + length).ok_or_else(|| {
+                    format!(
+                        "holds a TXT record at octet {at} whose character-string claims {length} \
+                         octets and has {} left",
+                        data.len() - offset
+                    )
+                })?;
+                offset += length;
+                strings.push(format!("\"{}\"", String::from_utf8_lossy(string)));
+            }
+
+            Ok(strings.join(" "))
+        }
         // Everything else as its own bytes, which is what an EDNS OPT
         // record and anything this project does not serve comes out as.
         _ => Ok(hex(data)),
@@ -460,6 +487,7 @@ fn type_name(rtype: u16) -> String {
         5 => "CNAME".to_owned(),
         6 => "SOA".to_owned(),
         12 => "PTR".to_owned(),
+        16 => "TXT".to_owned(),
         28 => "AAAA".to_owned(),
         41 => "OPT".to_owned(),
         252 => "AXFR".to_owned(),

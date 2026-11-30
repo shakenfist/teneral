@@ -280,6 +280,32 @@ impl Lab {
             .expect("a static record");
     }
 
+    /// Write an alias an operator configured.
+    pub(crate) async fn alias(&self, network: &str, name: &str, target: &str) {
+        self.store
+            .create_static_record(
+                &operator(),
+                network,
+                name,
+                &RecordData::Cname(target.to_owned()),
+            )
+            .await
+            .expect("an alias");
+    }
+
+    /// Write a text record an operator configured.
+    pub(crate) async fn text(&self, network: &str, name: &str, strings: &[&str]) {
+        self.store
+            .create_static_record(
+                &operator(),
+                network,
+                name,
+                &RecordData::Txt(strings.iter().map(|string| (*string).to_owned()).collect()),
+            )
+            .await
+            .expect("a text record");
+    }
+
     /// Give a client in `network` a reservation carrying a host name.
     pub(crate) async fn binding(
         &self,
@@ -518,6 +544,53 @@ impl Reply {
     /// The time to live the authority section's SOA carries.
     pub(crate) fn authority_ttl(&self) -> u32 {
         self.message.authorities[0].ttl
+    }
+
+    /// The owner names in the answer section, in order.
+    ///
+    /// In order and not sorted, because the order is what a chase
+    /// asserts: a client following a chain reads the records in the
+    /// order they arrive.
+    pub(crate) fn answer_names(&self) -> Vec<String> {
+        self.message
+            .answers
+            .iter()
+            .map(|record| record.name.to_ascii())
+            .collect()
+    }
+
+    /// The targets of the answer section's alias records, in order.
+    pub(crate) fn cname_targets(&self) -> Vec<String> {
+        self.message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::CNAME(target) => Some(target.to_ascii()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The character-strings of the answer section's text records,
+    /// one list per record.
+    ///
+    /// A list of lists and not a flat list, because one record holding
+    /// two strings and two records holding one each are different
+    /// answers and this is the distinction the type exists to make.
+    pub(crate) fn txt_strings(&self) -> Vec<Vec<String>> {
+        self.message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::TXT(text) => Some(
+                    text.txt_data
+                        .iter()
+                        .map(|string| String::from_utf8_lossy(string).into_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The time to live every record in the answer section carries,

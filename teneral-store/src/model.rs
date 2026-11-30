@@ -24,7 +24,7 @@ use std::net::Ipv4Addr;
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::ops::{dns_name_octets, parse_dhcp_option_value};
+use crate::ops::{dns_name_octets, parse_dhcp_option_value, parse_record_data};
 use crate::selector::Selector;
 
 /// A network: the scope everything else in the store lives inside.
@@ -209,22 +209,27 @@ pub struct Zone {
 
 /// A kind of record a zone can publish.
 ///
-/// One variant, and the list is short for a reason rather than by
+/// Three variants, and the list is short for a reason rather than by
 /// accident: a type in this enum is a type an operator can configure
 /// and that a query can be answered from, so a type here that nothing
 /// answers would be a configured answer that is silently never given.
-/// A second type arrives in the same change as the code that serves
-/// it.
+/// A further type arrives in the same change as the code that serves
+/// it, which is how these three arrived -- the constrained column, this
+/// enum and the front-end's answer in one commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordType {
     /// An address record: one IPv4 address for a name.
     A,
+    /// An alias: the canonical name this name stands for.
+    Cname,
+    /// A text record: one or more character-strings for a name.
+    Txt,
 }
 
 impl RecordType {
     /// Every type, so that a caller can enumerate them rather than
     /// guess at the strings.
-    pub const ALL: [RecordType; 1] = [RecordType::A];
+    pub const ALL: [RecordType; 3] = [RecordType::A, RecordType::Cname, RecordType::Txt];
 
     /// The type as it is stored and as a consumer sees it.
     ///
@@ -236,6 +241,8 @@ impl RecordType {
     pub fn as_str(self) -> &'static str {
         match self {
             RecordType::A => "a",
+            RecordType::Cname => "cname",
+            RecordType::Txt => "txt",
         }
     }
 
@@ -273,10 +280,37 @@ impl std::fmt::Display for RecordType {
 /// wherever else somebody built one. As an enum it cannot be written
 /// at all, and the rendering the column holds is derived from the
 /// value rather than checked against it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Not `Copy` any more, two of the three types carrying text. The
+/// alternative -- a type beside a borrowed string -- is the shape this
+/// enum exists to avoid, and a clone of a record's data is a name or a
+/// handful of strings.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordData {
     /// An address record's data: the address the name answers with.
     A(Ipv4Addr),
+    /// An alias's data: the canonical name the alias stands for, held
+    /// in the same canonical lower case without a trailing dot that
+    /// every other name in this store is held in.
+    ///
+    /// Deliberately not required to be a name any zone of the network
+    /// publishes. A target outside them is a legal alias and is the
+    /// case a chase stops at, returning the alias alone -- which is
+    /// what the reference implementation was measured doing and what a
+    /// resolver handles by asking again.
+    Cname(String),
+    /// A text record's data: its character-strings, in the order they
+    /// were configured, at least one.
+    ///
+    /// RFC 1035 section 3.3.14 makes the rdata of one TXT record a
+    /// sequence of character-strings rather than one string, and the
+    /// reference implementation was measured carrying two strings in
+    /// one record rather than as two records
+    /// (`dns-txt-rdata-is-character-strings`). So this is a list, and
+    /// the order is the operator's: nothing about a TXT record makes
+    /// one order of its strings equivalent to another, so sorting them
+    /// would be the store rewriting a configuration.
+    Txt(Vec<String>),
 }
 
 impl RecordData {
@@ -284,40 +318,89 @@ impl RecordData {
     ///
     /// An exhaustive match rather than a field, so that a variant
     /// added without a type to go with it does not compile.
-    pub fn record_type(self) -> RecordType {
+    pub fn record_type(&self) -> RecordType {
         match self {
             RecordData::A(_) => RecordType::A,
+            RecordData::Cname(_) => RecordType::Cname,
+            RecordData::Txt(_) => RecordType::Txt,
         }
     }
 
     /// The data as the store holds it and as a consumer sees it: the
     /// record's presentation form.
     ///
-    /// The one place in the store where an address is rendered into
-    /// text to be stored. It is sound because the rendering is
-    /// canonical -- there is exactly one of them per address, so two
-    /// spellings of one record cannot become two rows -- and because
-    /// nothing ever asks this column the questions that make text
-    /// wrong for an address: a record's data is compared for equality
-    /// and never for order or containment.
-    pub fn rdata(self) -> String {
+    /// Canonical, and that is load-bearing rather than tidy: `rdata`
+    /// is a component of the table's primary key, so a record's data
+    /// having two spellings would make one configured record two rows.
+    /// What makes each of the three canonical is that there is exactly
+    /// one rendering of each value -- one dotted quad per address, one
+    /// lower-case dotless spelling per name, and one quoted form per
+    /// list of strings -- and that the layer above parses what an
+    /// operator wrote and writes this back rather than storing the
+    /// text as typed.
+    ///
+    /// Nothing ever asks this column the questions that make text
+    /// wrong for an address or a name: a record's data is compared for
+    /// equality and never for order or containment.
+    pub fn rdata(&self) -> String {
         match self {
             RecordData::A(address) => address.to_string(),
+            RecordData::Cname(target) => target.clone(),
+            RecordData::Txt(strings) => rendered_character_strings(strings),
         }
+    }
+
+    /// The record a type and the text an operator wrote describe, or a
+    /// refusal naming the type and what about the text would not do.
+    ///
+    /// The one way a caller outside this crate turns the two things an
+    /// operator types into a record, and so the one place the grammar
+    /// of each type's data is applied. A front-end, the control API
+    /// and the debugging client all come through here, which is what
+    /// keeps `rdata` canonical however the record arrived -- and that
+    /// is load-bearing, the column being a component of the table's
+    /// primary key.
+    pub fn parse(kind: RecordType, rdata: &str) -> Result<Self> {
+        parse_record_data(kind, rdata).map_err(|detail| Error::Invalid {
+            what: RECORD_DATA,
+            detail: format!("as the data of a {kind} record, {detail}"),
+        })
     }
 
     /// The record the two stored columns describe.
     pub(crate) fn from_row(record_type: &str, rdata: &str) -> Result<Self> {
-        match RecordType::from_stored(record_type)? {
-            RecordType::A => {
-                let address = rdata.parse().map_err(|_| Error::Malformed {
-                    detail: format!("it holds {rdata:?} as an address record's data"),
-                })?;
+        let kind = RecordType::from_stored(record_type)?;
 
-                Ok(RecordData::A(address))
-            }
-        }
+        parse_record_data(kind, rdata).map_err(|detail| Error::Malformed {
+            detail: format!("it holds {rdata:?} as the data of a {kind} record, and {detail}"),
+        })
     }
+}
+
+/// What the store calls the thing it is refusing when a record's data
+/// will not do.
+const RECORD_DATA: &str = "static record data";
+
+/// A list of character-strings as one line of presentation form: each
+/// string quoted, separated by one space.
+///
+/// RFC 1035 section 5.1's syntax, and the canonical rendering the
+/// `rdata` column holds for a TXT record. Every string is quoted even
+/// where it would not have to be, and the two characters the quoted
+/// form cannot carry literally are escaped with a backslash -- so there
+/// is one rendering of one list and the column's equality stays sound.
+/// A string holding anything else the quoted form cannot carry is
+/// refused on the write path rather than escaped here, which is what
+/// keeps this function total and its inverse exact.
+fn rendered_character_strings(strings: &[String]) -> String {
+    strings
+        .iter()
+        .map(|string| {
+            let escaped = string.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
 }
 
 /// A name an operator wrote into one of a network's zones.
@@ -862,13 +945,21 @@ impl std::fmt::Display for NameOrigin {
 /// rule and a second type for it would be a second place to get the
 /// order wrong.
 ///
-/// There is one origin and several addresses rather than a list of
+/// There is one origin and several records rather than a list of
 /// records each with its own origin. That is the precedence saying so:
 /// the highest origin that holds the name answers the whole of it, and
-/// the several addresses are the case an operator configured
+/// the several records are the case an operator configured
 /// deliberately -- one name on two hosts is how a service is
 /// published, and the store refuses to choose between two things
 /// somebody wrote on purpose.
+///
+/// The records and not the addresses, since a zone holds more than
+/// addresses. A name a binding or a lease projects is one address
+/// record and nothing else, because that is the whole of what a
+/// projection can say; a name an operator wrote may be addresses, or
+/// one alias, or text. [`NameAnswer::addresses`] is the address view of
+/// it, for the two callers -- the DHCPv4 front-end and the reverse
+/// probe -- whose question really is about addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameAnswer {
     /// The network the answer came out of.
@@ -878,9 +969,14 @@ pub struct NameAnswer {
     pub name: String,
     /// Which of the three sources holds it.
     pub origin: NameOrigin,
-    /// The addresses it answers with, lowest first. More than one only
-    /// where an operator wrote more than one.
-    pub addresses: Vec<Ipv4Addr>,
+    /// The records it answers with, in the store's own order: by type
+    /// and then by data, which is the order the table's key holds them
+    /// in. More than one only where an operator wrote more than one.
+    ///
+    /// Never empty. A name nothing holds is `None` rather than an
+    /// answer with nothing in it, which is what keeps "held" and
+    /// "answers something" the same question.
+    pub records: Vec<RecordData>,
     /// Where the most recent of the writes behind this answer sits in
     /// the store's order.
     ///
@@ -888,6 +984,44 @@ pub struct NameAnswer {
     /// derives something cacheable from an answer -- a zone's serial,
     /// say -- has the position the answer last changed at.
     pub cursor: Cursor,
+}
+
+impl NameAnswer {
+    /// The addresses this name answers with, lowest first.
+    ///
+    /// The address view of [`NameAnswer::records`], and empty where the
+    /// name is held by something other than an address record -- an
+    /// alias or a text record, which hold no address and whose
+    /// presence is still what makes the name held. A caller asking
+    /// this is asking about addresses; a caller that needs to know
+    /// whether the name is held at all has the `Option` around the
+    /// answer.
+    pub fn addresses(&self) -> Vec<Ipv4Addr> {
+        let mut addresses: Vec<Ipv4Addr> = self
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                RecordData::A(address) => Some(*address),
+                RecordData::Cname(_) | RecordData::Txt(_) => None,
+            })
+            .collect();
+        addresses.sort_unstable();
+
+        addresses
+    }
+
+    /// The one alias this name is held by, if it is held by one.
+    ///
+    /// At most one, which the write path enforces rather than this
+    /// reading hoping for: RFC 1034 section 3.6.2 allows no other data
+    /// at a name an alias is held at, and a second alias is other data
+    /// as far as the first is concerned.
+    pub fn alias(&self) -> Option<&str> {
+        self.records.iter().find_map(|record| match record {
+            RecordData::Cname(target) => Some(target.as_str()),
+            RecordData::A(_) | RecordData::Txt(_) => None,
+        })
+    }
 }
 
 /// What the store would answer a client, and how it got there, with

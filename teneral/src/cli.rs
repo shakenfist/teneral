@@ -580,12 +580,17 @@ pub struct HostnameArgs {
 /// one: a name legitimately holds several.
 #[derive(Debug, Args)]
 pub struct RecordArgs {
-    /// The record's type. `a`, which is the only one a zone publishes.
+    /// The record's type: `a`, `cname` or `txt`. A type this build
+    /// does not serve is refused here rather than on the socket.
     #[arg(value_name = "TYPE")]
     pub record_type: String,
 
-    /// The record's data in the form it is written: for an address
-    /// record, the dotted quad.
+    /// The record's data in the form it is written: a dotted quad for
+    /// `a`, a domain name for `cname`, and for `txt` the record's
+    /// character-strings -- one string written plainly, or several
+    /// written in quotes and separated by spaces, as in `"one" "two"`,
+    /// which is one record holding two strings rather than two
+    /// records.
     #[arg(value_name = "RDATA")]
     pub rdata: String,
 }

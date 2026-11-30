@@ -1,0 +1,97 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "An underscore in a record's name: accepted, answered, and unrewritten."
+
+protocol = "dns"
+
+provenance = [
+    "dns-underscore-accepted-in-a-configured-record-name",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=_under.n1.lab,10.0.0.40 --txt-record=_acme-challenge.n1.lab,token-value --cname=_alias.n1.lab,_under.n1.lab --host-record=mid._sub.n1.lab,10.0.0.41 --server=127.0.0.3 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "n9-underscore.pcap"
+pcap_sha256 = "b72a76de234b55f4a30cee2b8bc10693053e0528796533e3ba02abed9dc1a98c"
+frames = "3 and 4 of 8"
+write_up = "linux-bridge-lab.md, experiment 9 -> An underscore: fine in a record name, and fine in a client's name too"
+request_bytes = 63
+response_bytes = 75
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["127.0.0.3"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.records]]
+name = "_acme-challenge.n1.lab"
+txt = ["token-value"]
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["flags", "ra", "answer-ttls", "message-length"]
+asserts = """
+This case is the record-name half of the name-shape split, and it is a
+comparison rather than a divergence: the reference accepts an
+underscore in a configured name, for every record type measured, and
+answers for it unrewritten. The name is the household's own --
+`_acme-challenge`, a certificate renewal's challenge -- so what is
+compared here is the configuration that stopped being refusable.
+
+Three things are asserted against the bytes. The question is restated
+with its first label intact, which is what *unrewritten* means and what
+a server that had canonicalised the label to something a host name may
+hold would fail. The record answers under that name, which
+`answer-names-the-question` holds across the two encodings of it. And
+the rdata is the configured string, so the name being unusual did not
+change what it answers with.
+
+**The other half of this split diverges and is recorded separately.**
+The same experiment measured the reference accepting `kettle_1` from a
+client in option 12, echoing it back, writing it to its lease file and
+publishing it forward and reverse with nothing in its log
+(`dhcp-underscore-accepted-in-a-client-supplied-name`). Teneral refuses
+an underscore in a name a client asks for, on RFC 1123 section 2.1,
+which restricts a *host* name to letters, digits and hyphens -- and
+RFC 2181 section 11 says as plainly that the same rule does not
+restrict names in general, which is the independent source for the two
+rules this store now has. So the split is teneral choosing the
+specification over the reference's behaviour in one direction and
+agreeing with it in the other, and this case is the direction where
+they agree.
+
+The four divergences are this corpus's standing four for an answering
+DNS case; `dns-local-name-answered-authoritatively` sets out each in
+full.
+"""

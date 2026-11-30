@@ -1,0 +1,23 @@
+# What dnsmasq 2.91 answered: **one** record holding two
+# character-strings, not two records holding one each.
+#
+# Header: id 26239, flags 0x8580 -- qr, aa, rd, ra, rcode 0. The counts
+# are one question, one answer, no authority, one additional.
+66 7f 85 80 00 01 00 01 00 00 00 01
+
+# The question, restated.
+02 74 32 02 6e 31 03 6c 61 62 00 00 10 00 01
+
+# The text record. Its rdata is RFC 1035 section 3.3.14's sequence of
+# character-strings concatenated inside one record: a length octet and
+# that many octets of text, twice over, in eight octets of rdata.
+c0 0c                                      # t2.n1.lab, compressed
+00 10                                      # type TXT
+00 01                                      # class IN
+00 00 00 00                                # TTL 0
+00 08                                      # eight octets of rdata
+03 6f 6e 65                                # "one"
+03 74 77 6f                                # "two"
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

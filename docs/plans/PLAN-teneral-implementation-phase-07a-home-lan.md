@@ -475,6 +475,46 @@ specification over the reference's behaviour, not teneral matching
 it, and the differential corpus records that as a divergence
 rather than omitting it.
 
+**7a-d found a third kind of name that this decision's two
+categories do not cover, and it takes the hostname's rule.**
+`canonical_dns_name` was also called for a **zone's suffix**, at
+three sites, and a suffix is neither a record's owner name nor a
+host's own. It now goes through the host-name validator, and the
+argument is this decision's own RFC 2181 reasoning applied one
+level up. A zone's suffix is what gets appended to a one-label
+host name to make the name teneral publishes for a binding or a
+lease, and RFC 1123 section 2.1 restricts a host name *entire*
+rather than its first label -- so a suffix holding an underscore
+would make every host name that zone publishes a name that cannot
+be a host name, which is the exact refusal the strict rule exists
+for. Relaxing the suffix would therefore reintroduce, one label
+further out, the thing the strict rule is there to stop.
+
+It costs a zone whose suffix itself needs an underscore, and
+nothing has asked for one: none of the LAN's twelve zones has one,
+and the relaxation the record types need is per record name and is
+unaffected -- a zone suffixed `home.stillhq.com` publishes
+`_acme-challenge.home.stillhq.com` inside itself without
+difficulty. The configuration that looked as though it needed an
+underscored suffix is the one this phase replaces, where
+`_acme-challenge.home.stillhq.com` is declared a `type forward`
+zone of its own; here that is a `forward_name` row and not a zone,
+so the suffix it needs is the enclosing one.
+
+**A fourth caller, and a read path that had to move with the
+split.** A domain search list's names (option 119) take the
+host-name rule too, RFC 3397 section 2 carrying them in RFC 1035
+section 3.1's encoding of a host name, and a search suffix no host
+could be reached under would be a value with nothing to append it
+to. And the *read* path -- the canonicalisation a query name goes
+through -- takes the **record** name's rule, because it is the read
+a query reaches and the names it has to look up are the names the
+store can hold: a query for `_acme-challenge.home.stillhq.com`
+answered as a name nothing holds would have undone the relaxation
+on the way out. The name a client sends in option 12 keeps the
+host rule, which is a separate function from the query read for
+exactly that reason.
+
 ### 9. A forward override is a new table, not a nullable column on
 `upstream_resolver`
 
@@ -834,11 +874,31 @@ rather than ticking it.
     **exceeds** that, at 2,386 octets, which is asserted rather than
     left to be discovered: it is the risk below, in a form that fails
     if somebody fixes it without saying so.
-15. A CNAME is answered and chased exactly as 7a-a measured the
-    reference, with the chase bounded at eight hops, a
-    configured loop answering with what it gathered, and a target
-    outside the network's zones answered with the CNAME alone.
-    The test name says which of those three it pins.
+15. A CNAME is answered and chased, and **this item said "exactly
+    as 7a-a measured the reference" beside two things the reference
+    does not do, which is a contradiction corrected here.** Two
+    parts match and are compared: the chase itself, within the
+    names the server holds, returning the whole chain in one
+    answer with `aa` set
+    (`dns-cname-chased-within-held-names`); and a target outside
+    the network's zones answered with the CNAME alone, NOERROR,
+    not NXDOMAIN and not forwarded
+    (`dns-cname-to-a-name-not-held-answered-alone`). Two parts
+    diverge and are asserted as divergences rather than omitted.
+    The reference has **no** bound -- a thirteen-hop chain came
+    back as fourteen records -- so the eight hops are teneral's
+    narrowing, and the corpus case for that chain declares
+    `answer-count` and `answer-records` divergent so that moving
+    the bound fails it. And the reference never answers a looping
+    chase at all, a configured loop stopping it from starting
+    (`dns-cname-loop-refused-at-startup`), which teneral cannot
+    copy: its records arrive one at a time over an API, so there
+    is no moment at which the whole graph is in front of a
+    validator. There is therefore no reply to compare a loop
+    against, and the loop's answer -- the chain up to the name
+    that closes it, NOERROR, logged -- is pinned in
+    `teneral-dns`'s behaviour tests instead, with the test name
+    saying which of these it pins.
 16. The same alias in two networks, pointing at different
     targets, is answered from its own network in both, and a
     CNAME whose target is a name the *other* network holds is
@@ -850,14 +910,39 @@ rather than ticking it.
     has it, with the test name saying so.
 18. A CNAME at a name holding another type is refused, and a
     record of another type at a name holding a CNAME is refused,
-    each with a refusal citing RFC 1034 section 3.6.2; and a
-    CNAME at a name a binding projects loses to the projection on
-    the read path, with no sweep and no restart.
+    each with a refusal citing RFC 1034 section 3.6.2 -- and a
+    second CNAME at a name holding one is refused too, that being
+    other data as far as the first is concerned. **The last clause
+    of this item said the CNAME "loses to the projection on the
+    read path", which is backwards and is corrected here.** Phase
+    6's decision 7 puts an operator's record above a binding's
+    name above a lease's, decision 7 of this phase says that
+    precedence "lives on the read path", and a CNAME is an
+    operator's record: so the CNAME **wins** and the projection is
+    not answered, exactly as a static A record at the same name
+    already wins. The other reading was available in the code --
+    an address-only test for "does an operator hold this label"
+    would have let the projection through and left the operator's
+    alias answering nothing -- and it is the silent drop this
+    project's own premises start from, which is why the read path
+    now asks whether the name holds *any* record. Asserted on the
+    read path, with no sweep and no restart.
 19. `_acme-challenge.example` and `_acme-challenge.host.example`
     are accepted as record names; the same string is refused as a
     client-supplied option 12 hostname and as a binding's
     hostname, with the existing refusal tests for an underscore
-    in a client name passing unchanged.
+    in a client name passing unchanged. **The binding's half was
+    not a refusal before this step and nothing said so**: a
+    binding's hostname went through the three rules every name in
+    the store gets and no more, on the stated grounds that the
+    stricter grammar "belongs with the zones that publish it",
+    so `kettle_1` was accepted, stored, and then skipped by the
+    read that publishes it. That is a name an operator configured
+    that no query is ever answered from, which is the failure
+    this plan is arranged against, so the validator the zones now
+    have is applied there and the refusal names the rule. A
+    zone's suffix takes the same rule, for the reason decision 8
+    now gives.
 20. A forwarded name and every name beneath it reach the stub
     upstream; a sibling in the same zone does not, and gets an
     authoritative NXDOMAIN with the zone's SOA; a forward row for
@@ -1195,3 +1280,118 @@ together, where `option-codes` is the declared divergence and every
 option's own octets are compared. `make test` passes 536 tests across
 fourteen suites, against 509 at the end of 7a-b; `make lint` and
 `pre-commit run --all-files` are clean.
+
+**2026-11-30, AEDT. Step 7a-d: a zone answers the types a real one
+holds.** Migration `0014_record_types.sql` takes the schema to 14 by
+rebuilding `static_record` -- SQLite can rename, add and drop, and
+cannot alter a CHECK, so the widening is the twelve-step procedure
+written out: the table under another name, every row copied with its
+columns named rather than taken positionally, the old table dropped,
+the new one renamed into its place, and `static_record_by_rdata`
+recreated because the drop took it. It runs inside the applier's
+transaction, which is what makes the moment between the drop and the
+rename unobservable. A dedicated test applies 0001-0013 with the
+engine, puts two networks' records in, opens through this build, and
+asserts the rows came through with their `cursor_seq` and `written_by`,
+that the index is back by name, that the three types go in and a
+fourth does not, and that the foreign key to `network` survived.
+
+The canonical rdata for each type. An address record's is the dotted
+quad, unchanged. A CNAME's is its target through the record-name
+validator: lowered, trailing dot removed, underscore allowed, and
+deliberately not required to be inside any of the network's zones,
+because a target outside them is the case a chase stops at. A TXT's is
+RFC 1035 section 5.1's presentation form of its character-strings --
+each quoted, separated by one space, with `\` and `"` the two escapes
+-- so `hello`, `"hello"` and `  hello  ` are one record and
+`"one" "two"` is one record holding two strings where `"one two"` is
+one holding a space. A string over 255 octets is refused naming the
+bound, a record with no string at all is refused, and a control
+character anywhere is refused rather than escaped: admitting RFC 1035's
+`\DDD` would admit octet sequences a `String` cannot hold, so the value
+would not survive being read back, and a newline in a record is how one
+log line becomes two.
+
+**Canonicalising the data turned out to be a hole and not a formality.**
+`create_static_record` canonicalised the record's *name* and took the
+`RecordData` as given, which was sound while the only data was an
+address that cannot be spelled two ways. It is not sound for a name or
+a list of strings: `RecordData::Cname("PRINTER.LAN.")` and a 256-octet
+character-string are both representable, the type is public, and
+`rdata` is a component of the primary key -- so one configured record
+could have become two rows, or a row no answer could be built from. The
+write path now renders and reparses, which is where an operator is
+standing to be told, and the read path canonicalises the same way so a
+caller finds the row with the spelling it typed.
+
+**The zone-suffix decision is decision 8's third category and it takes
+the hostname's rule.** The reasoning is recorded there in full: a
+suffix is appended to a one-label host name to make the name teneral
+publishes, RFC 1123 section 2.1 restricts a host name entire rather
+than its first label, so an underscored suffix would make every host
+name that zone publishes a name that cannot be a host name -- the
+refusal the strict rule exists for, reintroduced one label further out.
+Nothing in the LAN's twelve zones needs one, and the configuration that
+looked as though it did is a forward override here rather than a zone.
+Two further callers were re-pointed deliberately: a domain search
+list's names take the host rule (RFC 3397 carries them as host names),
+and the *read* canonicalisation a query name goes through takes the
+record rule, without which a query for `_acme-challenge.<zone>` would
+have been answered as a name nothing holds and the relaxation undone on
+the way out. The `LIKE` patterns in `ZONE_FOR_NAME` and
+`RECORD_INSIDE_ZONE` were checked rather than assumed: both build the
+*pattern* from a zone suffix, which the host rule keeps free of `_` and
+`%`, and a record name with an underscore is only ever the value being
+matched, where a wildcard means nothing. Their comment said no operand
+could hold a wildcard and now says which side and why.
+
+**Phase 6's prediction of this change is rewritten rather than left
+standing.** `canonicalise_dns_name`'s comment said the narrow character
+rule was right "because the only record type this store holds is a
+host's address" and that "the day a record type that needs an
+underscore arrives, the rule relaxes in the same change as the type".
+That day is this commit, so the paragraph now says what the split is,
+why the wire format's own rules stay shared while the character rule is
+passed in, and that the prediction is spent.
+
+The collision rule is enforced in `create_static_record`, in both
+directions and for a second alias as well, with a refusal citing RFC
+1034 section 3.6.2 and naming the type already held. The projection
+case is the read path's, and **done item 18 had it backwards**: it is
+corrected where it was written, along with item 15's "exactly as 7a-a
+measured the reference" and item 19's claim that a binding's hostname
+was already refused.
+
+The chase is bounded at eight hops, inside one network's zones, through
+the network-scoped probe -- which is what makes a target in the other
+network's zone a target this network does not hold, so the alias comes
+back alone exactly as it does for a public target. A loop answers with
+the chain up to the name that closes it, and both the cut and the loop
+are logged, because they are the only two places where a configured
+record is not fully answered and a log line is the only way an operator
+finds out. A record the store accepted that the wire cannot carry gets
+an error variant of its own and a SERVFAIL with a sentence, rather than
+being left out of an answer silently.
+
+`NameAnswer` now carries the records rather than the addresses, with
+`addresses()` the address view for the DHCPv4 front-end and the reverse
+probe. That is what let the precedence stay written once: a label an
+operator took with an alias or a text record is a label a client is not
+told it holds, and the note the DHCPv4 side writes for a name it will
+not echo now says which records hold it instead of printing "at "
+with nothing after it.
+
+Five differential cases, each citing 7a-a's rows: the chase to an
+address, the chase that stops at a target not held, two character-
+strings in one record, an underscore in a record name answered
+unrewritten, and the thirteen-hop chain -- which is the divergence
+case, declaring `answer-count` and `answer-records` divergent so that
+moving the bound fails it. The rig gained a reading of TXT rdata as its
+character-strings rather than as hex, because "which strings and how
+many" is what a text-record case asserts and hex compares that
+correctly while telling a reader nothing. `make test` passes 555 tests
+across fourteen suites, against 536 at the end of 7a-c; `make lint` and
+`pre-commit run --all-files` are clean. `docs/dns.md`'s four rows and
+`AGENTS.md`'s note on the split validator are 7a-i's, where the step
+table puts them, so the limits table still says an address record is
+the only type a query can be answered for.

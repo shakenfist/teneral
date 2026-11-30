@@ -716,20 +716,25 @@ impl<E: Egress> Decider<E> {
         drop(view);
 
         let held_here = holder.as_ref().is_some_and(|holder| {
-            holder.origin == NameOrigin::Lease && holder.addresses == [address]
+            holder.origin == NameOrigin::Lease && holder.addresses() == [address]
         });
         if !held_here {
             notes.push(Note::ClientNameNotGiven {
                 network: network.to_owned(),
                 name: asked.to_owned(),
                 detail: match &holder {
+                    // The records and not the addresses: a label an
+                    // operator took with an alias or a text record
+                    // holds no address, and a note that said "at "
+                    // with nothing after it would be a note that told
+                    // an operator less than the store knew.
                     Some(holder) => format!(
-                        "this network answers with it from a {} at {}",
+                        "this network answers with it from a {}, holding {}",
                         holder.origin,
                         holder
-                            .addresses
+                            .records
                             .iter()
-                            .map(ToString::to_string)
+                            .map(|record| format!("{} {}", record.record_type(), record.rdata()))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),

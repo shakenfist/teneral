@@ -684,8 +684,13 @@ fn selector(kind: &str, value: &str) -> Result<Selector, Failure> {
 /// spelling this client accepted and the daemon did not would be a
 /// command that fails on the socket instead of on the command line.
 fn record_type(record: &RecordArgs) -> Result<i32, Failure> {
-    let kind = proto::record_type_named(&record.record_type)
-        .ok_or_else(|| format!("{:?} is not a record type; use a", record.record_type))?;
+    let kind = proto::record_type_named(&record.record_type).ok_or_else(|| {
+        format!(
+            "{:?} is not a record type; use one of {}",
+            record.record_type,
+            proto::record_type_spellings().join(", ")
+        )
+    })?;
 
     Ok(proto::record_type(kind) as i32)
 }
