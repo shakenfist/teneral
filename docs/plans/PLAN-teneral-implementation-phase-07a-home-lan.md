@@ -282,9 +282,20 @@ wrong with the value.
 ### 5. An option that would exceed 255 octets is refused, not split
 
 RFC 3396 defines how to split a long option across several
-instances of the same code, and the reference implementation does
-it. Teneral will not, and this is a deliberate narrowing with a
-cost.
+instances of the same code. Teneral will not, and this was written
+as a deliberate narrowing with a cost -- **on the premise that the
+reference implementation does split, which 7a-a measured and
+found false.** The reference refuses the configuration outright
+above 255 octets of value and does not start
+(`dhcp-overlong-option-refused-at-configuration`), and between that
+limit and the room left in a reply it accepts the value, logs
+`no space left in packet` and sends the reply with the option
+missing (`dhcp-option-without-room-is-dropped-silently`). No
+splitting was observed at either limit, and option 52 was never
+used to spill into `sname` or `file`. So the refusal below is what
+the reference does at the first limit and the narrowing is only
+against the second: teneral refuses what the reference would have
+accepted and then dropped.
 
 The reason is the encoder's infallibility. `Answer::encode` is
 documented as infallible because every option it writes is a
@@ -301,8 +312,11 @@ leaves `encode` as it is.
 What it costs: a domain-search list or a route table that does
 not fit in one option cannot be configured at all. The LAN's
 values are 31 octets of domain search with both names written
-out in full, and 5 of classless route, so the bound is nowhere
-near. `LARGEST_OPTIONS_BYTES` grows to
+out in full -- 20 as the reference encodes them, because it
+compresses the shared suffix
+(`dhcp-domain-search-is-compressed`) -- and 5 of classless route,
+so the bound is nowhere near either way.
+`LARGEST_OPTIONS_BYTES` grows to
 account for seven more options at their refused maximum, and the
 definition of done asserts the computed capacity against a
 worst-case answer rather than trusting the constant.
@@ -334,10 +348,32 @@ Eight hops of chasing is eight reads. The answer is that the
 number is bounded, that the LAN's eleven CNAMEs all point one hop
 at an in-zone A record, and that the measurement in the
 definition of done is what settles it rather than this paragraph.
-**Step 7a-a measures what the reference does before this is
-built**, as phase 6 learned to, and if the reference does not
-chase, the decision is rewritten against the measurement rather
-than defended.
+
+**7a-a measured it, and the decision survives on both halves.**
+The reference chases within the names it itself holds, to any
+depth, returning the whole chain in one answer with `aa` set, and
+it does so whether or not the client asked for recursion
+(`dns-cname-chased-within-held-names`). It stops at a target it
+does not hold and returns the alias alone with NOERROR -- not
+NXDOMAIN, not SERVFAIL, and not forwarded, with a willing
+upstream configured and both recording stubs' logs empty
+(`dns-cname-to-a-name-not-held-answered-alone`). That is this
+decision's rule, measured.
+
+Two details of it are teneral's own and are now narrowings rather
+than matches. The reference has no small bound: a thirteen-hop
+chain came back as fourteen records in one answer, so the eight
+hops here are teneral's choice and the `docs/provenance.md` rows
+say so. And the reference never answers a looping chase, because
+a configured loop stops it starting at all
+(`dns-cname-loop-refused-at-startup`) -- which is a third option
+this decision did not consider, and a better-shaped one given that
+decision 7 already refuses a collision on the write path. The
+policy here stays as written, because teneral's records arrive one
+at a time over an API rather than all at once from a file, so
+there is no moment at which the whole graph is in front of a
+validator; but a reader who wonders why teneral does not simply
+refuse the loop should know that the reference does.
 
 ### 7. A CNAME and another type at the same name are refused on
 the write path
@@ -373,6 +409,22 @@ underscore stay exactly as they are. Two validators rather than a
 flag, because a flag on one function is a single place where the
 wrong caller gets the wrong rule and no test can see it.
 
+**7a-a measured both halves, and they come out differently.** The
+record-name half agrees with the reference, which accepts an
+underscore in any label of a configured name, for every record
+type measured, and answers for it unrewritten
+(`dns-underscore-accepted-in-a-configured-record-name`). The
+hostname half does not: the reference accepts `kettle_1` from a
+client in option 12, echoes it back, writes it to its lease file
+and publishes it in the zone forward and reverse without a word in
+its log (`dhcp-underscore-accepted-in-a-client-supplied-name`).
+The split stands, because RFC 1123 section 2.1 is an independent
+source and a name teneral publishes in a zone of its own is a name
+it should be able to stand behind -- but it is teneral choosing the
+specification over the reference's behaviour, not teneral matching
+it, and the differential corpus records that as a divergence
+rather than omitting it.
+
 ### 9. A forward override is a new table, not a nullable column on
 `upstream_resolver`
 
@@ -395,23 +447,63 @@ for the reason the resolver table gives. A name with no rows
 forwards nothing and the zone answers authoritatively, which is
 the safe default and needs no flag.
 
+**7a-a found that the reference cannot do this at all in the
+configuration teneral is in, and that is the most consequential
+thing it found.** The override works where the domain is merely
+served locally. Declare the same suffix an authoritative zone and
+the override is not consulted: the name answers with an
+authoritative NXDOMAIN carrying the zone's SOA and nothing reaches
+the configured resolver
+(`dns-forward-override-ignored-in-a-declared-zone`). A teneral
+zone is a declared zone, so there is **no reference behaviour to
+compare this feature against** in teneral's own shape, and the
+only measurements the differential corpus can cite for it were
+taken in a configuration teneral does not have. That raises what
+the test burden in 7a-e has to carry rather than changing the
+design: the stub upstream's record of what it was asked is the
+whole of the evidence, because there is no second implementation
+to agree with.
+
 ### 10. The override is matched by exact name, and by suffix only
 where the operator writes the suffix
 
-`_acme-challenge.home.stillhq.com` wants its whole subtree
-forwarded: the challenge record is written at
-`_acme-challenge.<host>.home.stillhq.com` for a host
-certificate, not only at the zone's own apex. So a row matches
-the name and every name beneath it, which is what `type forward`
-on a zone means and what the reference's `server=/name/` does.
+A row matches the name and every name beneath it at label
+boundaries, which is what `type forward` on a zone means and
+what the reference's `server=/name/` was measured doing:
+`x.<name>` and `deep.y.<name>` both reached the configured
+resolver, and a name that merely contained the same labels did
+not (`dns-forward-override-matches-at-label-boundaries`).
+
+**This decision was first written claiming that such a row covers
+`_acme-challenge.<host>.home.stillhq.com`, and 7a-a showed that it
+does not.** That name is not beneath
+`_acme-challenge.home.stillhq.com` -- it is the same first label
+under a different parent -- and the reference answered it from the
+zone without consulting the override at all. Nothing matches it
+short of a row per host, and the same is true of a `type forward`
+zone in the configuration this phase is replacing, so this is a
+property of the shape rather than a gap in the implementation. A
+per-host challenge name therefore needs a row of its own, or the
+certificate that wants it has to use a challenge at a name a row
+does cover. Stating it the other way round, as this paragraph
+originally did, would have had 7a-e build a matcher to satisfy a
+requirement no row can express.
 
 The precedence is: the longest matching `forward_name` row wins;
 if none matches, the zone answers authoritatively. A row whose
 name is not inside any of the network's zones is refused on the
-write path, because forwarding a name the network was never
-authoritative for is what the network's upstream resolvers
-already do, and a row that changes nothing is a row an operator
-believes is doing something.
+write path. The original reason given for that refusal -- that
+such a row changes nothing, because the network's upstream
+resolvers already forward a name it was never authoritative for --
+is **false against the reference**, which accepts such a row and
+sends that name to the resolver the row names instead of to the
+default (`dns-forward-override-outside-the-local-domains-is-accepted`).
+The refusal stays, on a narrower and honest reason: this table's
+job is to carve an exception out of a zone's authority, and
+"which resolver does a name outside my zones go to" is a
+different question that `upstream_resolver` does not answer per
+name and is not being extended to here. An operator who wants
+that is asking for a feature nothing has asked for yet.
 
 ### 11. The apex NS record is derived, and names a host the zone
 also answers for
@@ -428,6 +520,31 @@ This closes a divergence `docs/dns.md` records rather than
 inventing a behaviour: the reference's declared authoritative
 zone was measured emitting an apex NS, and teneral was not. The
 rig's divergence assertion for it is replaced by a comparison.
+
+**7a-a measured the apex NS twice more and found half of this
+decision is a divergence after all.** The NS record itself
+compares: a declared zone's apex answers NS with the configured
+server name, and the SOA's MNAME and RNAME are built from that
+same name rather than from the apex
+(`dns-authoritative-apex-ns-follows-the-auth-server-name`), which
+also refines phase 6's `dns-authoritative-zone-soa-fields` -- that
+row read MNAME as the apex itself, which was true of the one
+configuration it measured and is not the rule. A domain the
+reference merely serves locally has no apex NS at all, as it has
+no apex SOA (`dns-local-domain-has-no-apex-ns`), which completes
+the half `docs/dns.md` left unmeasured.
+
+The second half does not compare: **the reference publishes an
+apex NS naming a host inside its own zone and then answers
+NXDOMAIN for that host**
+(`dns-authoritative-zone-does-not-answer-for-its-own-ns`). Its
+delegation is lame by construction. Teneral answering A for
+`ns.<suffix>` is therefore a deliberate improvement on the
+reference rather than a reproduction of it, and the rig's case
+compares the NS record and declares the address record divergent.
+That is worth saying plainly, because this decision's own heading
+-- "names a host the zone also answers for" -- is the part the
+reference does not do.
 
 ### 12. A dead DNS socket is fatal, as a dead DHCPv4 socket is
 
@@ -612,9 +729,12 @@ rather than ticking it.
     the store refuses the code, and the refusal names it.
 13. An option value whose encoding would exceed 255 octets is
     refused on the write path, and the refusal names the code and
-    the length; no value is ever split across option instances,
-    and the differential corpus records the divergence from the
-    reference per 7a-a measurement (v) rather than omitting it.
+    the length; no value is ever split across option instances.
+    7a-a measured the reference refusing at that same limit and
+    never splitting, so the corpus records an agreement there; the
+    divergence it has to record instead is the second limit, where
+    the reference accepts a value that does not fit in the reply
+    and drops it with only a log line, and teneral refuses it.
 14. `Answer::encode` is still infallible -- it returns `Vec<u8>`
     and not a `Result` -- and a worst-case answer carrying every
     configurable option at its refused maximum does not exceed
@@ -653,9 +773,12 @@ rather than ticking it.
     forwarded in the other, with the stub recording nothing for
     it.
 21. A query for the zone's apex NS answers `ns.<suffix>`
-    authoritatively, an A query for that name answers the arrival
-    interface's address, and the rig's apex-NS case compares
-    rather than asserting a divergence.
+    authoritatively and an A query for that name answers the
+    arrival interface's address. The rig's apex-NS case compares
+    the NS record rather than asserting a divergence, and keeps a
+    divergence assertion for the address record, because 7a-a
+    measured the reference answering NXDOMAIN for the name its own
+    apex NS gives.
 22. Killing the DNS server's socket stops the daemon with an
     error naming the interface and the network, proved in 7a-h
     against a real run; an ordinary shutdown is still graceful
@@ -724,3 +847,124 @@ Before any step runs, the implementing session should confirm:
    library work mid-phase. If the operator would rather pay that
    cost here, it is a step of its own and this plan grows a
    tenth row.
+
+## Execution notes
+
+**2026-11-30, AEDT. The back brief was answered before any step
+ran.** Both lab deployments are approved; the split and the name
+`skep` are a record rather than a question; the gate before 7a-d
+stands; the apex NS stays in; and the identity-to-scope mapping
+stays with 7b.
+
+**2026-11-30, AEDT. Step 7a-a: the reference implementation is
+measured for everything this phase ships, before any of it is
+built.** Deployment `lbrlab-lan-1796014252`, from
+`playbooks/linux-bridge-lab-debian-13.yml`, on dnsmasq
+2.91-1+deb13u2 and kernel `6.12.118+deb13-amd64`, Debian 13.8 --
+the fourth deployment of that playbook and the first on which
+`bind9-dnsutils` and `strace` came from the role's own package
+list rather than being installed by hand, which is the fix
+experiment 7 left behind. Phase 6's lab did not survive: no
+`lbrlab-*` instance and no namespace of that name existed on
+`sfcbr`, so this step deployed its own and measured rather than
+assumed. All ten measurements were taken and none came back
+unmeasured. Twenty-two rows are in `docs/provenance.md` and
+experiment 9 is in the lab repository's
+`docs/linux-bridge-lab.md`, with forty-one packet captures
+retained outside both repositories beside their digests, their
+fifty-one server and stub logs, and the three harness scripts.
+Twelve of those captures are byte-identical empty files, and they
+are empty for two different reasons. Ten are uplink captures,
+where emptiness is not a defect but the measurement: an empty
+uplink capture is how "nothing left the box" was recorded, and
+for the forwarding measurements a recording stub's empty log is
+the other half of it. The other two are the runs where dnsmasq
+refused the configuration and never started, so nothing was
+captured because nothing ran.
+The lab was torn down and its absence confirmed.
+
+Five decisions met evidence that did not match them, which is what
+taking the measurements first was for.
+
+Decision 5 was **contradicted in its premise**: the reference does
+not split a long option per RFC 3396. It refuses the configuration
+above 255 octets of value and does not start, which is what this
+plan chose, and between that limit and the room left in a reply it
+accepts the value, logs `no space left in packet` and sends the
+reply without the option. So the narrowing is only against the
+second limit, and the divergence the corpus has to record is the
+silent drop rather than the refusal. Definition of done item 13 is
+corrected where it was written.
+
+Decision 10 was **contradicted twice**, both times in its
+reasoning rather than its rule. It claimed a row covers
+`_acme-challenge.<host>.<zone>`; that name is not beneath
+`_acme-challenge.<zone>` and the reference answers it from the
+zone, so no row short of one per host matches it -- and the same is
+true of the `type forward` zone this phase replaces. And it
+justified refusing a row outside the network's zones on the
+grounds that such a row changes nothing, where the reference
+accepts one and sends that name to the resolver the row names. The
+refusal stays on a narrower reason.
+
+Decision 11 was **half contradicted**. The NS record compares: a
+declared zone's apex NS, and its SOA's MNAME and RNAME, all follow
+the configured server name -- which also refines phase 6's
+`dns-authoritative-zone-soa-fields`, whose MNAME claim was true of
+one configuration and is not the rule. But the reference answers
+NXDOMAIN for the name its own apex NS gives, so its delegation is
+lame and teneral's address record for `ns.<suffix>` is an
+improvement rather than a comparison. Definition of done item 21
+now asks the rig for one of each.
+
+Decision 6 -- the gate -- is **confirmed on both halves**, which is
+the result 7a-d's brief was waiting for. The reference chases
+within the names it holds, to any depth, in one answer with `aa`
+set and with or without recursion requested; and it stops at a
+target it does not hold and returns the alias alone with NOERROR,
+not NXDOMAIN and not forwarded, with a willing upstream configured
+and the stubs' logs empty. Two details are narrowings rather than
+matches and now say so: the reference has no small bound, chasing
+thirteen hops into a fourteen-record answer, and it never answers
+a looping chase because a configured loop stops it starting at all.
+
+Decision 8 -- the other gate -- is **confirmed on the record-name
+half and diverges on the hostname half**. An underscore is
+accepted in any label of a configured record name, for every type
+measured. It is also accepted from a client in option 12, echoed
+back, written to the lease file and published in the zone forward
+and reverse, with nothing in the log about it. The split stands on
+RFC 1123 section 2.1, as teneral choosing the specification rather
+than matching the reference.
+
+One finding changes what a later step has to prove rather than
+what it builds, and it is the largest thing this step found. **The
+reference's per-name forward override does not work inside a
+declared authoritative zone at all**: the same override that beat a
+merely-local domain was not consulted when the suffix was declared
+a zone, and the name answered with an authoritative NXDOMAIN and
+its SOA while both stubs stayed silent. A teneral zone is a
+declared zone, so this phase's forward override has no reference
+behaviour to compare against in teneral's own shape. 7a-e's stub
+upstream and its record of exactly which names were asked is
+therefore the whole of the evidence for that feature, not a
+convenience, and the management session reading that list against
+what was configured is the only check there is.
+
+Two smaller measurements that 7a-c needs and did not have. A
+configured option's position is the configuration's own order
+reversed and is not a property of the code -- configuring options 3
+and 6 moves option 15 from tenth to eighth and puts the two
+configured values after it -- so the order teneral emits is a
+choice it has to make and document rather than one to read off the
+reference. And option 119 is compressed, with pointer offsets
+counted from the start of the option's value, which makes the
+LAN's two search domains twenty octets where writing them out
+costs thirty-one.
+
+One deviation in getting there. The playbook needed `PYTHONPATH`
+pointed at the `client-python` checkout, exactly as phase 6
+recorded: `shakenfist_client` lives only in a pipx venv that
+`/usr/bin/python3` cannot see. That is now a two-phase recurrence
+and belongs in the lab repository's own notes rather than in each
+phase's execution record.
