@@ -357,7 +357,8 @@ by the time it was executed.
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
 | 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
 | 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | Complete | teneral `2ad0f29 (#7)`, `homelab-deployments-lfs 3b94326 (!13)` |
-| 7. Home IPAM v1 | PLAN-teneral-implementation-phase-07-home-ipam.md | Proposed | |
+| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | In progress | |
+| 7b. Home IPAM v1 (`skep`) | PLAN-teneral-implementation-phase-07b-skep.md | Proposed | |
 | 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
 | 10. Generic content front-ends | PLAN-teneral-implementation-phase-10-content.md | Proposed | |
@@ -381,9 +382,10 @@ rests on landing separately as `homelab-deployments-lfs` `3b94326`;
 both are in its `Merged` cell for the reason phase 1's are, which
 is that a phase whose measurements live in another repository is
 not recorded by the commit in this one alone.
-Phases 7 to 11 remain `Proposed` rather than `Not started`, which
-is the honest status and should not be promoted to make the table
-look busier.
+Phase 7 was split into 7a and 7b on 2026-11-30, for the reason
+7a's own file gives in full. Phases 7b to 11 remain `Proposed`
+rather than `Not started`, which is the honest status and should
+not be promoted to make the table look busier.
 
 Phases 2, 3 and 4 all landed on `develop` without a pull request,
 because there is still no remote, so their `Merged` cells carry a
@@ -602,6 +604,55 @@ redeploys it.
   Per open question 3 as amended, this phase lands in the IPAM's
   own repository rather than here, and what lands here is whatever
   it needed from the libraries and could not get.
+
+  **Split into 7a and 7b on 2026-11-30, because the survey found
+  that this sketch is two phases in two repositories and that the
+  second cannot start until the first lands.** The clause above
+  about "whatever it needed from the libraries and could not get"
+  was written as an afterthought and is most of the work: the
+  survey read the operator's real configuration rather than
+  guessing at it, and teneral cannot serve that LAN at all today.
+
+  The correction that matters is that **the reference
+  implementation on the operator's own network is not dnsmasq.**
+  This plan's whole provenance discipline is built around dnsmasq
+  because that is what Shaken Fist runs and what the lab can
+  lawfully measure. The home LAN runs bind9 and isc-dhcp-server as
+  host packages, with Pi-hole v6 in docker in front of bind, the
+  two sharing port 53 on one host by listen address. dnsmasq
+  remains the measured reference -- what to serve is read from the
+  LAN's configuration, how to serve it is still cited to an RFC or
+  measured against dnsmasq, and nothing is taken from either ISC
+  package, both being MPL-2.0 in an Apache-2.0 tree.
+
+  What the survey found missing is specific. The DHCPv4 front-end
+  derives option 3 and option 6 from the arrival interface, which
+  was right for Shaken Fist, where the gateway is the server, and
+  is false on a LAN whose router, resolver and DHCP server are
+  three different hosts; and five option codes the LAN sets have no
+  encoder. The DNS front-end holds `a` records only, where the
+  LAN's main zone carries eleven CNAMEs and six TXT records; it
+  refuses an underscore in a record name, where `_acme-challenge`
+  is both a record and a zone; it emits no apex NS, which is a
+  divergence `docs/dns.md` calls tolerable only while nothing
+  delegates; and it has no way at all to forward one name out of a
+  zone it is authoritative for, which is what a certificate
+  renewal needs. None of that reopens phase 6's schema: the zones
+  migration's own comments anticipate a second record type and a
+  file beside it, which is what 7a writes.
+
+  **7a**, here, closes those gaps and proves them in the lab
+  against a replica of the LAN's configuration. **7b**, in a new
+  repository named `skep` -- chosen on 2026-11-30, open question 3
+  having left the name unsettled -- is the product: the web
+  interface, the proxy, the systemd unit, packaging, and the
+  cutover of the real LAN, which waits for an interface that can
+  show an operator the store's belief before they commit to it.
+  One library gap is deliberately left to 7b rather than guessed
+  at here: how an authenticated identity maps to a scope, which
+  `docs/api-design.md` says wants deciding against a real
+  authentik configuration rather than on paper. It is library work
+  and lands here, as phase 9's lands in `shakenfist`.
 - **Phase 8: Namespace datapath.** `setns` and one process over
   many networks, per 1c. The consolidation payoff, and the phase
   that tests whether phase 3's storage trait survives contact
