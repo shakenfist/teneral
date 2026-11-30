@@ -145,6 +145,10 @@ async fn serve(
     // Pends forever when no interface is served, so that the daemon
     // without DHCP waits on exactly what it waited on before.
     let dhcp_failed = dhcp.as_ref().map(dhcp::Service::failed);
+    // The same for DNS, and the same wait: it resolves only when a
+    // served server ended without being asked to, and pends forever
+    // for a daemon serving no DNS.
+    let dns_failed = dns.as_ref().map(dns::Service::failed);
     let stop = async move {
         tokio::select! {
             _ = interrupt.recv() => log("stopping on SIGINT"),
@@ -153,6 +157,11 @@ async fn serve(
                 "stopping: a socket DHCPv4 was served on can no longer be read, and a daemon \
                  that holds the protocol's port while answering nothing on it is worse than one \
                  that stopped",
+            ),
+            _ = dhcp::wait_for_failure(dns_failed) => log(
+                "stopping: a server DNS was served on has ended, and a daemon that goes on \
+                 handing out leases naming itself as the resolver while it answers no queries is \
+                 worse than one that stopped",
             ),
         }
     };

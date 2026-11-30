@@ -76,10 +76,27 @@
 //! runtime: a task holds a handle on the store, so a store dropped
 //! while one was still answering would be a daemon blocked on a thread
 //! something was still using.
+//!
+//! # A server that stops by itself
+//!
+//! The library reports a dead socket only to whoever awaits the
+//! server, so each served interface is two servers -- one for its UDP
+//! socket, one for its TCP listener -- each awaited by a task of its
+//! own. One server per socket, because a server's wait ends only when
+//! *every* socket it owns has ended: a UDP socket that died beside a
+//! TCP listener that had not would be noticed by nobody. A server
+//! that ends when nobody asked it to stop is a failure, and it stops
+//! the daemon, naming the interface, the network and the protocol, as
+//! the DHCPv4 front-end does for its socket: a daemon that hands out
+//! leases naming itself as the resolver while no resolver is running
+//! is worse than one that stopped. A requested stop is not one.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -127,34 +144,107 @@ const REVERSE_NAME_SPACE: &str = "in-addr.arpa.";
 
 /// The sockets this daemon serves DNS on, and how to stop them.
 pub struct Service {
-    /// One server per served interface, each owning that interface's
-    /// UDP socket, TCP listener and the tasks reading them.
-    servers: Vec<Served>,
+    /// Told once, read by every task.
+    stop: watch::Sender<bool>,
+    /// Set by a task whose server ended without being asked to.
+    ///
+    /// Shared rather than cloned per task because a `watch` sender is
+    /// not clonable, and every task needs to be able to say this.
+    failed: Arc<watch::Sender<bool>>,
+    /// One task per server: two for every served interface.
+    tasks: Vec<JoinHandle<()>>,
 }
 
-/// One served interface's server, and the name to report it by.
+/// One served interface's servers, before they are being watched.
 struct Served {
-    /// The interface, for the line a failure is reported on.
+    /// What to call the interface and its network in a report.
+    label: Label,
+    /// The server answering on the UDP socket.
+    udp: Server<Handler>,
+    /// The server answering on the TCP listener.
+    tcp: Server<Handler>,
+}
+
+/// Which server a report is about.
+#[derive(Clone)]
+struct Label {
+    /// The served interface.
     ifname: String,
-    /// The server, holding the sockets and the catalog.
-    server: Server<Counting>,
+    /// The network that claimed it.
+    network: String,
+    /// The transport of the socket the server owns.
+    transport: &'static str,
 }
 
 impl Service {
+    /// Watch for a server that has stopped without being asked to.
+    ///
+    /// The daemon selects on this beside its signals, for the reason
+    /// the DHCPv4 front-end's is: a daemon whose resolver has died
+    /// but which goes on handing out leases that name it is the state
+    /// this front-end exists to prevent.
+    pub fn failed(&self) -> watch::Receiver<bool> {
+        self.failed.subscribe()
+    }
+
     /// Stop serving, and wait for every socket to be closed.
     ///
-    /// Returns only when each server's tasks have ended, which is when
+    /// Returns only when each server's task has ended, which is when
     /// its sockets are closed and its handle on the store is given
-    /// back. A server whose socket had already failed says so here:
-    /// that is the one place this daemon learns of it, because
-    /// hickory owns the read loops and reports a failed socket only to
-    /// whoever waits for them.
+    /// back.
     pub async fn stop(self) {
-        for mut served in self.servers {
-            if let Err(error) = served.server.shutdown_gracefully().await {
+        // A send with no receivers left means every task has already
+        // returned, which is the outcome being asked for.
+        let _ = self.stop.send(true);
+
+        for task in self.tasks {
+            // A task that panicked has already said so on its own
+            // account, and there is nothing to do about it now.
+            let _ = task.await;
+        }
+    }
+}
+
+/// Wait on one server, and say so when it ends without being asked to.
+///
+/// Ending is the server's tasks having all returned. Whether they
+/// returned with an error is no part of the judgement: the library
+/// treats a socket closed under it as an error and a listener that
+/// stops accepting as an ordinary return, and either one means this
+/// interface is no longer answered on that transport.
+async fn watch_server(
+    mut server: Server<Handler>,
+    label: Label,
+    mut stop: watch::Receiver<bool>,
+    failed: Arc<watch::Sender<bool>>,
+) {
+    tokio::select! {
+        ended = server.block_until_done() => {
+            let how = match ended {
+                Ok(()) => "ended".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            };
+
+            log(&format!(
+                "the {} server DNS was served on for {} in the network {} {how}; DNS can no \
+                 longer be served on it, and this daemon is stopping rather than handing out \
+                 leases that name a resolver which does not answer",
+                label.transport, label.ifname, label.network
+            ));
+
+            // A send with no receivers is the daemon already shutting
+            // down for its own reasons, which is the outcome this was
+            // asking for.
+            let _ = failed.send(true);
+        }
+        // Either the daemon asked, or the service was dropped without
+        // being stopped, which is the same request made less politely.
+        _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
+            if let Err(error) = server.shutdown_gracefully().await {
                 log(&format!(
-                    "a socket DNS was served on for {} had already stopped: {error}",
-                    served.ifname
+                    "the {} server DNS was served on for {} in the network {} had already \
+                     stopped: {error}",
+                    label.transport, label.ifname, label.network
                 ));
             }
         }
@@ -176,12 +266,36 @@ pub async fn start(
 
     named_once("--dns-interface", &args.dns_interface)?;
 
-    let mut servers = Vec::with_capacity(args.dns_interface.len());
+    let mut served = Vec::with_capacity(args.dns_interface.len());
     for ifname in &args.dns_interface {
-        servers.push(serve_on(store, ifname, args.dns_port, counters).await?);
+        served.push(serve_on(store, ifname, args.dns_port, counters).await?);
     }
 
-    Ok(Some(Service { servers }))
+    // Watched only once every interface has been bound, so that a
+    // refusal to start leaves nothing running to be stopped.
+    let (stop, _) = watch::channel(false);
+    let failed = Arc::new(watch::channel(false).0);
+    let mut tasks = Vec::with_capacity(served.len() * 2);
+
+    for Served { label, udp, tcp } in served {
+        for (server, transport) in [(udp, "UDP"), (tcp, "TCP")] {
+            tasks.push(tokio::spawn(watch_server(
+                server,
+                Label {
+                    transport,
+                    ..label.clone()
+                },
+                stop.subscribe(),
+                Arc::clone(&failed),
+            )));
+        }
+    }
+
+    Ok(Some(Service {
+        stop,
+        failed,
+        tasks,
+    }))
 }
 
 /// Check one interface, build its network's catalog, bind its sockets,
@@ -270,9 +384,11 @@ async fn serve_on(
     let tcp =
         bind_tcp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
-    let mut server = Server::new(handler);
-    server.register_socket(udp);
-    server.register_listener(tcp, TCP_IDLE, TCP_QUEUED_REPLIES);
+    let handler = Handler(Arc::new(handler));
+    let mut udp_server = Server::new(handler.clone());
+    udp_server.register_socket(udp);
+    let mut tcp_server = Server::new(handler);
+    tcp_server.register_listener(tcp, TCP_IDLE, TCP_QUEUED_REPLIES);
 
     log(&format!(
         "serving DNS on {ifname} in the namespace {namespace}: network {network}, \
@@ -296,8 +412,13 @@ async fn serve_on(
     ));
 
     Ok(Served {
-        ifname: ifname.to_owned(),
-        server,
+        label: Label {
+            ifname: ifname.to_owned(),
+            network: network.to_owned(),
+            transport: "",
+        },
+        udp: udp_server,
+        tcp: tcp_server,
     })
 }
 
@@ -565,6 +686,26 @@ impl Counting {
     }
 }
 
+/// One catalog answering on both of an interface's sockets.
+///
+/// Shared rather than built twice, because the counts it keeps are
+/// the interface's and not a socket's.
+#[derive(Clone)]
+struct Handler(Arc<Counting>);
+
+#[teneral_dns::async_trait::async_trait]
+impl RequestHandler for Handler {
+    async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        self.0
+            .handle_request::<R, T>(request, response_handle)
+            .await
+    }
+}
+
 #[teneral_dns::async_trait::async_trait]
 impl RequestHandler for Counting {
     async fn handle_request<R: ResponseHandler, T: Time>(
@@ -595,7 +736,90 @@ impl RequestHandler for Counting {
 mod tests {
     use teneral_dns::hickory_server::proto::rr::Name;
 
-    use super::{Claim, Counted, ResponseCode, claimed_by, counted};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use teneral_api::DnsCounters;
+    use teneral_dns::hickory_server::Server;
+    use teneral_dns::hickory_server::zone_handler::Catalog;
+    use tokio::sync::watch;
+
+    use super::{
+        Claim, Counted, Counting, Handler, Label, ResponseCode, claimed_by, counted, watch_server,
+    };
+
+    /// Longer than anything here takes, and the bound that turns a
+    /// wait that never ends into a failure instead of a hung run.
+    const A_MOMENT: Duration = Duration::from_secs(10);
+
+    /// A server on a loopback socket, which needs no privilege.
+    async fn a_running_server() -> (Server<Handler>, Label) {
+        let handler = Counting::new(
+            Catalog::new(),
+            Arc::new(DnsCounters::default()),
+            "alpha",
+            &[],
+        )
+        .expect("a catalog with no zones");
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback socket");
+        let mut server = Server::new(Handler(Arc::new(handler)));
+        server.register_socket(socket);
+
+        let label = Label {
+            ifname: "eth7".to_owned(),
+            network: "alpha".to_owned(),
+            transport: "UDP",
+        };
+
+        (server, label)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ends_unasked_is_reported_as_a_failure() {
+        let (server, label) = a_running_server().await;
+        let (_stop, stopping) = watch::channel(false);
+        let failed = Arc::new(watch::channel(false).0);
+        let mut told = failed.subscribe();
+
+        // Ending the server from outside is what a dead socket looks
+        // like to the task awaiting it: the server's own tasks return
+        // and nobody asked this one to stop.
+        server.shutdown_token().cancel();
+
+        let watching = tokio::spawn(watch_server(server, label, stopping, failed));
+
+        tokio::time::timeout(A_MOMENT, told.wait_for(|failed| *failed))
+            .await
+            .expect("a dead server is noticed")
+            .expect("the sender is alive");
+        tokio::time::timeout(A_MOMENT, watching)
+            .await
+            .expect("the watcher returns")
+            .expect("the watcher did not panic");
+    }
+
+    #[tokio::test]
+    async fn a_server_asked_to_stop_is_not_a_failure() {
+        let (server, label) = a_running_server().await;
+        let (stop, stopping) = watch::channel(false);
+        let failed = Arc::new(watch::channel(false).0);
+        let told = failed.subscribe();
+
+        let watching = tokio::spawn(watch_server(server, label, stopping, Arc::clone(&failed)));
+        stop.send(true).expect("the watcher is listening");
+
+        tokio::time::timeout(A_MOMENT, watching)
+            .await
+            .expect("a requested stop completes")
+            .expect("the watcher did not panic");
+
+        assert!(
+            !*told.borrow(),
+            "a requested stop was reported as a failure"
+        );
+    }
 
     /// Two networks, because resolving an interface to a network is
     /// exactly the dispatch this project exists to get right.
