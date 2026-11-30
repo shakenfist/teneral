@@ -1,0 +1,184 @@
+# One captured DHCPv4 exchange. See ../../README.md for what a case
+# is, and ../../../../../docs/differential-rig.md for how a capture
+# gets into this corpus lawfully.
+
+summary = "A crafted DISCOVER, and the OFFER dnsmasq 2.91 sent back with all seven configurable codes set."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
+# The docs/provenance.md rows these bytes are the evidence for, by row
+# id. The harness fails this case if the list is empty or if a row id
+# is not in that file's `Row id` column.
+provenance = [
+    "dhcp-classless-route-destination-is-significant-octets",
+    "dhcp-configured-option-order",
+    "dhcp-configured-option-sent-unasked",
+    "dhcp-configured-router-and-resolver-position",
+    "dhcp-domain-search-is-compressed",
+    "dns-domain-name-option-position",
+]
+
+request = "request.hex"
+response = "response.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving dhcp-range=tag:gw-n1,10.0.0.100,10.0.0.150,12h and domain=n1.lab on gw-n1, with --dhcp-option=3,10.0.0.254 --dhcp-option=6,10.0.0.253 --dhcp-option=4,10.0.0.253 --dhcp-option=42,10.0.0.253 --dhcp-option=44,10.0.0.253 --dhcp-option=119,home.stillhq.com,stillhq.com --dhcp-option=121,0.0.0.0/0,192.168.1.3, in that order on argv"
+client = "a crafted DISCOVER from dhcp_probe.py, sent from inside the client endpoint c1a of the same bridge with no parameter request list at all"
+link_type = "EN10MB"
+# The capture file is kept outside this repository, on the development
+# workstation, with its digest here so the two can be tied back
+# together: a pcap is not an artifact a reviewer can read, and the two
+# frames that matter are in the tree as hex text instead.
+pcap = "d7-lan-full-set.pcap"
+pcap_sha256 = "7380254e0ecd8ccf30d921c9a9d69f9a4001eb56203f4f95c4ca5fe1012c5bd0"
+frames = "1 and 2 of 4"
+write_up = "linux-bridge-lab.md, experiment 9"
+request_bytes = 342
+response_bytes = 389
+
+[network]
+# The configuration the capture was taken against, as data: a DHCP
+# reply is not a function of the request alone, and least of all this
+# one -- every option under test here is a row somebody wrote.
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+
+[[network.ranges]]
+name = "pool"
+first = "10.0.0.100"
+last = "10.0.0.150"
+
+# dnsmasq was given `--domain=n1.lab`, which is what puts option 15 in
+# the reply; teneral sends option 15 where the network publishes
+# exactly one zone, so the zone is how this case says the same thing.
+# The lifetime is teneral's own and is on no wire in a DHCP exchange.
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+# All seven codes a network can configure a value for, which is what a
+# household's own dhcpd.conf sets: a router that is not this server, a
+# resolver that is neither, three server lists naming the resolver, two
+# search domains and a default route. The order they appear in here is
+# not load-bearing and could not be: the store holds them keyed by
+# network and code.
+[[network.dhcp_options]]
+code = 3
+value = "10.0.0.254"
+
+[[network.dhcp_options]]
+code = 4
+value = "10.0.0.253"
+
+[[network.dhcp_options]]
+code = 6
+value = "10.0.0.253"
+
+[[network.dhcp_options]]
+code = 42
+value = "10.0.0.253"
+
+[[network.dhcp_options]]
+code = 44
+value = "10.0.0.253"
+
+[[network.dhcp_options]]
+code = 119
+value = "home.stillhq.com,stillhq.com"
+
+[[network.dhcp_options]]
+code = 121
+value = "0,0.0.0.0,192.168.1.3"
+
+[comparison]
+status = "compared"
+fields = [
+    "op",
+    "htype",
+    "hlen",
+    "hops",
+    "xid",
+    "secs",
+    "flags",
+    "ciaddr",
+    "giaddr",
+    "chaddr",
+    "sname",
+    "file",
+    "option-53",
+    "option-54",
+    "option-51",
+    "option-58",
+    "option-59",
+    "option-1",
+    "option-28",
+    "option-15",
+    "ethernet-destination",
+    "ip-source",
+    "ip-destination",
+    "payload-length",
+    "option-3",
+    "option-4",
+    "option-6",
+    "option-42",
+    "option-44",
+    "option-119",
+    "option-121",
+]
+diverges = [
+    "yiaddr",
+    "siaddr",
+    "option-codes",
+]
+asserts = """
+Given request.hex, on a network carrying all seven option values a
+household's own configuration sets, teneral's DHCPv4 front end emits a
+reply carrying the same fifteen options with the same octets in every
+one of them -- and in a different order, which this case asserts as a
+divergence rather than comparing.
+
+**The order of a configured answer cannot be compared, and that is a
+measurement rather than a shortcoming.** The reference implementation
+emits a configured option in the reverse of the order it appeared on
+its own command line: these seven, given as 3, 6, 4, 42, 44, 119, 121,
+come back as 121, 119, 44, 42, 4, 6, 3, and configuring the router and
+the nameserver also moves option 15 from tenth to eighth
+(`dhcp-configured-option-order`,
+`dhcp-configured-router-and-resolver-position`). An order that is a
+function of how somebody's configuration file happened to be written
+is not a protocol fact, and teneral has no configuration order to
+reverse: these values arrive from a table keyed by network and code.
+So teneral keeps every derived option where it was measured -- option
+15 tenth (`dns-domain-name-option-position`) -- replaces the router
+and the nameserver in place where a row configures them, and writes
+the five codes with no measured place of their own after option 15 in
+ascending code order, which is the order the table's own key yields.
+RFC 2131 specifies no order at all and a client reads an options area
+by code rather than by position.
+
+`option-codes` is therefore in `diverges`, where it fails if the two
+orders ever agree, and every option's own value is in `fields`, where
+it fails if any octet of it differs. That split is the whole of what
+this case is for: a reply this rig cannot compare whole is still a
+reply whose every option it can compare.
+
+`payload-length` compares, and the agreement is not luck: both replies
+carry the same fifteen options with the same lengths, so reordering
+them cannot change the count. 347 octets of BOOTP message either way.
+
+Three differences beyond the order. `yiaddr` is the address each
+implementation chose out of the same range; both replies are
+broadcast, so the agreement between `yiaddr` and the IP destination
+cannot hold of either and is not claimed. `siaddr` carries dnsmasq's
+own address where teneral has no boot server and sends zero. And
+nothing compares the IP and UDP checksums, the IPv4 identification or
+the differentiated-services field, which the kernel writes on two of
+teneral's three delivery paths.
+"""

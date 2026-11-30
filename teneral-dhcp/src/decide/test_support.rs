@@ -26,7 +26,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use teneral_store::{Actor, BindingStore, Clock, Selector, SelectorKind, SqliteStore};
+use teneral_store::{
+    Actor, BindingStore, Clock, DhcpOptionCode, Selector, SelectorKind, SqliteStore,
+};
 
 use crate::decide::egress::{Egress, Reply};
 use crate::decide::{Arrival, Decider};
@@ -336,6 +338,19 @@ impl Lab {
             .create_binding(&operator(), network, &selector, address, None)
             .await
             .expect("a binding");
+    }
+
+    /// Have `network` answer `value` for `code`.
+    ///
+    /// Written through the store's own operation, which parses the
+    /// value by its code and refuses what the wire could not carry:
+    /// a test that wrote a row behind that would be a test of a
+    /// configuration no operator could have.
+    pub(crate) async fn set_dhcp_option(&self, network: &str, code: DhcpOptionCode, value: &str) {
+        self.store
+            .set_dhcp_option(&operator(), network, code, value, None)
+            .await
+            .expect("an option value an operator could type");
     }
 
     /// Set how long `network` holds the addresses it gives out.

@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use teneral_dhcp::datapath::UNNAMESPACED;
 use teneral_store::{
-    Actor, BindingStore, ClientIdentity, Clock, RecordData, Selector, SelectorKind, SqliteStore,
+    Actor, BindingStore, ClientIdentity, Clock, DhcpOptionCode, RecordData, Selector, SelectorKind,
+    SqliteStore,
 };
 
 use crate::corpus::Configuration;
@@ -166,6 +167,23 @@ async fn write(store: &SqliteStore, configuration: &Configuration) -> Result<(),
             )
             .await
             .map_err(|why| format!("cannot create the record {}: {why}", record.name))?;
+    }
+
+    // Through the store's own operation, which parses the value by
+    // its code and refuses what the wire could not carry: a case that
+    // wrote a row behind that would be a case taken against a
+    // configuration no operator could have had.
+    for option in &configuration.dhcp_options {
+        let code = DhcpOptionCode::from_number(option.code).ok_or_else(|| {
+            format!(
+                "{} is not a DHCP option code this build serves a configured value for",
+                option.code
+            )
+        })?;
+        store
+            .set_dhcp_option(&OPERATOR, network, code, &option.value, None)
+            .await
+            .map_err(|why| format!("cannot configure the DHCP option {code}: {why}"))?;
     }
 
     for resolver in &configuration.resolvers {

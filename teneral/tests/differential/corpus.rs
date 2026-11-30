@@ -138,6 +138,24 @@ pub struct Configuration {
     /// The records an operator wrote into those zones.
     #[serde(default)]
     pub records: Vec<Record>,
+    /// The DHCPv4 option values it configures, by code.
+    ///
+    /// Part of the configuration in exactly the sense the ranges are.
+    /// A configured value replaces what the front-end derives from the
+    /// arrival interface for the two codes it derives, and is the only
+    /// source there is for the other five, so a case captured against
+    /// a server that was given one has to say so or the comparison
+    /// would be against a configuration the capture was not taken
+    /// under.
+    ///
+    /// The order of this list is not load-bearing and is deliberately
+    /// not asserted on: the store holds these keyed by network and
+    /// code, so there is no configuration order for either
+    /// implementation to reproduce. Which is itself the reason a case
+    /// carrying several of them records the option order as a
+    /// divergence.
+    #[serde(default)]
+    pub dhcp_options: Vec<DhcpOptionValue>,
     /// The resolvers it forwards to, which is what makes forwarding
     /// opt-in per network rather than a global switch.
     ///
@@ -194,6 +212,19 @@ pub struct Record {
     /// The whole owner name, not a label relative to a zone.
     pub name: String,
     pub address: Ipv4Addr,
+}
+
+/// One DHCPv4 option value an operator configured.
+///
+/// The code as a number, which is what an operator writes and what the
+/// store's column holds, and the value in the store's own canonical
+/// spelling -- so a case says what was configured in the words the
+/// configuration is kept in rather than in a rendering of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpOptionValue {
+    pub code: u8,
+    pub value: String,
 }
 
 /// One lease the server held when the exchange was captured.

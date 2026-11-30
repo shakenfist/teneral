@@ -180,6 +180,29 @@ pub enum Note {
         /// The option code whose value was dropped.
         code: u8,
     },
+    /// A value an operator configured for an option is one this
+    /// front-end would not write, so the answer went out without that
+    /// option.
+    ///
+    /// The outbound half of [`Note::OptionNotUnderstood`], and the
+    /// line is for the same reason: it is the difference between "no
+    /// row configures this option" and "a row configures it and we
+    /// could not write it". Without it a client is answered with an
+    /// option missing and nothing anywhere says so, which is the
+    /// silent wrong answer this front-end exists to prevent.
+    ///
+    /// No row in the store can produce one today: every configured
+    /// value is parsed and refused on the write path, where an
+    /// operator is present to be told. This is what reports one that
+    /// reached the column some other way -- a migration, a schema
+    /// widened ahead of an encoder -- which is exactly the moment
+    /// somebody needs a line to find.
+    OptionNotWritable {
+        /// The option code whose configured value was dropped.
+        code: u8,
+        /// What about the value this layer could not carry.
+        detail: String,
+    },
     /// A network could not offer this client an address.
     NothingToOffer {
         /// The network that was asked.
@@ -268,6 +291,11 @@ impl fmt::Display for Note {
             Note::OptionNotUnderstood { code } => write!(
                 formatter,
                 "option {code} arrived with a value that would not decode and was dropped"
+            ),
+            Note::OptionNotWritable { code, detail } => write!(
+                formatter,
+                "option {code} was configured with a value this answer could not carry and was \
+                 left out of it: {detail}"
             ),
             Note::NothingToOffer { network, detail } => write!(
                 formatter,

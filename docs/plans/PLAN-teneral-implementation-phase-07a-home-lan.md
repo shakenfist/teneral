@@ -316,10 +316,43 @@ out in full -- 20 as the reference encodes them, because it
 compresses the shared suffix
 (`dhcp-domain-search-is-compressed`) -- and 5 of classless route,
 so the bound is nowhere near either way.
-`LARGEST_OPTIONS_BYTES` grows to
-account for seven more options at their refused maximum, and the
-definition of done asserts the computed capacity against a
-worst-case answer rather than trusting the constant.
+**7a-c found a third behaviour above those two, and it is the one
+this decision did not have a position on.** Between 255 octets of one
+value and the room left in a reply, the store accepts and `encode` is
+documented as sending an answer whole rather than truncating it -- "a
+floor and not a size". So teneral neither refuses nor drops: it sends
+a larger reply than the reference would. Seven options at the accepted
+maximum, with a suffix and a client's name beside them, is 2,386
+octets of DHCP message, where RFC 2131 section 2 obliges a client to
+be prepared for an options field of 312 octets and so for a message of
+576 octets of IP datagram -- 548 of DHCP message once the IP and UDP
+headers come off.
+
+Three things were established before deciding what to do about it.
+**RFC 2131 does not make honouring the client's stated maximum a
+requirement on a server.** Section 3.5 says a client SHOULD send
+option 57 "to let the server know how large the server may make its
+DHCP messages", and the only server-side rule anywhere in the document
+is Table 3 in section 4.3, which says a server MUST NOT *include* that
+option in an OFFER, an ACK or a NAK. No section caps a reply by it.
+**RFC 2132 section 9.10 sets the option's minimum legal value at 576
+octets**, which is the same number section 2 already obliges a client
+to accept, so a client that sends one is asking for more rather than
+for less. And **teneral does not read option 57 at all**: it is not a
+field of the parsed request, so the front-end could not respect a
+stated maximum today even if it decided to.
+
+So nothing bounds the total, and this phase does not fix it. The
+reasons are in the risk below rather than here, and the consequence for
+this decision is that `LARGEST_OPTIONS_BYTES` does **not** grow to
+cover seven options at their refused maximum: a two-kilobyte
+reservation on every answer in order to size one nobody will ever
+configure is the wrong trade, and a worst-case constant that is
+satisfied by an answer no client must accept asserts nothing worth
+asserting. The constant is replaced by an exact per-answer
+computation, which reserves what each answer needs and is a second
+statement of the option set that a test can hold the encoder to.
+Definition of done item 14 is corrected where it was written.
 
 **The length the refusal is made against is the value written out
 in full, with no compression**, and 7a-b chose that rather than
@@ -619,13 +652,13 @@ None of these may run in parallel in one worktree: two
 |------|--------|-------|-----------|---------------------|
 | 7a-a | high | opus | none | Measure the reference implementation for everything this phase ships, before any of it is built. Deploy `playbooks/linux-bridge-lab-debian-13.yml` from `private/homelab-deployments-lfs` -- **deploy it yourself and record the deployment identifier with the kernel and dnsmasq package versions**, because the master plan's *Future work* records that phase 5 left one running on purpose and phase 6 found it reaped. Run dnsmasq by hand with everything on argv and `--conf-file=/dev/null`, as every other measurement in this project does. Ten questions, each becoming a row in `docs/provenance.md` scoped to this deployment and each with a capture retained outside both repositories beside its digest: (i) the wire order and encoding of `dhcp-option=3,<addr>` and `6,<addr>` when they are given explicitly rather than defaulted, and whether the position differs from the defaulted case phase 5 measured; (ii) where options 4, 42, 44, 119 and 121 land in the order, each alone and all together, since phase 5 established that the order is measured and not ours to choose; (iii) the exact bytes of option 119 for `home.stillhq.com` and `stillhq.com` -- specifically whether RFC 1035 section 4.1.4 name compression is used between the two names, which RFC 3397 section 2 permits and which changes the length; (iv) the exact bytes of option 121 for a default route via one router (`0, 192, 168, 1, 3` in the LAN's spelling) and for a /24 route, against RFC 3442 section 2's destination descriptor; (v) what the reference does with an option value too long for one option -- whether it splits per RFC 3396 or refuses -- which decision 5 declines to copy and should record what it declined; (vi) **whether a CNAME is chased**: configure `cname=alias,host` with an `address=`/hosts entry for `host`, query the alias for A, and record whether the answer holds the CNAME alone or the CNAME and the A, what the `aa` bit says, and what a chase to a name the server does not hold produces. This is the measurement decision 6 may be rewritten against; (vii) a TXT record via `txt-record=`, its rdata encoding for one string and for two, and what an A query for a TXT-only name answers; (viii) whether an apex NS is emitted for a `local=`-only domain as well as for a declared authoritative one, since `docs/dns.md` records the measurement only for the latter; (ix) **the forward override**: with a domain served locally, configure `server=/_acme-challenge.<domain>/<upstream>` and record whether a query for that name and for a name beneath it leaves the box, whether a sibling name in the same domain still gets an authoritative denial, and what happens when the override's name is not inside any local domain. Use a stub upstream that records what it was asked, as phase 6's tests do, so "nothing left" is recorded as a measurement rather than inferred from an absent answer; (x) an underscore label in a configured name, and whether the reference accepts it as a record name and as a client's option 12 hostname -- the two halves of decision 8. Where a measurement contradicts a decision above, **say so in this step's execution notes and correct the decision at its source**; do not work around it. Tear the lab down when the step is complete and record that you did. Commit subject: "Measure what a home LAN asks of the server." |
 | 7a-b | high | opus | none | The store's DHCPv4 option table. A new migration `0013_dhcp_options.sql` beside `0010_zones.sql`, taking the schema to 13: `dhcp_option (network TEXT NOT NULL REFERENCES network(name) ON DELETE RESTRICT, code INTEGER NOT NULL, value TEXT NOT NULL, cursor_seq INTEGER NOT NULL, written_by TEXT NOT NULL, PRIMARY KEY (network, code))` `STRICT`, with `CHECK (code IN (3, 4, 6, 42, 44, 119, 121))` mirroring the `selector_kind` constraint in `0003_bindings.sql` and `static_record`'s `type` constraint in `0010_zones.sql:165` -- read both, and carry a comment saying the same thing theirs do about why the list is duplicated in the code. No index beside the primary key: the only question asked is "every option this network sets", which the key's leading column answers in the order the key holds. **Write-path validation per decision 4**, in `teneral-store/src/ops.rs` beside `canonical_dns_name` at `:325`, which is the pattern: parse the value by code, refuse what the encoder could not write, and store the one canonical rendering so a value cannot become two rows. Codes 3, 4, 6, 42 and 44 are lists of IPv4 addresses, at least one, canonically rendered dotted-quad and comma-separated; 119 is a list of domain names, each label letters, digits and hyphens per RFC 1123, refused if a label exceeds 63 octets or the name 255; 121 is a list of `<prefix-length>,<destination>,<router>` triples with the prefix length 0 to 32 and the destination's host bits zero. **Also refuse per decision 5** any value whose encoded length would exceed 255 octets; the encoder lands in 7a-c, so compute the length here from the canonical form and leave a test asserting the two agree once both exist. Trait methods on the store: a write, a remove and a per-network read, network-scoped and cursor-returning -- `scripts/check-store-trait.sh` enforces both and will fail the commit otherwise, so read it first. Behaviour tests in `teneral-store/src/behaviour.rs` including **two networks setting the same code to different values and each reading back its own**, which is the two-network isolation test the master plan requires of anything touching the store. Commit subject: "Hold a network's DHCP option values." |
-| 7a-c | high | opus | none | Encode and serve the options. `teneral-dhcp/src/wire/answer.rs`: read `encode` at `:572` and `ServerFacts` at `:160` first, including the doc comment at `:183` saying the address "is also the server identifier, the router and the nameserver", which is the sentence this step makes conditional. Add encoders for codes 4, 42 and 44 (RFC 2132 sections 3.6, 8.3 and 8.5 -- a list of addresses, four octets each, length a multiple of four), 119 (RFC 3397 section 2, with the compression question answered by 7a-a measurement (iii) rather than chosen) and 121 (RFC 3442 section 2: one prefix-length octet, then only the significant octets of the destination, then four octets of router; a prefix length of 0 contributes no destination octets, which is the LAN's default route and the case most likely to be got wrong). Mirror the existing `push_address`/`push_text` helpers and their round-trip tests. Configured values override the derived option 3 and 6 per decision 2; everything else stays derived, and options 1, 28 and the timers are not configurable. **The option order is measured, from 7a-a measurements (i) and (ii), and is not yours to choose** -- phase 5 put option 15 tenth for this reason and `docs/dhcpv4.md:152` records why. `encode` stays infallible: the store refused anything unwritable, and the capacity constant `LARGEST_OPTIONS_BYTES` grows to cover the new options at their maximum, with a test asserting a worst-case answer does not reallocate rather than asserting the constant's value. Differential cases in `teneral/tests/differential/`, citing the `docs/provenance.md` rows 7a-a wrote, for each new option alone and for the LAN's full set together. Commit subject: "Serve the options a LAN's own routers need." |
+| 7a-c | high | opus | none | Encode and serve the options. `teneral-dhcp/src/wire/answer.rs`: read `encode` at `:572` and `ServerFacts` at `:160` first, including the doc comment at `:183` saying the address "is also the server identifier, the router and the nameserver", which is the sentence this step makes conditional. Add encoders for codes 4, 42 and 44 (RFC 2132 sections 3.6, 8.3 and 8.5 -- a list of addresses, four octets each, length a multiple of four), 119 (RFC 3397 section 2, with the compression question answered by 7a-a measurement (iii) rather than chosen) and 121 (RFC 3442 section 2: one prefix-length octet, then only the significant octets of the destination, then four octets of router; a prefix length of 0 contributes no destination octets, which is the LAN's default route and the case most likely to be got wrong). Mirror the existing `push_address`/`push_text` helpers and their round-trip tests. Configured values override the derived option 3 and 6 per decision 2; everything else stays derived, and options 1, 28 and the timers are not configurable. **The derived options' order is measured and is not yours to choose** -- phase 5 put option 15 tenth for this reason and `docs/dhcpv4.md:152` records why. **The order of the five configured codes that have no derived value is yours to choose, and this row claimed the opposite until 7a-c corrected it.** What 7a-a measured is that the reference's order for a configured option is the reverse of the order it appeared on its own command line (`dhcp-configured-option-order`), and that configuring 3 and 6 moves option 15 from tenth to eighth (`dhcp-configured-router-and-resolver-position`) -- an artefact of how a configuration file was written rather than a protocol fact, and nothing teneral could read off, its values arriving keyed `(network, code)` with no configuration order to reverse. So choose a deterministic order, document it where the encoder is, and have the rig assert the divergence for a configured answer rather than comparing it or deleting the case. `encode` stays infallible: the store refused anything unwritable. `LARGEST_OPTIONS_BYTES` is **not** grown to cover seven options at their maximum -- see decision 5's third behaviour and the risk below -- so the reservation becomes a per-answer computation and the test asserts it against the answer it builds. Differential cases in `teneral/tests/differential/`, citing the `docs/provenance.md` rows 7a-a wrote, for each new option alone and for the LAN's full set together. Commit subject: "Serve the options a LAN's own routers need." |
 | 7a-d | high | opus | none | CNAME and TXT records, and the name shape they need. Three places in one commit, which is what `docs/dns.md`'s limits table says adding a record type costs: the store's constraint, its record type, and the front-end's answer. (1) A migration `0014_record_types.sql` widening `static_record`'s `CHECK (type IN ('a'))` to `('a', 'cname', 'txt')` -- SQLite cannot alter a CHECK, so this is the table rebuild the migration writes out explicitly, forward-only like every other migration here. (2) The canonical rdata for each: a CNAME's is a canonical domain name, a TXT's is its character-strings, each at most 255 octets per RFC 1035 section 3.3, canonically rendered so equality stays sound -- the `rdata` column is a primary-key component and `0010_zones.sql`'s comment above it explains what that demands. (3) **Decision 8's split of the name validator**: `canonical_dns_name` at `teneral-store/src/ops.rs:325` becomes two functions, one for a record name allowing an underscore in any label (RFC 2181 section 11), one for a hostname that does not (RFC 1123 section 2.1), with every existing caller re-pointed deliberately -- the client-supplied option 12 name and a binding's hostname keep the strict rule and their refusal tests must pass unchanged. (4) **Decision 7's collision rule** on the write path, both directions, with the projection case asserted on the read path instead. (5) `teneral-dns`: answer CNAME and TXT, and chase a CNAME per decision 6 as 7a-a measured it -- within the network's own zones, bounded at eight hops, stopping at a target that is not ours. (6) `teneral/src/cli.rs:583` documents the record type as "`a`, which is the only one a zone publishes"; that sentence and the surrounding help text change here. Two-network tests throughout: the same alias in two networks pointing at different targets, each answered from its own. Differential cases citing 7a-a's rows (vi), (vii) and (x). Commit subject: "Answer the types a real zone holds." |
 | 7a-e | high | opus | none | The forward override and the apex NS. (1) A migration `0015_forward_names.sql`: `forward_name (network, name, address)` per decisions 9 and 10, with `cursor_seq` and `written_by`, the network leading the key, the name canonical per 7a-d's record-name validator, the address carrying the two CHECK constraints every address column in this schema carries, and no port column -- `0010_zones.sql`'s comment on `upstream_resolver`'s missing port explains the precedent. Refuse on the write path a name not inside any of the network's zones. (2) `teneral-dns`: the longest matching row wins and sends the query to that row's addresses; no match leaves phase 6's authoritative denial exactly as it is. **This is the one change in this phase that lets a name inside our own zone leave the box, so it is the one to test hardest**: a stub upstream that records what it was asked, per phase 6's pattern, binding a distinct loopback address on port 53 because an upstream is keyed `(network, address)` with no port column; assertions that the configured name and a name beneath it leave, that a sibling does not, and that **a name configured in one network does not leave in the other** -- two networks, same zone suffix, override in one only. Read phase 6's `teneral-dns/src/upstream.rs` and its tests before starting, since the per-network forwarder and its unshared cache are the structure this hangs off. (3) The apex NS per decision 11: `ns.<suffix>` at the apex, with an A record for that name at the arrival interface's address, derived like the SOA. `teneral-dns/src/reverse.rs:118` and `:328` already match `SOA | NS` at the origin and are where the reverse zone's half goes. Replace the rig's divergence assertion for the apex NS with a comparison, and update the row in `docs/dns.md`'s limits table rather than deleting it. Commit subject: "Forward one name, and name the zone's server." |
 | 7a-f | medium | sonnet | none | Notice a dead DNS socket, per decision 12. `docs/dns.md`'s limits table row "Noticing that a DNS socket has died" states the problem and the shape of the fix: the library reports a dead socket only to whoever awaits the server, so this needs a task and a cancellation handle per served network. Read `teneral/src/dns.rs` for how the servers are started and `teneral/src/dhcp.rs` for what the DHCPv4 side does when its socket fails, which is the behaviour to match -- fatal, with an error naming the interface and the network. The daemon's shutdown path must still be graceful for the ordinary case; what changes is that an unexpected server exit becomes an error rather than a value nobody reads until the daemon stops. Delete the limits-table row and the sentence in `docs/dns.md` that offers the authoritative-answer counter as the field signal for this, since it stops being the only signal. Commit subject: "Stop when the DNS server stops." |
 | 7a-g | high | opus | none | The control API and the debugging client. Operations over the two new resources -- `dhcp_option` from 7a-b and `forward_name` from 7a-e -- following exactly the shape phase 6 used for zones, records and upstreams: read `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md` together, because `scripts/check-api-docs.sh` asserts every operation is documented and every documented operation exists, and it will fail the commit for either half. The widened record types from 7a-d change the existing record operations' validation rather than adding operations. Capabilities unchanged: these are per-network resources, so `read`/`write`/`watch` over the token's scope, with a refusal test per operation for a token scoped to another network -- the pattern phase 4 established and the only thing that makes the scope real. Widen `teneral/src/client.rs` and `teneral/src/cli.rs` to reach every new operation; the existing test that names every operation in the schema rather than counting subcommands is what proves it, so that test is the one to extend. Watch events for both new resources, with the event kinds following the existing naming. Commit subject: "Reach the new resources over the API." |
 | 7a-h | high | opus | none | The lab, serving a replica. Deploy `playbooks/linux-bridge-lab-debian-13.yml` again, record the deployment identifier with its kernel and package versions, and run **teneral** on it configured as a replica of `192.168.1.0/24`: option 3 at a router that is not the server, option 6 at a resolver that is not the server, options 4, 42 and 44 at that resolver, option 119 with two search domains, option 121 with a default route; a zone with A records, at least three CNAMEs including one pointing outside the zone, a TXT record, an `_acme-challenge` forward override pointing at a stub upstream, reverse answers, and **at least 64 reservations**, which is the LAN's real count and the difference between a population and an example. Configure all of it with the debugging client and nothing else, as phase 6's lab was, and keep the second network configured differently throughout so every result is also an isolation result. Measure: a client receiving the full option set and a capture proving the bytes; `dig` showing the CNAME chase, the TXT, the apex NS and an authoritative denial for a sibling of the forwarded name; the stub upstream's record of exactly which names reached it; and the store read per query for a chased CNAME against phase 6's figures of 5025 and 2113 queries a second, which is the number decision 6's cost should be argued from. Then **kill the DNS server's socket from outside and confirm the daemon stops**, which is 7a-f's only end-to-end proof. Tear the lab down and say so. Where the replica cannot be made faithful, say which part and why rather than narrowing the claim quietly. Commit subject: "Serve a replica of the LAN in the lab." |
-| 7a-i | medium | sonnet | none | Documentation and fold-back. No front-end code. (1) `docs/dhcpv4.md`: the option table at `:141` gains five rows and two of its existing rows become conditional; the paragraph at `:152` about measured order needs the new positions; a section on configuring an option value, what each code's value looks like, and the two refusals -- an unencodable value and one over 255 octets with decision 5's reasoning. (2) `docs/dns.md`: CNAME and TXT with the chase rule and its bound, the forward override with the isolation argument and the test that holds it, the apex NS; and in the limits table, **four rows change rather than being appended to** -- "Any record type but an address record" narrows to what is still missing (SRV, MX, and AAAA for a different reason), "An apex NS record" goes, "Noticing that a DNS socket has died" goes, and the record-name sentence about underscores is corrected. (3) `docs/binding-store.md`: the two new resources. (4) `ARCHITECTURE.md`: only if the shape changed -- it did not, so check and say so rather than editing. (5) `AGENTS.md`: only conventions that changed, which is the split name validator and nothing else; every line there costs context on every task. (6) `docs/provenance.md`: 7a-a's rows are already there, so this is a consistency read rather than a write. (7) **Fold back into the master plan**: phase 7's row becomes 7a and 7b, the sketch paragraph is rewritten against what the survey found -- the reference implementation on the operator's own network being bind9 and isc-dhcp-server rather than dnsmasq, which is the load-bearing correction -- the *Future work* entries this phase closes or rewrites, and new entries written in full rather than named: the RFC 3396 split declined in decision 5, options 249 and 150 and why they were excluded, SRV and the record types still missing, the identity-to-scope mapping 7b needs from these libraries, and the two stale pre-repository claims this phase corrected with a note that issue #6 names two files and there were four. (8) Correct the three pre-repository claims the survey found stale: `docs/releasing.md`'s "Nothing here can run yet", the master plan's *Future work* entry on the GitHub side, and the master plan's Execution prose saying phases 2, 3 and 4 landed without a pull request "because there is still no remote", which was true when written and is a tense error now. Commit subject: "Document what a home LAN needs." |
+| 7a-i | medium | sonnet | none | Documentation and fold-back. No front-end code. (1) `docs/dhcpv4.md`: the option table at `:141` gains five rows and two of its existing rows become conditional; the paragraph at `:152` about measured order needs the new positions; a section on configuring an option value, what each code's value looks like, and the two refusals -- an unencodable value and one over 255 octets with decision 5's reasoning. (2) `docs/dns.md`: CNAME and TXT with the chase rule and its bound, the forward override with the isolation argument and the test that holds it, the apex NS; and in the limits table, **four rows change rather than being appended to** -- "Any record type but an address record" narrows to what is still missing (SRV, MX, and AAAA for a different reason), "An apex NS record" goes, "Noticing that a DNS socket has died" goes, and the record-name sentence about underscores is corrected. (3) `docs/binding-store.md`: the two new resources. (4) `ARCHITECTURE.md`: only if the shape changed -- it did not, so check and say so rather than editing. (5) `AGENTS.md`: only conventions that changed, which is the split name validator and nothing else; every line there costs context on every task. (6) `docs/provenance.md`: 7a-a's rows are already there, so this is a consistency read rather than a write. (7) **Fold back into the master plan**: phase 7's row becomes 7a and 7b, the sketch paragraph is rewritten against what the survey found -- the reference implementation on the operator's own network being bind9 and isc-dhcp-server rather than dnsmasq, which is the load-bearing correction -- the *Future work* entries this phase closes or rewrites, and new entries written in full rather than named: the RFC 3396 split declined in decision 5, **the unbounded total size of a reply carrying several configured options, which 7a-c found and this plan's risks state in full -- option 57 unread, no drop policy measured, and no honest total bound available on the write path**, options 249 and 150 and why they were excluded, SRV and the record types still missing, the identity-to-scope mapping 7b needs from these libraries, and the two stale pre-repository claims this phase corrected with a note that issue #6 names two files and there were four. (8) Correct the three pre-repository claims the survey found stale: `docs/releasing.md`'s "Nothing here can run yet", the master plan's *Future work* entry on the GitHub side, and the master plan's Execution prose saying phases 2, 3 and 4 landed without a pull request "because there is still no remote", which was true when written and is a tense error now. Commit subject: "Document what a home LAN needs." |
 
 ## Risks and mitigations
 
@@ -672,6 +705,32 @@ a store created by 0001-0012 must open, report no options and no
 forward names, and answer a query, with no operator writing
 anything. If a fourth migration becomes necessary, the definition
 of done item is corrected where it was written, as phase 6's was.
+
+**Nothing bounds the options of one reply as a sum, and this phase
+leaves it that way.** The store refuses a value above 255 octets, one
+code at a time; `encode` sends an answer whole; and seven codes at
+that bound is 2,386 octets of DHCP message where RFC 2131 section 2
+obliges a client to be prepared for 548. On the link this deployment
+uses that is also two IP fragments. **This is a defect rather than a
+divergence, and it is deliberately not fixed in 7a.** Three reasons.
+Fixing it properly means a request-aware budget -- teneral does not
+read option 57, so it has nothing to budget against yet, and reading
+it is a parser change with its own measurement to take. It also means
+a policy for which option is dropped first when the budget is spent,
+which is a decision with nothing to measure it against: 7a-a measured
+only that the reference drops with a log line
+(`dhcp-option-without-room-is-dropped-silently`) and never which
+option it chooses. And the obvious cheaper fix -- a total bound on the
+write path -- cannot be made honestly from the store, whose rows know
+nothing of the suffix the network publishes, the client's own name, or
+what the client said it could accept.
+*Mitigation:* the configuration this phase exists to serve is 59
+octets of options, a reply of 412 against the 548 a client must
+accept, and both numbers are asserted by a test rather than argued
+here. The worst case is asserted too, as exceeding that bound, so it
+fails the day somebody bounds it and does not say so. 7a-i carries it
+into the master plan's *Future work* in full, with what a fix would
+need.
 
 **The lab gets reaped.** Phase 5 left a deployment running on
 purpose and phase 6 found it gone, out of sixty-two instances on
@@ -732,8 +791,13 @@ rather than ticking it.
 9. Options 4, 42, 44, 119 and 121 are emitted with the bytes RFC
    2132 sections 3.6, 8.3 and 8.5, RFC 3397 section 2 and RFC
    3442 section 2 specify, asserted against a capture rather
-   than against the builder's inputs, and each position in the
-   option order cites a `docs/provenance.md` row from 7a-a.
+   than against the builder's inputs. The derived options' positions
+   each cite a `docs/provenance.md` row from 7a-a; the five
+   configured codes' positions cite none, because 7a-a measured that
+   there is no such fact to cite, and the order teneral chose for them
+   is documented with its reasoning where the encoder is. The rig's
+   case for a configured answer asserts the order as a divergence and
+   compares every option's own octets.
 10. An option 121 value whose prefix length is 0 encodes to five
     octets -- one length octet, no destination octets, four
     router octets -- which is the LAN's default route and the
@@ -753,11 +817,23 @@ rather than ticking it.
     the reference accepts a value that does not fit in the reply
     and drops it with only a log line, and teneral refuses it.
 14. `Answer::encode` is still infallible -- it returns `Vec<u8>`
-    and not a `Result` -- and a worst-case answer carrying every
-    configurable option at its refused maximum does not exceed
-    the capacity `LARGEST_OPTIONS_BYTES` reserves, asserted by a
-    test that builds that answer rather than by reading the
-    constant.
+    and not a `Result`. **The rest of this item was wrong and is
+    corrected here.** Asserting a worst-case answer against the
+    capacity a constant reserves is satisfied by growing the constant,
+    which says nothing about whether the reply is one a client can
+    receive; and the worst case is two kilobytes, which is not a
+    reservation to make on every answer. So three assertions replace
+    it, each against a number that means something. The capacity an
+    answer reserves equals the length it encodes to, for every shape
+    of answer there is, which is what holds the length computation and
+    the encoder to one option set. A household's whole option set,
+    with a suffix and the longest client name there is, fits inside
+    the 548 octets of DHCP message RFC 2131 section 2 obliges a client
+    to accept -- 412 of them. And an answer carrying every
+    configurable option at the maximum the store would accept
+    **exceeds** that, at 2,386 octets, which is asserted rather than
+    left to be discovered: it is the risk below, in a form that fails
+    if somebody fixes it without saying so.
 15. A CNAME is answered and chased exactly as 7a-a measured the
     reference, with the chase bounded at eight hops, a
     configured loop answering with what it gathered, and a target
@@ -1030,3 +1106,92 @@ used for a zone. `ARCHITECTURE.md`'s claim that "the store holds no
 option of any kind today" is corrected here too, because it became
 false the moment the migration landed. `docs/binding-store.md` is
 left to 7a-i, which the step table assigns it to.
+
+**2026-11-30, AEDT. Step 7a-c: the options a household's own routers
+need are encoded and served.** Codes 4, 42 and 44 share one encoder,
+because RFC 2132 sections 3.6, 8.3 and 8.5 say the same thing about
+their own code in nearly the same words and the three differ in what
+the addresses are *for* and in nothing the wire can see. Code 119 is
+RFC 3397 section 2's list of RFC 1035 names, compressed. Code 121 is
+RFC 3442 section 2's destination descriptor, with only the significant
+octets of the destination and a default route of five octets. A
+configured value for code 3 or 6 replaces the derived one where the
+derived option already sits, so `ServerFacts`'s own sentence about its
+address being "the server identifier, the router and the nameserver"
+is now conditional on two of the three. `encode` is still infallible
+and every value is encoded before it reaches it, with its length byte
+computed where the width of the field is known -- the arrangement
+`ClientName` and `DomainName` already had.
+
+**The option order is a choice, and this step's row said it was
+measured.** Both halves are corrected above. What 7a-a measured is
+that the reference's order for a configured option is its own
+command line reversed, so there is no fact there to read off and
+teneral has no configuration order to reverse. The order chosen is:
+every derived option exactly where it was measured, option 15 tenth
+and the client's name last; a configured value for code 3 or 6 in the
+place the derived option occupies, because the position is measured
+and the value is not; and the five codes with no derived value after
+option 15 in ascending code order, which is what the store's key
+already yields and needs no second rule. RFC 2131 specifies no order
+at all and a client reads an options area by code. The differential
+rig therefore compares the order for a reply carrying one configured
+option -- where the two implementations agree, both putting it
+eleventh -- and asserts it as a divergence for a reply carrying
+several, which is the one case where they cannot agree.
+
+**The reply-size question is settled as a defect this phase does not
+fix, and it is recorded in the risks rather than in a code comment.**
+Decision 5 now carries the three findings it rests on: RFC 2131
+obliges no server to honour the client's stated maximum -- its only
+server-side rule about option 57 is that a reply MUST NOT carry one --
+RFC 2132 section 9.10's minimum legal value is the 576 octets a client
+already has to accept, and teneral does not read the option at all.
+Definition of done item 14 is rewritten against numbers that mean
+something: 412 octets for a household's whole option set against the
+548 a client must accept, 2,386 for the worst case, and the capacity
+an answer reserves equal to the length it encodes to. That last
+replaced `LARGEST_OPTIONS_BYTES` with a per-answer computation, which
+is both a better reservation and a second statement of the option set
+that a test holds the encoder to -- the drift a worst-case constant
+was there to absorb rather than to notice.
+
+**Option 119 is compressed, and matches the reference byte for byte on
+every shape it was measured in**: two names sharing a suffix in twenty
+octets, three sharing at two depths in twenty-four, two sharing their
+last two labels in twelve, and two sharing nothing written out in full
+with no pointer between them -- the root being neither pointed at nor
+registered to be. The obligation 7a-b left behind is asserted in the
+direction it was written: what this writes for a value the store
+accepted is no longer than `DhcpOptionValue::encoded_len`, and for a
+household's search list it is eleven octets shorter.
+
+**A configured value this layer will not write costs the option and
+not the answer, and says so.** The drop is the right ruling -- a panic
+is a cluster-wide outage and a reply that fails entirely is worse than
+one option short -- but it was silent, which is the failure this plan's
+own premises start with and the one decision 5 criticises the
+reference for committing with a log line. There is now a note for it
+beside the one an inbound option whose value would not decode already
+gets, carrying the code and what about the value could not be carried,
+threaded out of the encoding step to the answer's own notes and logged
+once per reply. No row the store wrote can produce one, and the
+variant says so: it reports a value that reached the column some other
+way, which is exactly when somebody needs a line to find.
+
+Two smaller things. The wire layer gained a `NetworkFacts` beside
+`ServerFacts` -- what an operator wrote, against what the interface was
+observed to hold -- which replaced the `domain` parameter rather than
+adding an eighth: the two are read together on every answer that
+describes a configuration, and an answer built from one network's zones
+and another's options is one nobody could reconstruct. And
+`BindingStore::dhcp_options`'s own comment said the wire order was
+"measured rather than chosen", which 7a-b wrote under the premise this
+step corrected; it now says which part is which.
+
+Six differential cases, each citing 7a-a's rows: one per new code
+alone, comparing the order as well as the bytes, and one for all seven
+together, where `option-codes` is the declared divergence and every
+option's own octets are compared. `make test` passes 536 tests across
+fourteen suites, against 509 at the end of 7a-b; `make lint` and
+`pre-commit run --all-files` are clean.

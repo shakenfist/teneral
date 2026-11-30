@@ -1,0 +1,139 @@
+# One captured DHCPv4 exchange. See ../../README.md for what a case
+# is, and ../../../../../docs/differential-rig.md for how a capture
+# gets into this corpus lawfully.
+
+summary = "A crafted DISCOVER, and the OFFER dnsmasq 2.91 sent back with option 42 configured."
+
+# The protocol these bytes are of. The harness refuses a case naming a
+# protocol it has no subject for, which is what keeps a third protocol
+# from arriving as a copy of a second one's directory.
+protocol = "dhcpv4"
+
+# The docs/provenance.md rows these bytes are the evidence for, by row
+# id. The harness fails this case if the list is empty or if a row id
+# is not in that file's `Row id` column.
+provenance = [
+    "dhcp-configured-option-order",
+    "dhcp-configured-option-sent-unasked",
+    "dhcp-unasked-option-set",
+    "dns-domain-name-option-position",
+]
+
+request = "request.hex"
+response = "response.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving dhcp-range=tag:gw-n1,10.0.0.100,10.0.0.150,12h and domain=n1.lab on gw-n1, with --dhcp-option=42,10.0.0.253"
+client = "a crafted DISCOVER from dhcp_probe.py, sent from inside the client endpoint c1a of the same bridge with no parameter request list at all"
+link_type = "EN10MB"
+# The capture file is kept outside this repository, on the development
+# workstation, with its digest here so the two can be tied back
+# together: a pcap is not an artifact a reviewer can read, and the two
+# frames that matter are in the tree as hex text instead.
+pcap = "d4-alone-42.pcap"
+pcap_sha256 = "6fd74c7a028382637ec91de4ecff0bc8557eeaa974cf066dc9d675b46675b7c9"
+frames = "1 and 2 of 2"
+write_up = "linux-bridge-lab.md, experiment 9"
+request_bytes = 342
+response_bytes = 348
+
+[network]
+# The configuration the capture was taken against, as data: a DHCP
+# reply is not a function of the request alone, and least of all this
+# one -- every option under test here is a row somebody wrote.
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+
+[[network.ranges]]
+name = "pool"
+first = "10.0.0.100"
+last = "10.0.0.150"
+
+# dnsmasq was given `--domain=n1.lab`, which is what puts option 15 in
+# the reply; teneral sends option 15 where the network publishes
+# exactly one zone, so the zone is how this case says the same thing.
+# The lifetime is teneral's own and is on no wire in a DHCP exchange.
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+[[network.dhcp_options]]
+code = 42
+value = "10.0.0.253"
+
+[comparison]
+status = "compared"
+fields = [
+    "op",
+    "htype",
+    "hlen",
+    "hops",
+    "xid",
+    "secs",
+    "flags",
+    "ciaddr",
+    "giaddr",
+    "chaddr",
+    "sname",
+    "file",
+    "option-53",
+    "option-54",
+    "option-51",
+    "option-58",
+    "option-59",
+    "option-1",
+    "option-28",
+    "option-15",
+    "ethernet-destination",
+    "ip-source",
+    "ip-destination",
+    "payload-length",
+    "option-3",
+    "option-6",
+    "option-42",
+    "option-codes",
+]
+diverges = [
+    "yiaddr",
+    "siaddr",
+]
+asserts = """
+Given request.hex, on a network configured as the lab's gw-n1 was and
+carrying the one configured option value this case is about, teneral's
+DHCPv4 front end emits a reply that matches response.hex in every
+field it is meant to match -- including, exactly, the octets of option
+42.
+
+The option order compares here and that is worth saying, because it
+does not compare for a reply carrying several configured values. With
+one code configured and the router and the nameserver left derived,
+the reference implementation puts the configured option eleventh,
+after the derived nine and the domain name
+(`dhcp-configured-option-order`), which is where teneral puts it too:
+the derived options keep the places they were measured in and a
+configured code with no measured place of its own follows option 15.
+With more than one, the two orders diverge, and
+dhcpv4-discover-offer-household-options is the case that records it.
+
+The client asked for nothing -- the crafted DISCOVER carries no
+parameter request list at all -- and both servers sent the configured
+option anyway (`dhcp-configured-option-sent-unasked`), so this case
+also asserts that being requested is not a condition of being sent.
+
+Two differences are deliberate and are asserted rather than removed.
+`yiaddr` is the address each implementation chose out of the same
+range, which is teneral's own choice and dnsmasq's by client identity;
+both replies are broadcast, so the agreement between `yiaddr` and the
+IP destination that other cases assert cannot hold of either and is
+not claimed. And `siaddr` carries dnsmasq's own address, naming itself
+as the next server of a boot sequence it does not serve, where teneral
+has no boot server and sends zero.
+
+Nothing compares the IP and UDP checksums, the IPv4 identification or
+the differentiated-services field: for two of teneral's three delivery
+paths the kernel writes all four.
+"""

@@ -17,8 +17,8 @@ use crate::wire::test_support::{
     SERVER_ADDRESS, TRANSACTION, option, option_codes, option_value, options,
 };
 use crate::wire::{
-    Answer, AnswerKind, ClientName, DomainName, Error, LeaseSeconds, Request, RequestKind,
-    ServerFacts, parse,
+    Answer, AnswerKind, ClientName, ConfiguredOption, DomainName, Error, LeaseSeconds,
+    NetworkFacts, Request, RequestKind, Route, ServerFacts, parse,
 };
 
 /// The nine options a client that asked for nothing was observed to
@@ -39,6 +39,24 @@ fn server() -> ServerFacts {
 /// The lease time every test here hands out.
 fn lease() -> LeaseSeconds {
     LeaseSeconds::new(LEASE_SECONDS).expect("twelve hours is a lease")
+}
+
+/// A network that publishes no zone and configures no option value,
+/// which is what every answer below was measured against before an
+/// operator could configure one.
+fn nothing_configured() -> NetworkFacts {
+    NetworkFacts::none()
+}
+
+/// A network that publishes exactly one zone and configures no option
+/// value.
+fn one_zone() -> NetworkFacts {
+    NetworkFacts::new(Some(domain()), Vec::new())
+}
+
+/// A network that publishes one zone and configures these options.
+fn configuring(options: Vec<ConfiguredOption>) -> NetworkFacts {
+    NetworkFacts::new(Some(domain()), options)
 }
 
 /// A DISCOVER, parsed.
@@ -141,15 +159,29 @@ fn a_hardware_address_is_read_to_the_length_the_client_declared() {
 
 #[test]
 fn an_offer_carries_the_nine_options_in_the_order_they_were_measured() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
 }
 
 #[test]
 fn an_acknowledgement_carries_the_same_nine_as_an_offer() {
-    let frame =
-        Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None, None).encode();
+    let frame = Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+        None,
+    )
+    .encode();
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
     assert_eq!(
@@ -166,14 +198,7 @@ fn an_offer_carries_the_domain_name_tenth_immediately_after_the_nameserver() {
     // where a domain exists (`dns-domain-name-option-position`). The
     // order is read out of the encoded bytes rather than from the
     // builder's inputs, because the bytes are what a client reads.
-    let frame = Answer::offer(
-        &discover(),
-        server(),
-        OFFERED_ADDRESS,
-        lease(),
-        Some(domain()),
-    )
-    .encode();
+    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), one_zone()).encode();
 
     let mut expected = MEASURED_ORDER.to_vec();
     expected.push(15);
@@ -202,7 +227,7 @@ fn an_acknowledgement_carries_the_domain_tenth_and_the_clients_name_eleventh() {
         server(),
         OFFERED_ADDRESS,
         lease(),
-        Some(domain()),
+        one_zone(),
         Some(name),
     )
     .encode();
@@ -223,7 +248,14 @@ fn a_network_with_no_single_zone_carries_no_domain_name_at_all() {
     // made above it. What matters here is that the absence is the
     // measured nine rather than an empty option 15, which a client
     // would read as a domain of no length.
-    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let offer = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
 
     assert_eq!(option_codes(&offer), MEASURED_ORDER.to_vec());
     assert_eq!(option_value(&offer, 15), None);
@@ -235,7 +267,7 @@ fn an_answer_to_an_inform_carries_the_domain_after_the_nameserver_too() {
     // for exactly the configuration an answer derives, and the suffix
     // is derived the same way as the mask and the router it already
     // carries. The position is the measured one.
-    let frame = Answer::inform(&inform(), server(), Some(domain())).encode();
+    let frame = Answer::inform(&inform(), server(), one_zone()).encode();
 
     assert_eq!(option_codes(&frame), vec![53, 54, 1, 28, 3, 6, 15]);
     assert_eq!(option_value(&frame, 15), Some(b"n1.lab".to_vec()));
@@ -318,7 +350,14 @@ fn the_minimum_is_a_floor_and_never_a_ceiling() {
     // the property that makes an overrun safe: the message is as long
     // as its own content or the minimum, whichever is more, and every
     // option record survives.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
     let content = terminator(&frame) + 1;
 
     assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
@@ -336,7 +375,7 @@ fn the_minimum_is_a_floor_and_never_a_ceiling() {
 
 #[test]
 fn the_padding_is_zero_octets_after_the_end_option_and_not_before_it() {
-    let frame = Answer::inform(&inform(), server(), None).encode();
+    let frame = Answer::inform(&inform(), server(), nothing_configured()).encode();
     let at = terminator(&frame);
 
     assert_eq!(frame.len(), BOOTP_MINIMUM);
@@ -380,7 +419,7 @@ fn an_answer_to_an_inform_carries_the_configuration_and_no_lease() {
     datagram.options = options(&[option(53, &[INFORM])]);
     let request = parse(&datagram.bytes()).expect("an INFORM parses");
 
-    let frame = Answer::inform(&request, server(), None).encode();
+    let frame = Answer::inform(&request, server(), nothing_configured()).encode();
 
     assert_eq!(option_codes(&frame), vec![53, 54, 1, 28, 3, 6]);
     assert_eq!(
@@ -392,7 +431,14 @@ fn an_answer_to_an_inform_carries_the_configuration_and_no_lease() {
 
 #[test]
 fn the_renewal_and_rebinding_times_are_half_and_seven_eighths_of_the_lease() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
 
     assert_eq!(
         option_value(&frame, 51),
@@ -427,7 +473,14 @@ fn the_derived_times_are_computed_rather_than_truncated_to_a_divisible_lease() {
 fn the_server_identifier_the_router_and_the_nameserver_are_all_the_arrival_interface() {
     // Measured: a client that asked for nothing received the server's
     // own address as its router and its nameserver.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
     let own = SERVER_ADDRESS.octets().to_vec();
 
     assert_eq!(option_value(&frame, 54), Some(own.clone()));
@@ -460,7 +513,14 @@ fn the_mask_and_the_broadcast_address_come_from_the_prefix() {
             "the broadcast address of a /{prefix_length}"
         );
 
-        let frame = Answer::offer(&discover(), facts, OFFERED_ADDRESS, lease(), None).encode();
+        let frame = Answer::offer(
+            &discover(),
+            facts,
+            OFFERED_ADDRESS,
+            lease(),
+            nothing_configured(),
+        )
+        .encode();
         assert_eq!(option_value(&frame, 1), Some(netmask.to_vec()));
         assert_eq!(option_value(&frame, 28), Some(broadcast.to_vec()));
     }
@@ -473,7 +533,13 @@ fn an_answer_echoes_the_transaction_and_the_client_it_answers() {
     datagram.relay_address = Ipv4Addr::new(10, 0, 0, 254);
     let request = parse(&datagram.bytes()).expect("a DISCOVER parses");
 
-    let answer = Answer::offer(&request, server(), OFFERED_ADDRESS, lease(), None);
+    let answer = Answer::offer(
+        &request,
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    );
     let frame = answer.encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
@@ -493,7 +559,14 @@ fn an_answer_echoes_the_transaction_and_the_client_it_answers() {
 
 #[test]
 fn a_cleared_broadcast_flag_is_carried_back_cleared() {
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
     assert!(!decoded.flags().broadcast());
@@ -504,7 +577,14 @@ fn an_offer_this_crate_built_decodes_as_the_message_it_describes() {
     // The encoder here is this project's own, so a decoder written
     // elsewhere reading it back is the only cross-check available
     // short of the lab.
-    let frame = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
     let decoded = Message::decode(&mut Decoder::new(&frame)).expect("our own bytes decode");
 
     assert_eq!(decoded.opcode(), dhcproto::v4::Opcode::BootReply);
@@ -541,7 +621,14 @@ fn an_answer_keeps_chaddr_inside_its_field_whatever_the_length_was() {
         datagram.chaddr = (1..=hlen).collect();
         let request = parse(&datagram.bytes()).expect("a DISCOVER parses");
 
-        let frame = Answer::offer(&request, server(), OFFERED_ADDRESS, lease(), None).encode();
+        let frame = Answer::offer(
+            &request,
+            server(),
+            OFFERED_ADDRESS,
+            lease(),
+            nothing_configured(),
+        )
+        .encode();
 
         assert_eq!(
             option_codes(&frame),
@@ -644,7 +731,7 @@ fn an_acknowledgement_echoes_a_clients_name_tenth_and_an_offer_echoes_none() {
         server(),
         OFFERED_ADDRESS,
         lease(),
-        None,
+        nothing_configured(),
         Some(name.clone()),
     )
     .encode();
@@ -668,15 +755,29 @@ fn an_acknowledgement_echoes_a_clients_name_tenth_and_an_offer_echoes_none() {
 
     // An offer carries none, however the client asked, which is the
     // other half of the measured row.
-    let offer = Answer::offer(&discover(), server(), OFFERED_ADDRESS, lease(), None).encode();
+    let offer = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+    )
+    .encode();
     assert_eq!(option_codes(&offer), MEASURED_ORDER.to_vec());
     assert_eq!(option_value(&offer, 12), None);
 
     // And an acknowledgement with no name is the nine, which is what
     // a client that asked for nothing -- or asked and did not get it
     // -- receives.
-    let plain =
-        Answer::acknowledge(&discover(), server(), OFFERED_ADDRESS, lease(), None, None).encode();
+    let plain = Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        nothing_configured(),
+        None,
+    )
+    .encode();
     assert_eq!(option_codes(&plain), MEASURED_ORDER.to_vec());
     assert_eq!(option_value(&plain, 12), None);
 }
@@ -692,4 +793,562 @@ fn a_name_the_options_length_octet_could_not_describe_is_not_echoed() {
     assert!(ClientName::new(&"a".repeat(63)).is_some());
     assert_eq!(ClientName::new(&"a".repeat(64)), None);
     assert_eq!(ClientName::new(&"a".repeat(300)), None);
+}
+
+/// The octets of DHCP message a client must be prepared to receive.
+///
+/// RFC 2131 section 2 states it as an options field of at least 312
+/// octets, and says the requirement implies a message of up to 576 --
+/// the smallest IP datagram an IP host must accept -- so the message
+/// itself is that less the twenty octets of IPv4 header and the eight
+/// of UDP. A client may say it can take more, in option 57, which
+/// nothing in this project reads.
+const CLIENT_MUST_ACCEPT_BYTES: usize = 576 - 20 - 8;
+
+/// The resolver a household's own configuration names, which is
+/// neither the router nor the DHCP server.
+const HOUSEHOLD_RESOLVER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 8);
+
+/// Its router, likewise.
+const HOUSEHOLD_ROUTER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 3);
+
+/// The option values a household's own `dhcpd.conf` sets, encoded as
+/// an answer carries them.
+///
+/// The real configuration rather than an invented one: the router and
+/// the resolver are two different hosts and the DHCP server is
+/// neither, the three server lists all name the resolver, the search
+/// list is the two suffixes that network uses, and the one route is
+/// the default route.
+fn household_options() -> Vec<ConfiguredOption> {
+    vec![
+        ConfiguredOption::addresses(3, &[HOUSEHOLD_ROUTER]).expect("one address"),
+        ConfiguredOption::addresses(6, &[HOUSEHOLD_RESOLVER]).expect("one address"),
+        ConfiguredOption::addresses(4, &[HOUSEHOLD_RESOLVER]).expect("one address"),
+        ConfiguredOption::addresses(42, &[HOUSEHOLD_RESOLVER]).expect("one address"),
+        ConfiguredOption::addresses(44, &[HOUSEHOLD_RESOLVER]).expect("one address"),
+        ConfiguredOption::names(119, &["home.stillhq.com", "stillhq.com"]).expect("two names"),
+        ConfiguredOption::routes(
+            121,
+            &[Route::new(0, Ipv4Addr::UNSPECIFIED, HOUSEHOLD_ROUTER).expect("a default route")],
+        )
+        .expect("one route"),
+    ]
+}
+
+#[test]
+fn a_list_of_addresses_is_four_octets_each_in_the_order_it_was_configured() {
+    // RFC 2132 sections 3.5, 3.6, 3.8, 8.3 and 8.5: four octets per
+    // address and a length that is a multiple of four. The order is
+    // the configured one and is never sorted -- each of those
+    // sections calls its list an order of preference, so sorting it
+    // would be this layer reordering an operator's first choice.
+    let first = Ipv4Addr::new(10, 0, 0, 253);
+    let second = Ipv4Addr::new(10, 0, 0, 252);
+    let option = ConfiguredOption::addresses(42, &[first, second]).expect("two addresses");
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(vec![option]),
+    )
+    .encode();
+
+    assert_eq!(
+        option_value(&frame, 42),
+        Some(vec![10, 0, 0, 253, 10, 0, 0, 252])
+    );
+    assert_eq!(
+        option_value(&frame, 42).map(|value| value.len() % 4),
+        Some(0)
+    );
+}
+
+#[test]
+fn the_three_server_list_codes_carry_the_same_shape_of_value() {
+    // 4, 42 and 44 differ in what the addresses are for and in nothing
+    // this layer can see, which is why one encoder serves all three.
+    // Asserted together so that a fourth code arriving as a copy of
+    // the third has somewhere to fail.
+    let resolver = Ipv4Addr::new(10, 0, 0, 253);
+    let options = [4, 42, 44]
+        .into_iter()
+        .map(|code| ConfiguredOption::addresses(code, &[resolver]).expect("one address"))
+        .collect();
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(options),
+    )
+    .encode();
+
+    for code in [4, 42, 44] {
+        assert_eq!(
+            option_value(&frame, code),
+            Some(vec![10, 0, 0, 253]),
+            "option {code}"
+        );
+    }
+}
+
+#[test]
+fn a_domain_search_list_shares_the_suffix_its_names_have_in_common() {
+    // The bytes the reference implementation was measured emitting
+    // for a household's two search domains, exactly
+    // (`dhcp-domain-search-is-compressed`): the first name written out
+    // and then a two-octet pointer at the offset where its second
+    // label began, which is five octets into the option's own value.
+    // Twenty octets where writing both out costs thirty-one.
+    let option =
+        ConfiguredOption::names(119, &["home.stillhq.com", "stillhq.com"]).expect("two names");
+
+    assert_eq!(option.value_len(), 20);
+
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(vec![option]),
+    )
+    .encode();
+
+    assert_eq!(
+        option_value(&frame, 119),
+        Some(vec![
+            0x04, b'h', b'o', b'm', b'e', 0x07, b's', b't', b'i', b'l', b'l', b'h', b'q', 0x03,
+            b'c', b'o', b'm', 0x00, 0xc0, 0x05,
+        ])
+    );
+}
+
+#[test]
+fn a_search_lists_pointers_are_offsets_into_the_options_own_value() {
+    // Three measured shapes, which between them pin where the offset
+    // is counted from. Two names sharing their last two labels put the
+    // pointer at three, which is inside the option and nowhere near
+    // any offset in the message; three names sharing suffixes produce
+    // two pointers at two different depths; and two names sharing
+    // nothing are both written out with no pointer at all, the root
+    // never being pointed at.
+    let shared = ConfiguredOption::names(119, &["aa.bb.cc", "bb.cc"]).expect("two names");
+    assert_eq!(
+        shared.value_len(),
+        12,
+        "two names sharing two labels, as measured"
+    );
+
+    let nested = ConfiguredOption::names(
+        119,
+        &["a.home.stillhq.com", "home.stillhq.com", "stillhq.com"],
+    )
+    .expect("three names");
+    assert_eq!(nested.value_len(), 24, "three names sharing, as measured");
+
+    let unrelated =
+        ConfiguredOption::names(119, &["one.example", "two.invalid"]).expect("two names");
+    assert_eq!(
+        unrelated.value_len(),
+        26,
+        "two names sharing nothing, both written out"
+    );
+
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(vec![shared]),
+    )
+    .encode();
+
+    assert_eq!(
+        option_value(&frame, 119),
+        Some(vec![
+            0x02, b'a', b'a', 0x02, b'b', b'b', 0x02, b'c', b'c', 0x00, 0xc0, 0x03,
+        ])
+    );
+}
+
+#[test]
+fn a_default_route_is_five_octets_of_classless_static_route() {
+    // RFC 3442 section 2's destination descriptor, in the case a
+    // reader of that section gets wrong and the case a household's own
+    // configuration is: a prefix length of zero makes no octet of the
+    // destination significant, so the route is one length octet and
+    // four of router and nothing else.
+    let route = Route::new(0, Ipv4Addr::UNSPECIFIED, HOUSEHOLD_ROUTER).expect("a default route");
+    let option = ConfiguredOption::routes(121, &[route]).expect("one route");
+
+    assert_eq!(option.value_len(), 5);
+
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(vec![option]),
+    )
+    .encode();
+
+    assert_eq!(option_value(&frame, 121), Some(vec![0x00, 192, 168, 1, 3]));
+}
+
+#[test]
+fn a_classless_route_carries_only_the_significant_octets_of_its_destination() {
+    // The three prefix lengths measured together, concatenated with no
+    // separator and no count: a /0 contributing no destination octets,
+    // a /24 contributing three and a /32 contributing four, for
+    // twenty-two octets in all.
+    let routes = [
+        Route::new(0, Ipv4Addr::UNSPECIFIED, HOUSEHOLD_ROUTER).expect("a default route"),
+        Route::new(24, Ipv4Addr::new(10, 0, 1, 0), Ipv4Addr::new(10, 0, 0, 254)).expect("a /24"),
+        Route::new(32, Ipv4Addr::new(10, 0, 2, 5), Ipv4Addr::new(10, 0, 0, 253))
+            .expect("a host route"),
+    ];
+    let option = ConfiguredOption::routes(121, &routes).expect("three routes");
+
+    assert_eq!(option.value_len(), 22);
+
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(vec![option]),
+    )
+    .encode();
+
+    assert_eq!(
+        option_value(&frame, 121),
+        Some(vec![
+            0x00, 192, 168, 1, 3, 24, 10, 0, 1, 10, 0, 0, 254, 32, 10, 0, 2, 5, 10, 0, 0, 253,
+        ])
+    );
+}
+
+#[test]
+fn a_route_this_layer_could_not_write_truthfully_is_refused() {
+    // Both refusals are statements about the field rather than about
+    // the operator: only the significant octets travel, so a
+    // destination carrying bits below its prefix would reach a client
+    // as a different route, and a prefix longer than an address has
+    // bits describes no destination at all. The store refuses both
+    // from an operator who types one.
+    assert_eq!(
+        Route::new(33, Ipv4Addr::UNSPECIFIED, HOUSEHOLD_ROUTER),
+        Err(Error::PrefixTooLong { prefix_length: 33 })
+    );
+    assert_eq!(
+        Route::new(8, Ipv4Addr::new(10, 0, 0, 1), HOUSEHOLD_ROUTER),
+        Err(Error::DestinationBelowItsPrefix {
+            destination: Ipv4Addr::new(10, 0, 0, 1),
+            prefix_length: 8,
+        })
+    );
+
+    // A /25 sends four octets of destination, so the bits between the
+    // prefix and the octet boundary are travelling and have to be
+    // zero like any other.
+    assert!(Route::new(25, Ipv4Addr::new(10, 0, 1, 128), HOUSEHOLD_ROUTER).is_ok());
+    assert!(Route::new(25, Ipv4Addr::new(10, 0, 1, 129), HOUSEHOLD_ROUTER).is_err());
+}
+
+#[test]
+fn a_configured_router_and_nameserver_replace_the_derived_ones_in_their_measured_places() {
+    // The value changes and the position does not. Option 3 is eighth
+    // and option 6 ninth whether the value is the interface's address
+    // or an operator's, because the position is measured
+    // (`dhcp-unasked-option-set`) and the value is a row.
+    let options = vec![
+        ConfiguredOption::addresses(3, &[HOUSEHOLD_ROUTER]).expect("one address"),
+        ConfiguredOption::addresses(6, &[HOUSEHOLD_RESOLVER]).expect("one address"),
+    ];
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        NetworkFacts::new(None, options),
+    )
+    .encode();
+
+    assert_eq!(option_codes(&frame), MEASURED_ORDER.to_vec());
+    assert_eq!(option_value(&frame, 3), Some(vec![192, 168, 1, 3]));
+    assert_eq!(option_value(&frame, 6), Some(vec![192, 168, 1, 8]));
+    assert_eq!(
+        option_value(&frame, 54),
+        Some(SERVER_ADDRESS.octets().to_vec()),
+        "the server identifier is the interface's address and is not configurable"
+    );
+}
+
+#[test]
+fn a_configured_router_can_name_several_routers_in_order_of_preference() {
+    // One address is the minimum RFC 2132 section 3.5 states and not
+    // the maximum, and the order is the operator's.
+    let option = ConfiguredOption::addresses(3, &[HOUSEHOLD_ROUTER, Ipv4Addr::new(192, 168, 1, 4)])
+        .expect("two addresses");
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        NetworkFacts::new(None, vec![option]),
+    )
+    .encode();
+
+    assert_eq!(
+        option_value(&frame, 3),
+        Some(vec![192, 168, 1, 3, 192, 168, 1, 4])
+    );
+}
+
+#[test]
+fn the_configured_codes_with_no_measured_place_follow_the_domain_name_in_code_order() {
+    // A household's whole option set, and the order teneral chose for
+    // it: the measured nine, then option 15 tenth, then the five codes
+    // with no measured place of their own, lowest first. The reference
+    // implementation emits the same fifteen options in a different
+    // order -- the reverse of its own command line, with option 15
+    // eighth (`dhcp-configured-option-order`) -- which is why this
+    // order is documented as a choice and why the differential rig
+    // records the difference instead of comparing it.
+    let frame = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(household_options()),
+    )
+    .encode();
+
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.extend_from_slice(&[15, 4, 42, 44, 119, 121]);
+    assert_eq!(option_codes(&frame), expected);
+
+    // And in the order the rows came back in rather than the order
+    // they were handed over: the same set, shuffled, is the same
+    // answer.
+    let mut shuffled = household_options();
+    shuffled.reverse();
+    let again = Answer::offer(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(shuffled),
+    )
+    .encode();
+    assert_eq!(again, frame);
+}
+
+#[test]
+fn a_refusal_carries_no_configured_option_however_the_network_is_configured() {
+    // A refusal describes no configuration at all, so it carries
+    // neither the domain nor an option value -- the same ruling the
+    // mask and the router already get, and for the same reason: a NAK
+    // that described a network would be describing one the client is
+    // being told it is not on.
+    let frame = Answer::refuse(&discover(), server()).encode();
+
+    assert_eq!(option_codes(&frame), vec![53, 54]);
+    for code in [3, 4, 6, 15, 42, 44, 119, 121] {
+        assert_eq!(option_value(&frame, code), None, "option {code}");
+    }
+}
+
+#[test]
+fn an_answer_to_an_inform_carries_the_configured_options_too() {
+    // An INFORM asks for exactly the configuration an answer derives,
+    // and a configured router is the clearest case of it: a client
+    // that asked where to send its traffic should not be told the
+    // DHCP server's own address when an operator wrote down the
+    // router's.
+    let frame = Answer::inform(&inform(), server(), configuring(household_options())).encode();
+
+    assert_eq!(option_value(&frame, 3), Some(vec![192, 168, 1, 3]));
+    assert_eq!(option_value(&frame, 6), Some(vec![192, 168, 1, 8]));
+    assert_eq!(option_value(&frame, 51), None, "an INFORM gets no lease");
+    assert_eq!(
+        option_codes(&frame),
+        vec![53, 54, 1, 28, 3, 6, 15, 4, 42, 44, 119, 121]
+    );
+}
+
+#[test]
+fn an_option_value_an_options_length_octet_could_not_describe_is_not_carried() {
+    // The width of the field, which is this layer's to state: the
+    // store refuses a configured value above it, measured without the
+    // compression above, so this is the bound being honest rather
+    // than a case an operator can produce. Nothing rather than an
+    // error, as for a client's name and a zone's suffix.
+    let many: Vec<Ipv4Addr> = (1..=64).map(|last| Ipv4Addr::new(10, 1, 0, last)).collect();
+
+    assert_eq!(
+        ConfiguredOption::addresses(4, &many[..63]).map(|option| option.value_len()),
+        Some(252),
+        "sixty-three addresses is 252 octets and fits"
+    );
+    assert_eq!(
+        ConfiguredOption::addresses(4, &many).map(|option| option.value_len()),
+        None,
+        "sixty-four is 256 and does not"
+    );
+    assert_eq!(ConfiguredOption::addresses(4, &[]), None);
+    assert_eq!(ConfiguredOption::routes(121, &[]), None);
+    assert_eq!(ConfiguredOption::names::<&str>(119, &[]), None);
+}
+
+#[test]
+fn a_name_with_a_label_the_wire_cannot_carry_is_not_an_option_value() {
+    // A label's length octet spends its top two bits saying it is not
+    // a compression pointer, so sixty-three is the longest label there
+    // is; an empty label is not a label at all. The store refuses
+    // both, and here the option is dropped rather than the answer.
+    assert!(ConfiguredOption::names(119, &[format!("{}.example", "a".repeat(63))]).is_some());
+    assert_eq!(
+        ConfiguredOption::names(119, &[format!("{}.example", "a".repeat(64))]),
+        None
+    );
+    assert_eq!(ConfiguredOption::names(119, &["a..example"]), None);
+    assert_eq!(ConfiguredOption::names(119, &[""]), None);
+}
+
+#[test]
+fn the_capacity_an_answer_reserves_is_the_length_it_encodes_to() {
+    // Two statements of one option set -- the sum and the sequence of
+    // pushes -- so this is what catches an option written and not
+    // counted. Across every shape of answer there is, because the
+    // option set differs in each: a refusal has two options, an answer
+    // to an INFORM six, an offer nine, and the configured ones are
+    // guarded by the same test the mask is.
+    let name = ClientName::new("kettle").expect("a label");
+    let answers = [
+        Answer::refuse(&discover(), server()),
+        Answer::inform(&inform(), server(), nothing_configured()),
+        Answer::inform(&inform(), server(), configuring(household_options())),
+        Answer::offer(
+            &discover(),
+            server(),
+            OFFERED_ADDRESS,
+            lease(),
+            nothing_configured(),
+        ),
+        Answer::offer(
+            &discover(),
+            server(),
+            OFFERED_ADDRESS,
+            lease(),
+            configuring(household_options()),
+        ),
+        Answer::acknowledge(
+            &discover(),
+            server(),
+            OFFERED_ADDRESS,
+            lease(),
+            configuring(household_options()),
+            Some(name),
+        ),
+        worst_case(),
+    ];
+
+    for answer in answers {
+        let reserved = answer.datagram_bytes();
+        let frame = answer.encode();
+
+        assert_eq!(
+            frame.len(),
+            reserved,
+            "the reservation and the bytes disagree for {:?}",
+            answer.kind()
+        );
+    }
+}
+
+#[test]
+fn a_households_whole_option_set_fits_what_a_client_must_be_prepared_to_accept() {
+    // The claim that matters for a deployment, asserted against RFC
+    // 2131 section 2's number rather than against the padding floor:
+    // the real configuration, the longest client name there is and a
+    // suffix, in one answer, with room to spare.
+    let name = ClientName::new(&"a".repeat(63)).expect("the longest label there is");
+    let answer = Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        configuring(household_options()),
+        Some(name),
+    );
+
+    assert_eq!(answer.encode().len(), 412);
+    assert!(answer.datagram_bytes() < CLIENT_MUST_ACCEPT_BYTES);
+}
+
+#[test]
+fn an_answer_carrying_every_option_at_its_largest_exceeds_what_a_client_must_accept() {
+    // Not a property to be proud of, and asserted so that it cannot
+    // change without somebody noticing. Nothing here or in the store
+    // bounds the options of one answer as a sum: each value is refused
+    // above 255 octets, and seven of them at that bound with a suffix
+    // and a client's name beside them is a datagram no client is
+    // obliged to receive and that no link will carry unfragmented.
+    //
+    // No configuration this front-end exists to serve comes near it --
+    // the test above is the real one -- and what it would take to
+    // bound is recorded where the decision belongs rather than here.
+    let answer = worst_case();
+
+    assert_eq!(answer.encode().len(), 2386);
+    assert!(answer.datagram_bytes() > CLIENT_MUST_ACCEPT_BYTES);
+}
+
+/// An answer carrying every option this layer can write, each at the
+/// largest value the store would have accepted for it.
+///
+/// Built rather than asserted about a constant: the question "does the
+/// largest answer fit" is a question about the bytes, and a number
+/// somebody wrote down beside the encoder is a number the encoder can
+/// drift away from.
+fn worst_case() -> Answer {
+    let addresses: Vec<Ipv4Addr> = (1..=63).map(|last| Ipv4Addr::new(10, 1, 0, last)).collect();
+    // Four names sharing nothing, so that compression saves none of
+    // it: three labels of the longest there is and a fourth sized to
+    // bring the value to exactly the bound.
+    let longest = "a".repeat(63);
+    let names = vec![
+        longest.clone(),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(58),
+    ];
+    let search = ConfiguredOption::names(119, &names).expect("four names");
+    assert_eq!(search.value_len(), 255, "the bound, exactly");
+
+    let routes =
+        vec![Route::new(0, Ipv4Addr::UNSPECIFIED, HOUSEHOLD_ROUTER).expect("a default route"); 51];
+    let table = ConfiguredOption::routes(121, &routes).expect("fifty-one routes");
+    assert_eq!(table.value_len(), 255, "the bound, exactly");
+
+    let mut options = vec![search, table];
+    for code in [3, 4, 6, 42, 44] {
+        options.push(ConfiguredOption::addresses(code, &addresses).expect("sixty-three addresses"));
+    }
+
+    let suffix = DomainName::new(&[longest.as_str(); 4].join("."))
+        .expect("a suffix the length octet can just describe");
+    let name = ClientName::new(&longest).expect("the longest label there is");
+
+    Answer::acknowledge(
+        &discover(),
+        server(),
+        OFFERED_ADDRESS,
+        lease(),
+        NetworkFacts::new(Some(suffix), options),
+        Some(name),
+    )
 }

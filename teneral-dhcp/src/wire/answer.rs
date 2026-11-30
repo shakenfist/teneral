@@ -43,15 +43,58 @@
 //! name that an operator's record or another client's lease holds is
 //! telling it something untrue.
 //!
+//! # The values an operator configures, and where they go
+//!
+//! Seven codes can carry a configured value, and two of them -- the
+//! router and the nameserver -- already have a derived one. A
+//! configured value replaces that derivation where the derived option
+//! already sits, so an answer carrying a configured router is the
+//! same answer with different octets in it. The other five have no
+//! derived value and nowhere measured to be, so they are written
+//! after option 15 and before the client's name, lowest code first.
+//!
+//! **That last order is chosen rather than measured, and the
+//! difference is worth a paragraph.** The reference implementation
+//! emits a configured option in the reverse of the order it appeared
+//! on its own command line, and configuring the router and the
+//! nameserver moves option 15 from tenth to eighth with the two
+//! configured values after it (`dhcp-configured-option-order`,
+//! `dhcp-configured-router-and-resolver-position`). An order that is
+//! a function of how somebody's configuration file happened to be
+//! written is not a protocol fact and is not something this layer
+//! could read off: these values arrive from a table keyed by network
+//! and code, which has no configuration order to reverse. RFC 2131
+//! specifies no order at all, and a client reads an options area by
+//! code rather than by position.
+//!
+//! So the derived options stay exactly where they were measured --
+//! option 15 tenth (`dns-domain-name-option-position`), the client's
+//! name last -- and the configured codes beyond them go in ascending
+//! code order, which is the order the table's own key already yields
+//! and needs no second rule to state. The differential rig compares
+//! each option's bytes and declares the order of a configured answer
+//! a divergence.
+//!
 //! # What is deliberately not here
 //!
-//! A router or a nameserver that is not this machine, an MTU, or any
-//! option outside the eleven. Each of those is a row in
-//! a table that does not exist yet, and the shape of that table
-//! should be settled by the first consumer that names an option it
-//! needs rather than by guessing. Nothing in the encoder below is
-//! arranged to make that harder: the options are written one call per
-//! option, in a sequence a reader can reorder.
+//! An MTU, a boot server, or any code outside the seven. The table a
+//! configured value comes from constrains the code to those, and the
+//! next one arrives in the same change as the encoder that serves it,
+//! so a value an operator configured and no client was ever given
+//! cannot exist.
+//!
+//! Nothing bounds the *total*, and a reader should not mistake that
+//! for a decision taken here. An answer is sent whole: RFC 1542
+//! section 2.1's three hundred octets are a floor, and the two
+//! hundred and fifty-five octets the store refuses above are a bound
+//! on one option's value rather than on their sum. So a network
+//! configuring seven options at that bound is answered with some two
+//! kilobytes of datagram, where RFC 2131 section 2 obliges a client
+//! to be prepared for five hundred and seventy-six -- option 57 being
+//! how a client says it can take more, which this layer is neither
+//! told nor reads. No configuration this front-end exists to serve
+//! comes near it: a household's whole option set costs fifty-nine
+//! octets of the datagram.
 
 use std::net::Ipv4Addr;
 
@@ -79,6 +122,15 @@ const OPTION_BROADCAST_ADDRESS: u8 = 28;
 const OPTION_ROUTER: u8 = 3;
 /// Option 6, the nameserver.
 const OPTION_DOMAIN_NAME_SERVER: u8 = 6;
+/// The two codes this layer has a value for whether or not one is
+/// configured, and therefore the two whose place in the option order
+/// is measured rather than chosen.
+///
+/// A configured value for one of these replaces the derived value
+/// where the derived option already sits. Every other configured code
+/// is written after option 15, in code order, because it has no
+/// measured place of its own to keep.
+const DERIVED_CODES: [u8; 2] = [OPTION_ROUTER, OPTION_DOMAIN_NAME_SERVER];
 /// Option 15, the domain name a client appends to its own.
 const OPTION_DOMAIN_NAME: u8 = 15;
 /// Option 12, the client's own host name, echoed back.
@@ -97,19 +149,44 @@ const LONGEST_CLIENT_NAME: usize = 63;
 /// The bits an IPv4 address has, which is the longest prefix there is.
 const ADDRESS_BITS: u8 = 32;
 
-/// The options area of the largest answer this layer builds: nine
-/// options, one of them a single octet and the rest four, then a
-/// domain name and a client's name at their longest, and the
-/// terminator. Used to size the buffer once rather than to bound
-/// anything.
-const LARGEST_OPTIONS_BYTES: usize =
-    3 + 8 * 6 + (2 + LONGEST_DOMAIN_NAME) + (2 + LONGEST_CLIENT_NAME) + 1;
-
 /// The most octets a domain name may occupy in an answer, which is
 /// what the option's own length byte can describe. The store holds a
 /// suffix shorter than this, a name on the wire being at most 253
 /// octets, so nothing configurable reaches it.
 const LONGEST_DOMAIN_NAME: usize = 255;
+
+/// The most octets an option's value may occupy, which is what the
+/// option's own length byte can describe.
+///
+/// RFC 2132's length field is one octet, so this is the whole of what
+/// one instance of a code can carry. The store refuses a configured
+/// value longer than this measured without compression, which is an
+/// upper bound on what the encoders below write; this is the same
+/// number stated where the field's width is known, and it is why
+/// nothing here has a length to get wrong.
+const LONGEST_OPTION_VALUE: usize = 255;
+
+/// The most octets of a message compression pointer's offset, which
+/// is what its fourteen bits can describe.
+///
+/// RFC 1035 section 4.1.4 spends the top two bits of a pointer saying
+/// that it is one, so an offset past this cannot be pointed at and
+/// the name is written out instead. Nothing configurable reaches it:
+/// an option's value stops at 255 octets.
+const LONGEST_POINTER_OFFSET: usize = 0x3fff;
+
+/// The top two bits of a message compression pointer, which are what
+/// say it is one rather than a label length.
+const POINTER_MARK: u16 = 0xc000;
+
+/// The most octets one label of a domain name may occupy, from RFC
+/// 1035 section 2.3.4.
+///
+/// A longer one cannot be written at all: the octet that introduces a
+/// label spends its top two bits on saying it is not a pointer. The
+/// store refuses one, so this is the bound being stated where the
+/// shape of the field is known.
+const LONGEST_LABEL: usize = 63;
 
 /// The octets a BOOTP message is padded out to.
 ///
@@ -155,7 +232,11 @@ impl AnswerKind {
 /// Four of the nine options come out of this and nothing else, which
 /// is the point of gathering it into one value: an answer built from
 /// an interface's address and an unrelated prefix would be an answer
-/// nobody could reconstruct afterwards.
+/// nobody could reconstruct afterwards. Two of the four -- the router
+/// and the nameserver -- are a default a network can configure over,
+/// which is [`NetworkFacts`]; the other two are the mask and the
+/// broadcast address, which no configured value may contradict
+/// because the kernel holds the truth about them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServerFacts {
     address: Ipv4Addr,
@@ -180,8 +261,18 @@ impl ServerFacts {
         })
     }
 
-    /// The interface's address, which is also the server identifier,
-    /// the router and the nameserver.
+    /// The interface's address, which is the server identifier
+    /// always, and the router and the nameserver by default.
+    ///
+    /// The derivation is the right answer wherever the gateway and
+    /// the resolver are this machine, which is the topology this
+    /// front-end was built for and where configuring them per network
+    /// would be a row per network restating what the interface says.
+    /// It is simply false on a network whose router, resolver and
+    /// DHCP server are three different hosts, and [`NetworkFacts`] is
+    /// where such a network says so: a configured value for either
+    /// code replaces this address in the answer, in the place the
+    /// derived option already occupies.
     pub fn address(&self) -> Ipv4Addr {
         self.address
     }
@@ -361,7 +452,7 @@ pub struct DomainName {
 impl DomainName {
     /// The suffix, if it is one an answer can carry.
     pub fn new(name: &str) -> Option<Self> {
-        if name.is_empty() {
+        if name.is_empty() || name.len() > LONGEST_DOMAIN_NAME {
             return None;
         }
         let length = u8::try_from(name.len()).ok()?;
@@ -375,6 +466,320 @@ impl DomainName {
     /// The suffix as it is sent.
     pub fn as_str(&self) -> &str {
         &self.name
+    }
+}
+
+/// One route of a classless static route option, as the wire carries
+/// it.
+///
+/// RFC 3442 section 2 describes a route as a destination descriptor
+/// and a router: a prefix length, then only the octets of the
+/// destination that the prefix length makes significant, then four
+/// octets of router. A prefix length of zero makes none of them
+/// significant, so a default route is five octets and nothing else --
+/// which is the case a reader of that section gets wrong, and the one
+/// a household's own configuration is mostly made of.
+///
+/// A type rather than three values for the reason [`LeaseSeconds`] is
+/// one: the two refusals below are statements about what the field can
+/// carry, and they belong where the shape of the field is known rather
+/// than at whichever call site happened to be holding a prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// How many leading bits of the destination are significant.
+    prefix_length: u8,
+    /// The destination network, with nothing set below the prefix.
+    destination: Ipv4Addr,
+    /// The router that destination's traffic goes to.
+    router: Ipv4Addr,
+}
+
+impl Route {
+    /// A route to `destination` of `prefix_length` bits, by way of
+    /// `router`.
+    ///
+    /// Two refusals, and neither is a case an operator can reach: the
+    /// store parses a configured value before storing it and refuses
+    /// both. They are here because this is the layer that drops the
+    /// insignificant octets, and a destination whose bits below the
+    /// prefix were dropped rather than refused would be a different
+    /// route from the one somebody configured -- carried for the life
+    /// of a lease, by every client on the network.
+    pub fn new(prefix_length: u8, destination: Ipv4Addr, router: Ipv4Addr) -> Result<Self> {
+        if prefix_length > ADDRESS_BITS {
+            return Err(Error::PrefixTooLong { prefix_length });
+        }
+        // `checked_shl` rather than a shift for the reason
+        // `ServerFacts::netmask` uses one: a prefix of zero would
+        // shift a 32-bit value by 32, which is undefined for the
+        // operator and a panic in a debug build.
+        let shift = u32::from(ADDRESS_BITS.saturating_sub(prefix_length));
+        let significant = u32::MAX.checked_shl(shift).unwrap_or(0);
+        if destination.to_bits() & !significant != 0 {
+            return Err(Error::DestinationBelowItsPrefix {
+                destination,
+                prefix_length,
+            });
+        }
+
+        Ok(Route {
+            prefix_length,
+            destination,
+            router,
+        })
+    }
+
+    /// How many octets of the destination travel: the significant
+    /// ones, rounded up to a whole octet.
+    fn destination_octets(self) -> usize {
+        usize::from(self.prefix_length).div_ceil(8)
+    }
+
+    /// How many octets this route occupies in an option's value.
+    fn octets(self) -> usize {
+        1 + self.destination_octets() + 4
+    }
+
+    /// Write it, as RFC 3442 section 2 has it.
+    fn write(self, value: &mut Vec<u8>) {
+        value.push(self.prefix_length);
+        value.extend_from_slice(&self.destination.octets()[..self.destination_octets()]);
+        value.extend_from_slice(&self.router.octets());
+    }
+}
+
+/// One option an operator configured a value for, encoded.
+///
+/// The value's octets and the length byte that describes them are both
+/// computed here, when this is built, which is the arrangement
+/// [`ClientName`] and [`DomainName`] already have and is for the same
+/// reason: the function that assembles a datagram does no arithmetic
+/// on a runtime length. Encoding here rather than there is also what
+/// keeps [`Answer::encode`] infallible now that the options it writes
+/// are not all of a fixed width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfiguredOption {
+    /// The code this is the value of.
+    code: u8,
+    /// The value, as the wire carries it.
+    value: Vec<u8>,
+    /// Its length as the option's length byte carries it, computed
+    /// once here so that nothing below does arithmetic on a runtime
+    /// length while building a datagram.
+    length: u8,
+}
+
+impl ConfiguredOption {
+    /// A list of addresses: codes 3, 4, 6, 42 and 44.
+    ///
+    /// Four octets each, so a length that is a multiple of four with a
+    /// minimum of four -- which RFC 2132 sections 3.5, 3.6, 3.8, 8.3
+    /// and 8.5 each say of their own code in nearly the same words.
+    /// The five differ in what the addresses are *for* and in nothing
+    /// this function can see, which is why there is one of it.
+    pub fn addresses(code: u8, addresses: &[Ipv4Addr]) -> Option<Self> {
+        let mut value = Vec::with_capacity(addresses.len() * 4);
+        for address in addresses {
+            value.extend_from_slice(&address.octets());
+        }
+
+        ConfiguredOption::new(code, value)
+    }
+
+    /// A list of domain names: code 119.
+    ///
+    /// RFC 3397 section 2 carries them as the names of RFC 1035
+    /// section 3.1, one after another with no separator and no count,
+    /// and permits the message compression of RFC 1035 section 4.1.4
+    /// between them. This compresses, and that is a decision with a
+    /// measurement behind it: the reference implementation was
+    /// observed sharing the suffix two search domains have in common,
+    /// twenty octets against the thirty-one writing them out costs,
+    /// with the pointers counted from the start of the option's own
+    /// value rather than of the message
+    /// (`dhcp-domain-search-is-compressed`). Matching it is what keeps
+    /// the differential rig comparing these bytes instead of
+    /// recording one more difference, and the store's refusal is
+    /// measured without compression precisely so that compressing here
+    /// is free: what this writes can only be shorter than what that
+    /// bound allowed.
+    ///
+    /// A name with an empty label or one past [`LONGEST_LABEL`] is
+    /// nothing rather than a refusal, like every other value this
+    /// layer cannot carry. The store refuses both.
+    pub fn names<S: AsRef<str>>(code: u8, names: &[S]) -> Option<Self> {
+        let mut value: Vec<u8> = Vec::new();
+        // Where each suffix already written begins, so that a later
+        // name ending in the same labels can point at it. A list and
+        // not a map: there are a handful of names in a search list,
+        // the lookup is a string comparison either way, and the order
+        // is the order they were written in -- which is what makes the
+        // offsets readable in a failure.
+        let mut written: Vec<(&str, usize)> = Vec::new();
+
+        for name in names {
+            let mut rest = name.as_ref();
+            if rest.is_empty() {
+                // Not a name. A name that is only the root is not one
+                // either, and falls to the empty label below.
+                return None;
+            }
+            loop {
+                if rest.is_empty() {
+                    // The root, which ends a name written out in full.
+                    // Never pointed at, and never registered to be:
+                    // two names sharing nothing were measured both
+                    // written out with no pointer between them, and a
+                    // pointer at a root costs the same two octets the
+                    // zero it replaces costs one of.
+                    value.push(0);
+                    break;
+                }
+                if let Some((_, offset)) = written.iter().find(|(suffix, _)| *suffix == rest) {
+                    let pointer = u16::try_from(*offset).ok()? | POINTER_MARK;
+                    value.extend_from_slice(&pointer.to_be_bytes());
+                    break;
+                }
+                if value.len() <= LONGEST_POINTER_OFFSET {
+                    written.push((rest, value.len()));
+                }
+
+                let (label, remainder) = match rest.split_once('.') {
+                    Some((label, remainder)) => (label, remainder),
+                    None => (rest, ""),
+                };
+                if label.is_empty() || label.len() > LONGEST_LABEL {
+                    return None;
+                }
+                value.push(u8::try_from(label.len()).ok()?);
+                value.extend_from_slice(label.as_bytes());
+                rest = remainder;
+            }
+        }
+
+        ConfiguredOption::new(code, value)
+    }
+
+    /// A list of routes: code 121.
+    pub fn routes(code: u8, routes: &[Route]) -> Option<Self> {
+        let mut value = Vec::with_capacity(routes.iter().map(|route| route.octets()).sum());
+        for route in routes {
+            route.write(&mut value);
+        }
+
+        ConfiguredOption::new(code, value)
+    }
+
+    /// The code and a value an option's length byte can describe.
+    ///
+    /// Nothing rather than a refusal, which is the ruling this layer
+    /// already makes about a client's name and a zone's suffix: a
+    /// value that will not fit is one the client is not told, and not
+    /// a reason to leave it without an address. An empty value is
+    /// nothing for the same reason it is in the store -- a code
+    /// announced with no value is an answer that says nothing -- and
+    /// the length bound is one the store refuses above, measured
+    /// without the compression above, so a row an operator wrote
+    /// cannot reach it.
+    fn new(code: u8, value: Vec<u8>) -> Option<Self> {
+        if value.is_empty() || value.len() > LONGEST_OPTION_VALUE {
+            return None;
+        }
+        // Infallible after the bound above, and written as a
+        // conversion rather than a cast because nothing in this crate
+        // narrows a length with an operator that can wrap.
+        let length = u8::try_from(value.len()).ok()?;
+
+        Some(ConfiguredOption {
+            code,
+            value,
+            length,
+        })
+    }
+
+    /// The code this is the value of.
+    pub fn code(&self) -> u8 {
+        self.code
+    }
+
+    /// How many octets the value occupies, which is what the option's
+    /// length byte says.
+    ///
+    /// Public because it is half of an assertion the store cannot
+    /// make: a value the store accepted was measured against its
+    /// uncompressed length, and what this writes must be no longer
+    /// than that. The obligation runs one way only, compression being
+    /// the whole reason the two differ.
+    pub fn value_len(&self) -> usize {
+        self.value.len()
+    }
+}
+
+/// What a network's own rows say an answer carries.
+///
+/// [`ServerFacts`] is what the arrival interface was observed to hold;
+/// this is what an operator wrote. The two are separate values because
+/// they fail differently -- a wrong [`ServerFacts`] is a misread
+/// interface and a wrong one of these is a row somebody typed -- and
+/// because an answer assembled from one network's interface and
+/// another network's rows would be an answer nobody could reconstruct
+/// afterwards.
+///
+/// Nothing here is a decision this layer makes. Which of a network's
+/// zones gives the suffix, and which codes have a configured value at
+/// all, are settled before an answer is built; this layer is handed
+/// the results or nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkFacts {
+    /// The suffix of the one zone the network publishes, where it
+    /// publishes exactly one.
+    domain: Option<DomainName>,
+    /// A value per code the network configures, lowest code first and
+    /// at most one per code.
+    options: Vec<ConfiguredOption>,
+}
+
+impl NetworkFacts {
+    /// Nothing configured: no zone to name and no option value, which
+    /// is what every network in the topology this front-end was built
+    /// for still says.
+    pub fn none() -> Self {
+        NetworkFacts::default()
+    }
+
+    /// The suffix option 15 carries, and a value per configured code.
+    ///
+    /// The options are put into ascending code order here, once, so
+    /// that the order they reach the wire in is a property of this
+    /// type rather than of whichever order a caller's rows came back
+    /// in. A code appearing twice keeps the first value: the table
+    /// these come from is keyed by network and code and cannot produce
+    /// two, and the alternative to picking one is an answer that
+    /// depends on row order.
+    pub fn new(domain: Option<DomainName>, options: Vec<ConfiguredOption>) -> Self {
+        let mut options = options;
+        options.sort_by_key(ConfiguredOption::code);
+        options.dedup_by_key(|option| option.code());
+
+        NetworkFacts { domain, options }
+    }
+
+    /// The suffix, where there is one.
+    fn domain(&self) -> Option<&DomainName> {
+        self.domain.as_ref()
+    }
+
+    /// The configured value for `code`, where the network has one.
+    fn value_for(&self, code: u8) -> Option<&ConfiguredOption> {
+        self.options.iter().find(|option| option.code == code)
+    }
+
+    /// Every configured option with no derived place of its own,
+    /// lowest code first.
+    fn beyond_the_derived(&self) -> impl Iterator<Item = &ConfiguredOption> {
+        self.options
+            .iter()
+            .filter(|option| !DERIVED_CODES.contains(&option.code))
     }
 }
 
@@ -398,27 +803,29 @@ pub struct Answer {
     client_address: Ipv4Addr,
     server: ServerFacts,
     lease: Option<LeaseSeconds>,
-    domain: Option<DomainName>,
+    network: NetworkFacts,
     client_name: Option<ClientName>,
 }
 
 impl Answer {
     /// An OFFER: an address a client may have, and the configuration
     /// that comes with it.
-    /// `domain` is the suffix of the one zone the client's network
-    /// publishes, or nothing where it publishes none or several. A
+    ///
+    /// `network` is what the client's network's own rows say: the
+    /// suffix of the one zone it publishes, where it publishes exactly
+    /// one, and a value for each option code it configures. A
     /// parameter of every answer that describes a configuration rather
-    /// than something this layer could look up, because which zones a
-    /// network has is store state and this layer holds none.
+    /// than something this layer could look up, because both of those
+    /// are store state and this layer holds none.
     pub fn offer(
         request: &Request,
         server: ServerFacts,
         address: Ipv4Addr,
         lease: LeaseSeconds,
-        domain: Option<DomainName>,
+        network: NetworkFacts,
     ) -> Self {
         Answer {
-            domain,
+            network,
             ..Answer::echoing(AnswerKind::Offer, request, server, address, Some(lease))
         }
     }
@@ -439,11 +846,11 @@ impl Answer {
         server: ServerFacts,
         address: Ipv4Addr,
         lease: LeaseSeconds,
-        domain: Option<DomainName>,
+        network: NetworkFacts,
         name: Option<ClientName>,
     ) -> Self {
         Answer {
-            domain,
+            network,
             client_name: name,
             ..Answer::echoing(
                 AnswerKind::Acknowledgement,
@@ -468,10 +875,13 @@ impl Answer {
     /// already carries. Telling a client that asked for its
     /// configuration everything except its domain would be answering
     /// one client differently from another for no reason either could
-    /// see.
-    pub fn inform(request: &Request, server: ServerFacts, domain: Option<DomainName>) -> Self {
+    /// see. The same argument carries the configured options: a client
+    /// that asked for its configuration is asking for the routers and
+    /// the resolvers an operator wrote down, which is the whole of
+    /// what those rows are.
+    pub fn inform(request: &Request, server: ServerFacts, network: NetworkFacts) -> Self {
         Answer {
-            domain,
+            network,
             ..Answer::echoing(
                 AnswerKind::Acknowledgement,
                 request,
@@ -524,7 +934,7 @@ impl Answer {
             // neither; and only an acknowledgement ever carries a
             // client's name, which is where the reference
             // implementation was measured putting it too.
-            domain: None,
+            network: NetworkFacts::none(),
             client_name: None,
         }
     }
@@ -560,18 +970,18 @@ impl Answer {
     /// Infallible, and that is a property of the inputs rather than of
     /// optimism: a `Request` carries a hardware address of at most
     /// sixteen octets, a `ServerFacts` carries a prefix of at most
-    /// thirty-two bits, and every option written below is a fixed
-    /// width. There is no length here that a byte cannot describe and
-    /// no offset that could be wrong, because the fields are pushed in
-    /// the order RFC 2131 lists them rather than written into a buffer
-    /// at computed positions.
+    /// thirty-two bits, and every option written below carries a
+    /// length its own type computed before it got here. There is no
+    /// length here that a byte cannot describe and no offset that
+    /// could be wrong, because the fields are pushed in the order RFC
+    /// 2131 lists them rather than written into a buffer at computed
+    /// positions.
     ///
     /// The result is padded out to [`BOOTP_MINIMUM_BYTES`], which is a
     /// floor and not a size: an answer whose options run past it is
     /// sent whole rather than truncated.
     pub fn encode(&self) -> Vec<u8> {
-        let mut frame =
-            Vec::with_capacity(FIXED_BYTES + LARGEST_OPTIONS_BYTES.max(BOOTP_MINIMUM_BYTES));
+        let mut frame = Vec::with_capacity(self.datagram_bytes());
 
         // The fixed BOOTP header, field by field, in order. `op`,
         // `htype`, `hlen`, `hops`: `hlen` describes the address
@@ -610,10 +1020,12 @@ impl Answer {
         pad(&mut frame, SNAME_BYTES + FILE_BYTES);
         frame.extend_from_slice(&MAGIC_COOKIE);
 
-        // The options, in the order they were measured in. Nine for an
-        // answer that carries a lease, one more for each of a domain
-        // and a client's name, six for an answer to an INFORM and two
-        // for a refusal.
+        // The options. The derived ones are in the order they were
+        // measured in -- nine for an answer that carries a lease, one
+        // more for each of a domain and a client's name, six for an
+        // answer to an INFORM and two for a refusal -- and the
+        // configured ones are in the order this module's own
+        // documentation sets out and gives its reasons for.
         push_byte(&mut frame, OPTION_MESSAGE_TYPE, self.kind.code());
         push_address(&mut frame, OPTION_SERVER_IDENTIFIER, self.server.address());
         if let Some(lease) = self.lease {
@@ -628,21 +1040,43 @@ impl Answer {
                 OPTION_BROADCAST_ADDRESS,
                 self.server.broadcast(),
             );
-            push_address(&mut frame, OPTION_ROUTER, self.server.address());
-            push_address(&mut frame, OPTION_DOMAIN_NAME_SERVER, self.server.address());
+            // Eighth and ninth, where they were measured, whether the
+            // value is the interface's address or the one an operator
+            // configured over it. A configured value replaces the
+            // derivation in place rather than moving the option: the
+            // position is measured and the value is not.
+            push_configured_or(
+                &mut frame,
+                OPTION_ROUTER,
+                &self.network,
+                self.server.address(),
+            );
+            push_configured_or(
+                &mut frame,
+                OPTION_DOMAIN_NAME_SERVER,
+                &self.network,
+                self.server.address(),
+            );
             // Tenth, immediately after option 6, which is where the
             // reference implementation was measured putting it. Inside
             // the refusal's guard because a refusal describes no
             // configuration, and after the nameserver rather than at
             // the end because the position is measured and not ours to
             // choose.
-            if let Some(domain) = &self.domain {
+            if let Some(domain) = self.network.domain() {
                 push_text(
                     &mut frame,
                     OPTION_DOMAIN_NAME,
                     domain.as_str(),
                     domain.length,
                 );
+            }
+            // Then every configured code with no measured place of its
+            // own, lowest code first. Inside the refusal's guard for
+            // the reason the domain is: a refusal describes no
+            // configuration, so it carries none of it.
+            for option in self.network.beyond_the_derived() {
+                push_configured(&mut frame, option);
             }
         }
         // Last of the lot, which is where the reference implementation
@@ -665,6 +1099,63 @@ impl Answer {
         pad(&mut frame, shortfall);
 
         frame
+    }
+
+    /// How many octets [`Answer::encode`] will produce, which is what
+    /// it reserves.
+    ///
+    /// Exact rather than a worst case, and that replaced a constant
+    /// standing for the largest answer this layer could build. Once an
+    /// option's value is variable-width that constant is no number
+    /// anybody would want to reserve: seven configured options at the
+    /// bound the store refuses above come to some two kilobytes, which
+    /// would then be reserved for every answer in order to size one.
+    /// Computed per answer it reserves what that answer needs, so no
+    /// reply reallocates and none over-reserves.
+    ///
+    /// It is also an assertion rather than only a capacity. This sum
+    /// and the sequence of pushes in `encode` are two statements of
+    /// one option set, so a test comparing them catches an option
+    /// written and not counted -- which is the drift a worst-case
+    /// constant was there to absorb rather than to notice.
+    pub(crate) fn datagram_bytes(&self) -> usize {
+        (FIXED_BYTES + self.options_bytes()).max(BOOTP_MINIMUM_BYTES)
+    }
+
+    /// How many octets of options the answer carries, terminator
+    /// included and padding excluded.
+    fn options_bytes(&self) -> usize {
+        // The message type, one octet of value, and the server
+        // identifier, four.
+        let mut octets = 3 + 6;
+        if self.lease.is_some() {
+            // The lease time and the two times derived from it.
+            octets += 3 * 6;
+        }
+        if self.kind != AnswerKind::Refusal {
+            // The mask and the broadcast address.
+            octets += 2 * 6;
+            // The router and the nameserver, each one address derived
+            // or whatever the network configured in its place.
+            for code in DERIVED_CODES {
+                octets += match self.network.value_for(code) {
+                    Some(option) => 2 + option.value.len(),
+                    None => 6,
+                };
+            }
+            if let Some(domain) = self.network.domain() {
+                octets += 2 + usize::from(domain.length);
+            }
+            for option in self.network.beyond_the_derived() {
+                octets += 2 + option.value.len();
+            }
+        }
+        if let Some(name) = &self.client_name {
+            octets += 2 + usize::from(name.length);
+        }
+
+        // The end option.
+        octets + 1
     }
 
     /// The BOOTP flags word.
@@ -714,6 +1205,31 @@ fn push_address(frame: &mut Vec<u8>, code: u8, value: Ipv4Addr) {
 fn push_seconds(frame: &mut Vec<u8>, code: u8, value: u32) {
     frame.extend_from_slice(&[code, 4]);
     frame.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Append the configured value for `code`, or `derived` where the
+/// network configured none.
+///
+/// One function because the choice is the whole of what makes option
+/// 3 and option 6 configurable, and a second copy of it would be a
+/// second place for a network's router to come out derived.
+fn push_configured_or(frame: &mut Vec<u8>, code: u8, network: &NetworkFacts, derived: Ipv4Addr) {
+    match network.value_for(code) {
+        Some(option) => push_configured(frame, option),
+        None => push_address(frame, code, derived),
+    }
+}
+
+/// Append an option whose value an operator configured.
+///
+/// The length written is the one [`ConfiguredOption`] computed when it
+/// was built, for the reason [`push_text`] writes the one its own type
+/// computed: this function cannot be handed a value whose length an
+/// octet will not describe, so there is no arithmetic to get wrong
+/// while a datagram is being assembled.
+fn push_configured(frame: &mut Vec<u8>, option: &ConfiguredOption) {
+    frame.extend_from_slice(&[option.code, option.length]);
+    frame.extend_from_slice(&option.value);
 }
 
 /// Append an option whose value is text of a length its own type

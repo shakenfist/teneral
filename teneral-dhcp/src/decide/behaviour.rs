@@ -19,7 +19,7 @@
 
 use std::net::Ipv4Addr;
 
-use teneral_store::{BindingStore, SelectorKind};
+use teneral_store::{BindingStore, DhcpOptionCode, SelectorKind};
 
 use crate::decide::outcome::{Note, Outcome, Silence};
 use crate::decide::test_support::{
@@ -1983,4 +1983,288 @@ async fn a_refusal_carries_no_domain_name() {
     assert_eq!(refusal.message_type(), NAK_TYPE);
     assert_eq!(refusal.option_codes(), vec![53, 54]);
     assert_eq!(refusal.option(DOMAIN_NAME), None);
+}
+
+/// Option 3, the router, which a network can configure over.
+const ROUTER: u8 = 3;
+
+/// Option 54, the server identifier, which it cannot.
+const SERVER_IDENTIFIER: u8 = 54;
+
+/// The codes a household's own configuration sets, and the values it
+/// sets them to.
+///
+/// The real thing rather than an invented one: a router that is not
+/// this server, a resolver that is neither, the three server lists all
+/// naming the resolver, two search domains and a default route.
+const HOUSEHOLD: [(DhcpOptionCode, &str); 7] = [
+    (DhcpOptionCode::Router, "192.168.1.3"),
+    (DhcpOptionCode::TimeServer, "192.168.1.8"),
+    (DhcpOptionCode::DomainNameServer, "192.168.1.8"),
+    (DhcpOptionCode::NtpServer, "192.168.1.8"),
+    (DhcpOptionCode::NetbiosNameServer, "192.168.1.8"),
+    (DhcpOptionCode::DomainSearch, "home.stillhq.com,stillhq.com"),
+    (
+        DhcpOptionCode::ClasslessStaticRoute,
+        "0,0.0.0.0,192.168.1.3",
+    ),
+];
+
+#[tokio::test]
+async fn a_network_with_a_configured_router_answers_with_it_and_one_without_answers_the_interface()
+{
+    // The whole of what makes an option configurable, in one test with
+    // two networks: alpha configures a router that is not this server
+    // and beta configures nothing, so the same interface address
+    // becomes two different answers depending only on which bridge the
+    // request arrived on. A read that forgot to name the network would
+    // hand beta's clients alpha's router -- a default route to a host
+    // on another network, carried for the life of the lease.
+    let lab = Lab::new("option-router").await;
+    lab.set_dhcp_option(ALPHA, DhcpOptionCode::Router, "10.0.0.254")
+        .await;
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+    let configured = lab.sent().only();
+
+    lab.sent().clear();
+    lab.decider
+        .answer(&Lab::arrival(BETA_IF), &discover())
+        .await
+        .expect("an offer");
+    let derived = lab.sent().only();
+
+    assert_eq!(configured.option(ROUTER), Some(vec![10, 0, 0, 254]));
+    assert_eq!(
+        derived.option(ROUTER),
+        Some(SERVER_ADDRESS.octets().to_vec())
+    );
+    // The position does not move with the value, and neither does the
+    // option set: a configured router is the same answer with
+    // different octets in it.
+    assert_eq!(configured.option_codes(), MEASURED_ORDER.to_vec());
+    assert_eq!(derived.option_codes(), MEASURED_ORDER.to_vec());
+    // And the server identifier is still this machine in both, which
+    // is the part no row can contradict.
+    assert_eq!(
+        configured.option(SERVER_IDENTIFIER),
+        Some(SERVER_ADDRESS.octets().to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_network_serves_the_whole_of_a_households_option_set_and_the_other_serves_none_of_it() {
+    // Every code this front-end can be configured for, with the values
+    // a real household's configuration sets, answered end to end
+    // through the store that parsed them -- beside a network
+    // configured with nothing at all, so that every assertion here is
+    // also an isolation assertion.
+    let lab = Lab::new("option-household").await;
+    lab.store
+        .create_zone(&operator(), ALPHA, "home.stillhq.com", 600)
+        .await
+        .expect("a zone");
+    for (code, value) in HOUSEHOLD {
+        lab.set_dhcp_option(ALPHA, code, value).await;
+    }
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+    let household = lab.sent().only();
+
+    lab.sent().clear();
+    lab.decider
+        .answer(&Lab::arrival(BETA_IF), &discover())
+        .await
+        .expect("an offer");
+    let bare = lab.sent().only();
+
+    // The order teneral chose: the measured nine, the suffix tenth,
+    // then the five codes with no measured place of their own in
+    // ascending order.
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.extend_from_slice(&[DOMAIN_NAME, 4, 42, 44, 119, 121]);
+    assert_eq!(household.option_codes(), expected);
+    assert_eq!(
+        bare.option_codes(),
+        MEASURED_ORDER.to_vec(),
+        "a network that configures nothing answers exactly what it did before this table existed"
+    );
+
+    assert_eq!(household.option(ROUTER), Some(vec![192, 168, 1, 3]));
+    for code in [4, 6, 42, 44] {
+        assert_eq!(
+            household.option(code),
+            Some(vec![192, 168, 1, 8]),
+            "option {code}"
+        );
+    }
+    // The search list compressed as the reference implementation was
+    // measured compressing it: the shared suffix written once and
+    // pointed at from five octets into the option's own value.
+    assert_eq!(
+        household.option(119),
+        Some(vec![
+            0x04, b'h', b'o', b'm', b'e', 0x07, b's', b't', b'i', b'l', b'l', b'h', b'q', 0x03,
+            b'c', b'o', b'm', 0x00, 0xc0, 0x05,
+        ])
+    );
+    // A default route: one prefix-length octet, no destination octets
+    // at all, and four of router.
+    assert_eq!(household.option(121), Some(vec![0x00, 192, 168, 1, 3]));
+
+    for code in [4, 42, 44, 119, 121] {
+        assert_eq!(
+            bare.option(code),
+            None,
+            "option {code} in the other network"
+        );
+    }
+    assert_eq!(
+        bare.option(ROUTER),
+        Some(SERVER_ADDRESS.octets().to_vec()),
+        "and its router is still its own interface"
+    );
+}
+
+#[tokio::test]
+async fn an_acknowledgement_carries_the_configured_options_before_the_clients_own_name() {
+    // The client's name stays last, which is where it was measured,
+    // so the configured codes go between the suffix and it. An
+    // acknowledgement rather than an offer because that is the only
+    // answer that ever carries option 12.
+    let lab = Lab::new("option-ack-order").await;
+    lab.accept_client_names(ALPHA).await;
+    lab.store
+        .create_zone(&operator(), ALPHA, "home.stillhq.com", 600)
+        .await
+        .expect("a zone");
+    for (code, value) in HOUSEHOLD {
+        lab.set_dhcp_option(ALPHA, code, value).await;
+    }
+
+    lab.decider
+        .answer(
+            &Lab::arrival(ALPHA_IF),
+            &discover_named(WANTED_NAME.as_bytes()),
+        )
+        .await
+        .expect("an offer");
+    let offered = lab.sent().only().offered_address();
+    lab.sent().clear();
+    lab.decider
+        .answer(
+            &Lab::arrival(ALPHA_IF),
+            &selecting_named(SERVER_ADDRESS, offered, WANTED_NAME.as_bytes()),
+        )
+        .await
+        .expect("an acknowledgement");
+
+    let ack = lab.sent().only();
+    let mut expected = MEASURED_ORDER.to_vec();
+    expected.extend_from_slice(&[DOMAIN_NAME, 4, 42, 44, 119, 121, HOST_NAME]);
+
+    assert_eq!(ack.message_type(), ACK_TYPE);
+    assert_eq!(ack.option_codes(), expected);
+    assert_eq!(ack.option(HOST_NAME), Some(WANTED_NAME.as_bytes().to_vec()));
+}
+
+#[tokio::test]
+async fn an_answer_to_an_inform_carries_the_configured_options_as_well() {
+    // An INFORM asks for exactly the configuration an answer derives,
+    // and a configured router is the clearest case of it: a client
+    // that asked where to send its traffic should not be told this
+    // server's own address when an operator wrote the router's down.
+    let lab = Lab::new("option-inform").await;
+    for (code, value) in HOUSEHOLD {
+        lab.set_dhcp_option(ALPHA, code, value).await;
+    }
+
+    lab.decider
+        .answer(
+            &Lab::arrival(ALPHA_IF),
+            &informing(Ipv4Addr::new(10, 0, 0, 77)),
+        )
+        .await
+        .expect("an acknowledgement");
+
+    let ack = lab.sent().only();
+
+    assert_eq!(
+        ack.option_codes(),
+        vec![53, 54, 1, 28, 3, 6, 4, 42, 44, 119, 121]
+    );
+    assert_eq!(ack.option(ROUTER), Some(vec![192, 168, 1, 3]));
+    assert_eq!(ack.seconds(51), None, "an INFORM is answered with no lease");
+}
+
+#[tokio::test]
+async fn a_refusal_carries_no_configured_option_however_the_network_is_configured() {
+    // A NAK describes no configuration at all, so the whole household
+    // set is absent from it. The same ruling the mask and the router
+    // already get: a refusal that described a network would be
+    // describing one the client is being told it is not on.
+    let lab = Lab::new("option-nak").await;
+    for (code, value) in HOUSEHOLD {
+        lab.set_dhcp_option(ALPHA, code, value).await;
+    }
+
+    lab.decider
+        .answer(
+            &Lab::arrival(ALPHA_IF),
+            &selecting(SERVER_ADDRESS, Ipv4Addr::new(10, 9, 9, 9)),
+        )
+        .await
+        .expect("a refusal");
+
+    let nak = lab.sent().only();
+
+    assert_eq!(nak.message_type(), NAK_TYPE);
+    assert_eq!(nak.option_codes(), vec![53, 54]);
+    for code in [3, 4, 6, 42, 44, 119, 121] {
+        assert_eq!(nak.option(code), None, "option {code}");
+    }
+}
+
+#[tokio::test]
+async fn removing_a_configured_value_returns_the_network_to_the_derived_one() {
+    // The absence of a row is the derived configuration rather than a
+    // special case of anything, and it takes effect on the next reply
+    // because nothing between the table and the wire is remembered.
+    let lab = Lab::new("option-removed").await;
+    lab.set_dhcp_option(ALPHA, DhcpOptionCode::Router, "10.0.0.254")
+        .await;
+
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+    assert_eq!(lab.sent().only().option(ROUTER), Some(vec![10, 0, 0, 254]));
+
+    let view = lab.store.read().await.expect("a view");
+    let rows = view
+        .dhcp_options(ALPHA)
+        .await
+        .expect("the network's options");
+    drop(view);
+    lab.store
+        .delete_dhcp_option(&operator(), ALPHA, DhcpOptionCode::Router, &rows[0].cursor)
+        .await
+        .expect("the row removed");
+
+    lab.sent().clear();
+    lab.decider
+        .answer(&Lab::arrival(ALPHA_IF), &discover())
+        .await
+        .expect("an offer");
+
+    assert_eq!(
+        lab.sent().only().option(ROUTER),
+        Some(SERVER_ADDRESS.octets().to_vec())
+    );
 }

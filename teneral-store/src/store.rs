@@ -1360,11 +1360,16 @@ pub trait ReadHandle: Send {
     /// empty list is a complete answer and the configuration that
     /// derives every value from the interface a request arrived on.
     ///
-    /// The code order is the key's and is not the order the options
-    /// reach the wire in. That order is the front-end's, measured
-    /// rather than chosen, so a caller that read this list as a
-    /// packet's layout would have invented a fact about somebody
-    /// else's bytes.
+    /// The code order is the key's and is a statement about this list
+    /// rather than about a reply. Where each option goes in a reply is
+    /// the front-end's, and for the five codes that have no derived
+    /// value it is the front-end's *choice*: the reference
+    /// implementation's own order is the reverse of the order the
+    /// options appeared in its configuration, which is a fact about
+    /// that implementation rather than about the protocol and is not
+    /// something this table could reproduce -- a row has no
+    /// configuration order. So a caller that read this list as a
+    /// packet's layout would have invented one.
     async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>>;
 
     /// One value for `network`'s configuration, at this position.
