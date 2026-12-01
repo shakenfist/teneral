@@ -6886,6 +6886,356 @@ async fn an_alias_at_a_zones_apex_is_refused_and_another_type_there_is_not() {
 }
 
 #[tokio::test]
+async fn a_forwarded_name_and_a_record_at_or_beneath_it_refuse_each_other() {
+    let fixture = TwoNetworks::new("forward-names-record-mirror").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+    let forwarded = format!("printer.{ZONE_SUFFIX}");
+    let beneath = format!("a.{forwarded}");
+
+    // The record first. A forwarder is keyed by its own name and a
+    // read walks labels from the most specific, so a forwarder here is
+    // reached before the zone this record is answered from and the
+    // record stops being answered with nothing saying so.
+    write_record(&fixture, ALPHA, &forwarded, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "forwarded name");
+            assert_eq!(id, &forwarded);
+            assert!(held_by.contains("holds the record"), "{held_by}");
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("forwarding a name a record stands at: {other:?}"),
+    }
+
+    // And the subtree, which is the half an equality would miss: a
+    // forwarder takes everything under its name, so a record one label
+    // deeper is as unanswerable behind it as one at the name itself.
+    write_record(&fixture, ALPHA, &beneath, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains("at or beneath")),
+        "{refusal:?}"
+    );
+
+    // The other write order, in the other network, which is both the
+    // mirror and the isolation: BETA holds no record at that name, so
+    // the row it refused ALPHA is an ordinary exception here.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name in the network holding no record there");
+
+    for name in [&forwarded, &beneath] {
+        let refusal = fixture
+            .store
+            .create_static_record(&OPERATOR, BETA, name, &RecordData::A(ALPHA_ADDRESS))
+            .await
+            .unwrap_err();
+        match &refusal {
+            Error::Conflict { kind, held_by, .. } => {
+                assert_eq!(*kind, "static record");
+                assert!(held_by.contains("forwards the name"), "{held_by}");
+                assert!(held_by.contains(&forwarded), "{held_by}");
+            }
+            other => panic!("a record at or beneath a forwarded name: {other:?}"),
+        }
+    }
+
+    // A record *above* the forwarded name is not this question. That
+    // name is still answered out of its zone, the forwarder taking
+    // only what is beneath it, so refusing here would be refusing on
+    // a name nothing had happened to.
+    write_record(&fixture, BETA, ZONE_SUFFIX, RecordData::A(ALPHA_ADDRESS)).await;
+}
+
+#[tokio::test]
+async fn a_name_an_underscore_only_makes_look_alike_is_not_beneath_a_forwarded_name() {
+    let fixture = TwoNetworks::new("forward-names-underscore-escape").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // `_acme-challenge` is the shape the forward-name table exists
+    // for, and the underscore in it is one of `LIKE`'s two wildcards.
+    // The comparisons that ask whether a name is beneath a forwarded
+    // name put that name on the pattern side, so an unescaped `_`
+    // there matches any character and these two rows -- which share
+    // no name at all -- would refuse each other.
+    let resolver = Ipv4Addr::new(9, 9, 9, 9);
+    let challenge = format!("_acme-challenge.{ZONE_SUFFIX}");
+    let lookalike = format!("x.Qacme-challenge.{ZONE_SUFFIX}");
+
+    // The record first, then the forwarded name: the escape is on the
+    // parameter here.
+    write_record(&fixture, ALPHA, &lookalike, RecordData::A(ALPHA_ADDRESS)).await;
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &challenge, resolver)
+        .await
+        .expect("a forwarded name no record is beneath");
+
+    // And the other order in the other network, where the escape is on
+    // the column instead.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &challenge, resolver)
+        .await
+        .expect("the same row in the other network");
+    write_record(&fixture, BETA, &lookalike, RecordData::A(ALPHA_ADDRESS)).await;
+
+    // The literal underscore is still matched, which is what says the
+    // escape narrowed the comparison rather than defeating it.
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            BETA,
+            &format!("x.{challenge}"),
+            &RecordData::A(ALPHA_ADDRESS),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains(&challenge)),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_zone_beneath_a_forwarded_name_is_refused_in_either_order() {
+    let fixture = TwoNetworks::new("forward-names-zone-subtree").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // A zone deeper than a forwarded name takes that subtree back from
+    // the forwarder, because the deeper entry is what a read reaches
+    // first -- leaving the row naming a resolver no query for those
+    // names goes to, which is the renewal an exception exists for
+    // quietly failing. The pair cannot be the `_acme-challenge` shape
+    // this table was built for: a zone's suffix takes the host
+    // grammar, which has no underscore, so these are two ordinary
+    // labels.
+    let resolver = Ipv4Addr::new(9, 9, 9, 9);
+    let forwarded = format!("x.{ZONE_SUFFIX}");
+    let deeper = format!("y.{forwarded}");
+
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name inside the zone");
+
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &deeper, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, &deeper);
+            assert!(held_by.contains("forwards the name"), "{held_by}");
+            assert!(held_by.contains("which covers"), "{held_by}");
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("a zone beneath a forwarded name: {other:?}"),
+    }
+
+    // And the other order: the deeper zone first, then the forwarded
+    // name above it, which is the same pair of rows reached the way an
+    // operator who configured the zone first would reach it.
+    fixture
+        .store
+        .create_zone(&OPERATOR, BETA, &deeper, ZONE_TTL)
+        .await
+        .expect("a zone nothing is forwarded above");
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "forwarded name");
+            assert_eq!(id, &forwarded);
+            assert!(held_by.contains("publishes the zone"), "{held_by}");
+            assert!(held_by.contains(&deeper), "{held_by}");
+        }
+        other => panic!("a forwarded name above a zone: {other:?}"),
+    }
+
+    // And the direction that is *not* refused, which is the one this
+    // table exists for. A forwarded name is written inside a zone, so
+    // a zone published above an existing exception leaves it exactly
+    // where it was -- still the deepest entry, still reached first,
+    // still excepted from the zone it was carved out of. Asserted
+    // because the natural mistake here is to compare the two names
+    // and refuse whenever they are related at all, which would make
+    // a second zone above an exception impossible to publish.
+    let outer = "b.a";
+    let nested = format!("c.{outer}");
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &nested, ZONE_TTL)
+        .await
+        .expect("an unrelated zone");
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &format!("f.{nested}"), resolver)
+        .await
+        .expect("an exception carved out of it");
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, outer, ZONE_TTL)
+        .await
+        .expect("a zone published above an existing exception");
+}
+
+#[tokio::test]
+async fn a_zone_suffix_with_no_room_for_the_names_it_derives_is_refused() {
+    let fixture = TwoNetworks::new("zone-suffix-derived-room").await;
+
+    // The wire's own arithmetic, one octet from the edge of what a
+    // zone may be: a length octet per label and the root's zero, so
+    // eighty-one two-character labels are two hundred and forty-four
+    // octets -- every one the limit leaves once the eleven that
+    // `hostmaster.` needs are taken out.
+    let fits = ["aa"; 81].join(".");
+    assert_eq!(crate::DERIVED_NAME_OCTETS, 11);
+
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &fits, ZONE_TTL)
+        .await
+        .expect("a suffix with exactly the room the derived names need");
+
+    // One character more in one label, which is one octet more on the
+    // wire. Inside the limit a name is held to on its own and outside
+    // it once the zone's own handler puts `hostmaster.` in front, so
+    // the refusal belongs here rather than at the next catalog build,
+    // where it would be an interface that stopped being served for a
+    // write that was taken.
+    let over = format!("a{fits}");
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &over, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Invalid { what, detail } => {
+            assert_eq!(*what, "zone suffix");
+            assert!(detail.contains("245 octets"), "{detail}");
+            assert!(detail.contains("244"), "{detail}");
+            assert!(detail.contains("hostmaster"), "{detail}");
+        }
+        other => panic!("a suffix with no room for the derived names: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_zone_a_deeper_zone_still_covers_goes_with_its_rows_in_place() {
+    let fixture = TwoNetworks::new("zone-removal-nested").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // Zones nest, and a read reaches the most specific one covering a
+    // name. So the rows a removal strands are the rows no remaining
+    // zone covers more closely -- and refusing on a row an inner zone
+    // still answers would make an operator dismantle the inner zone to
+    // retire the outer one.
+    let inner = format!("guest.{ZONE_SUFFIX}");
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &inner, ZONE_TTL)
+        .await
+        .expect("a zone inside the zone");
+
+    let covered = format!("x.{inner}");
+    let excepted = format!("f.{inner}");
+    write_record(&fixture, ALPHA, &covered, RecordData::A(ALPHA_ADDRESS)).await;
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &excepted, resolver)
+        .await
+        .expect("an exception carved out of the inner zone");
+
+    // A row the outer zone alone covers is still what the refusal is
+    // for, and it is asserted first so that the removal below is not
+    // the vacuous case.
+    let stranded = format!("y.{ZONE_SUFFIX}");
+    let row = write_record(&fixture, ALPHA, &stranded, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let held = {
+        let view = fixture.store.read().await.unwrap();
+        view.zone(ALPHA, ZONE_SUFFIX).await.unwrap().unwrap()
+    };
+    let refusal = fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains(&stranded)),
+        "{refusal:?}"
+    );
+
+    fixture
+        .store
+        .delete_static_record(
+            &OPERATOR,
+            ALPHA,
+            &stranded,
+            &RecordData::A(ALPHA_ADDRESS),
+            &row.cursor,
+        )
+        .await
+        .expect("the row the outer zone alone covered goes");
+
+    // And now the outer zone goes while both of the inner zone's rows
+    // stay exactly where they were, still covered and still answered.
+    fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .expect("the outer zone, with the inner one still covering its rows");
+
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.static_records_named(ALPHA, &covered)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the record the inner zone covers"
+    );
+    assert!(
+        view.forward_name(ALPHA, &excepted, resolver)
+            .await
+            .unwrap()
+            .is_some(),
+        "the exception the inner zone is excepted from"
+    );
+    assert_eq!(
+        view.zones(ALPHA).await.unwrap().len(),
+        1,
+        "the inner zone alone"
+    );
+}
+
+#[tokio::test]
 async fn an_operators_alias_takes_a_label_a_client_would_otherwise_be_given() {
     let fixture = TwoNetworks::new("records-cname-label").await;
     publish(&fixture, ZONE_TTL).await;

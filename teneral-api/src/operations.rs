@@ -1825,8 +1825,17 @@ fn attachment_id(namespace: &str, ifname: &str) -> String {
 /// Rendered here as well as in the store for the reason
 /// [`attachment_id`] is: the store's own renderer is private to it,
 /// and a refusal this layer builds should read the same as the one a
-/// write is refused with. The three parts need no separator to be
-/// refused, a name holding only letters, digits, hyphens and dots.
+/// write is refused with.
+///
+/// What makes it injective is the argument the store's own copy
+/// carries, and not a rule about which characters a part may hold:
+/// the name and the type cannot contain the separator, and the data,
+/// which can -- a text record's character-strings are an operator's
+/// own text, and a slash in one is ordinary -- is the last part, so
+/// everything after the second separator is the data. A record name
+/// may hold an underscore as well, which is why the narrower claim
+/// this comment used to make about the characters was worth
+/// replacing rather than correcting.
 fn record_id(name: &str, data: &RecordData) -> String {
     format!("{name}/{}/{}", data.record_type().as_str(), data.rdata())
 }

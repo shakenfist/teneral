@@ -34,6 +34,17 @@
 -- creates something: between the `DROP` and the `RENAME` there is a
 -- moment at which no table called `static_record` exists, and it is
 -- the transaction that makes that moment unobservable.
+--
+-- That transaction is also why step two of the documented procedure
+-- is missing. It asks for `PRAGMA foreign_keys=OFF`, which SQLite
+-- ignores inside a transaction, so this rebuild runs with foreign
+-- keys on. It is sound here because `static_record` is a child of
+-- `network` and no table references `static_record`: there is no
+-- REFERENCES clause for the `RENAME` to rewrite and no action for the
+-- `DROP` to fire. A later file rebuilding a table that other tables
+-- do reference cannot assume the same, and cannot turn the pragma off
+-- from inside the applier either -- which is the thing to know before
+-- copying the shape of this file.
 
 -- The table in its new shape, under a name nothing else uses. Every
 -- column, every constraint and the primary key are copied from

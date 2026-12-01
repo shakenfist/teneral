@@ -157,8 +157,10 @@ pub struct Service {
 
 /// One served interface's servers, before they are being watched.
 struct Served {
-    /// What to call the interface and its network in a report.
-    label: Label,
+    /// The served interface.
+    ifname: String,
+    /// The network that claimed it.
+    network: String,
     /// The server answering on the UDP socket.
     udp: Server<Handler>,
     /// The server answering on the TCP listener.
@@ -166,7 +168,11 @@ struct Served {
 }
 
 /// Which server a report is about.
-#[derive(Clone)]
+///
+/// Built where every part of it is known, which is one server at a
+/// time in [`start`]: the transport belongs to a socket rather than
+/// to an interface, so an instance built alongside the sockets would
+/// have to carry a placeholder in that field until it was replaced.
 struct Label {
     /// The served interface.
     ifname: String,
@@ -277,13 +283,20 @@ pub async fn start(
     let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(served.len() * 2);
 
-    for Served { label, udp, tcp } in served {
+    for Served {
+        ifname,
+        network,
+        udp,
+        tcp,
+    } in served
+    {
         for (server, transport) in [(udp, "UDP"), (tcp, "TCP")] {
             tasks.push(tokio::spawn(watch_server(
                 server,
                 Label {
+                    ifname: ifname.clone(),
+                    network: network.clone(),
                     transport,
-                    ..label.clone()
                 },
                 stop.subscribe(),
                 Arc::clone(&failed),
@@ -412,11 +425,8 @@ async fn serve_on(
     ));
 
     Ok(Served {
-        label: Label {
-            ifname: ifname.to_owned(),
-            network: network.to_owned(),
-            transport: "",
-        },
+        ifname: ifname.to_owned(),
+        network: network.to_owned(),
         udp: udp_server,
         tcp: tcp_server,
     })

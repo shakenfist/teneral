@@ -1863,6 +1863,37 @@ chosen to defer to here, so that we do not forget them.
   with that message and then either fall through to the renewing path
   or keep the NAK with the row that justifies it.
 
+* **A cut or looping alias chain logs a line per query, and the
+  write path could refuse the loop instead.** `chase` warns each
+  time a chain loops or hits the eight-hop bound, and both are
+  persistent misconfigurations, so the journal grows at whatever rate
+  clients ask. The DHCPv4 relay path solves this shape with a
+  remembered set, but that path owns a mutable decider where a zone
+  handler is shared behind an `Arc` and answers from `&self`, so the
+  same fix would put a lock on the busiest read there is for a
+  misconfiguration that should not exist. The better fix is at the
+  write path: every name holds at most one alias, so the alias graph
+  is functional and a bounded walk from a new edge's target either
+  terminates or returns to the name being written, which makes a loop
+  completely detectable where the operator is standing. That is an
+  API behaviour change -- a write that is accepted today -- so it
+  wants its own change rather than a review round's. The depth bound
+  is not symmetrical: adding an edge can lengthen a chain whose head
+  is an unbounded fan-in away, so the eight-hop warning stays.
+
+* **One resolver, cache and connection pool per forwarded name per
+  network.** `forwarder_for_name` builds a whole
+  `ForwardZoneHandler` for each distinct forwarded name and the
+  catalog does it per network, where the whole-network forwarder
+  costs one per network. The isolation argument is why nothing is
+  shared across networks and it is not in question; what is unmeasured
+  is the per-handler footprint. For the household this was built for
+  the count is one or two. For the cloud consumer phase 9 names it
+  could be thousands in one process, so the footprint wants measuring
+  before that phase commits to the shape, and if it matters the
+  sharing that preserves the property is one resolver per distinct
+  resolver *set* within a network.
+
 * **The retained captures have one copy, on a path named for not
   being backed up.** Every observed row added in phase 5 cites a pcap
   by name and digest, and all six live in one directory under

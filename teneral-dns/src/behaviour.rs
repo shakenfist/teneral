@@ -27,10 +27,11 @@ use hickory_server::zone_handler::{
 };
 use teneral_store::BindingStore;
 
+use crate::catalog_for;
 use crate::test_support::{
     AA, ALPHA, ALPHA_ADDRESS, ALPHA_UPSTREAM_ANSWER, BETA, BETA_ADDRESS, BETA_UPSTREAM_ANSWER,
     LABEL, LEASE_SECONDS, Lab, NAME, NOERROR, NXDOMAIN, OUTSIDE, QR, RA, RD, REFUSED, Reply,
-    SERVER_ADDRESS, SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator,
+    SERVER_ADDRESS, SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator, prefix,
     reply_from,
 };
 
@@ -2095,6 +2096,81 @@ async fn a_record_an_operator_wrote_at_the_name_servers_name_wins_over_the_deriv
             other => panic!("the apex answered {other:?} rather than an NS"),
         }
     }
+}
+
+#[tokio::test]
+async fn the_name_the_apex_ns_gives_reverses_to_nothing() {
+    // The asymmetry this phase documented, asserted rather than
+    // described. The forward side derives `ns.<suffix>` for every zone
+    // a network publishes; the reverse side derives nothing, because a
+    // network publishing both `lan` and `guest.lan` would derive two
+    // such names with equal claim on the one address and there is no
+    // row to choose between them. A test that asked only the forward
+    // question would leave which way round that is unasserted.
+    let lab = Lab::new("apex-ns-reverse").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+
+    let served = lab.serve().await;
+
+    // Forward, so that the absence below is an absence in one
+    // direction and not a zone that answers nothing.
+    let forward = served.alpha.reply("ns.lan", RecordType::A).await;
+    assert_eq!(forward.addresses(), vec![SERVER_ADDRESS]);
+
+    // And back. The prefix is this interface's, so this daemon is the
+    // authority that says there is no name here -- the answer, rather
+    // than a gap something else might fill.
+    let back = served
+        .alpha
+        .reply(&reverse(SERVER_ADDRESS), RecordType::PTR)
+        .await;
+
+    assert!(back.header.authoritative());
+    assert_eq!(back.header.rcode(), NXDOMAIN);
+    assert!(back.ptr_names().is_empty(), "{:?}", back.ptr_names());
+}
+
+#[tokio::test]
+async fn the_names_a_zone_derives_fit_the_room_the_store_leaves() {
+    let lab = Lab::new("apex-derived-room").await;
+
+    // The longest suffix the store accepts, built from the room the
+    // store says it leaves rather than from a number written out
+    // here. A length octet per label and the root's zero are the whole
+    // of the arithmetic, so a two-character label costs three octets
+    // and the first one carries whatever is left over.
+    //
+    // Derived and not restated, because that is what makes this a test
+    // of the bound rather than of one suffix: a bound that left too
+    // little room moves this test's own input with it, and the name
+    // built below then cannot have `hostmaster.` put in front of it.
+    let room = 255 - teneral_store::DERIVED_NAME_OCTETS;
+    let longest = format!(
+        "{}{}",
+        "a".repeat((room - 1) % 3),
+        vec!["aa"; (room - 1) / 3].join(".")
+    );
+    assert_eq!(
+        longest
+            .split('.')
+            .map(|label| label.len() + 1)
+            .sum::<usize>()
+            + 1,
+        room,
+        "the test's own arithmetic, before it asserts anything else"
+    );
+
+    lab.zone(ALPHA, &longest).await;
+
+    // Building the catalog is what puts `hostmaster.` and `ns.` in
+    // front of that suffix, and a name over the limit cannot be built
+    // at all. So this is the test that fails if the room the store
+    // leaves is ever too little, or if a name longer than
+    // `hostmaster.` is derived here without widening it -- rather than
+    // an interface that stops being served for a zone the API took.
+    catalog_for(&lab.store(), ALPHA, SERVER_ADDRESS, prefix())
+        .await
+        .expect("a catalog for the longest zone the store accepts");
 }
 
 #[tokio::test]

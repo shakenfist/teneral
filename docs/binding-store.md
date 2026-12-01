@@ -403,6 +403,18 @@ label over 63 octets, a name over 255 octets once each label's length
 byte is counted -- is refused where it arrives rather than stored and
 discovered by whatever tried to answer from it.
 
+A zone's suffix is held to eleven octets less than that, because a
+zone is not only a name: the front-end derives `hostmaster.<suffix>`
+for the SOA's mail box and `ns.<suffix>` for the apex NS, and a
+derived name over the limit cannot be built at all. A suffix inside
+the limit on its own and outside it once prefixed would be a zone the
+API accepted and the front-end then refused to serve -- an interface
+that stops being served, discovered at the next catalog build rather
+than by the operator who wrote it. Eleven is what `hostmaster` costs,
+one length octet and ten for the label, and the front-end has a test
+that holds every name it derives to that number so a longer one
+cannot be added without widening the bound here.
+
 The accepted character set is narrower than the wire format's, and
 there are two of them rather than one. A name that will be published
 as a host's own -- a binding's, a lease's, the one a client asks for
@@ -504,21 +516,38 @@ places to ask, and there is no port column for the reason the resolver
 table has none. The name is a whole owner name in a record's grammar,
 since `_acme-challenge.<zone>` is the shape the table exists for.
 
-The write refuses two names, both checked in the transaction: a name
-inside none of the network's zones, and a name that is one of the
-zones' own suffixes, which would cover the zone entire and leave every
-record in it unanswerable. **The zone write refuses the mirror of the
-second**, a suffix one of the network's forwarded names already is,
+The write refuses four names, all checked in the transaction: a name
+inside none of the network's zones; a name that is one of the zones'
+own suffixes, which would cover the zone entire and leave every record
+in it unanswerable; a name a record of this network already stands at
+or beneath, which the forwarder would be reached in front of; and a
+name a zone of this network is published at or beneath, which would
+take that subtree back from the forwarder and leave the row naming a
+resolver nothing goes to.
+
+**Every one of them has a mirror on the other row's own write path**,
 because otherwise the same pair of rows is reachable by writing them
-in the other order and the result is a zone a forwarder answers for
-instead. **The zone removal refuses a zone with a forwarded name still
-inside it**, naming the row, for the mirror of the first: a row
-excepted from no zone's authority is one the write path refuses
+in the other order and the refusal protects nothing. The zone write
+refuses a suffix a forwarded name covers; the record write refuses a
+name a forwarded name covers; and those two read the one statement
+that answers "which forwarded name of this network covers this name",
+so the two write paths cannot come to differ about what covering
+means. **The zone removal refuses a zone with a record or a forwarded
+name inside it that no deeper zone still covers**, naming the row: a
+row excepted from no zone's authority is one the write path refuses
 outright, and a removal that left one behind would keep sending a name
-to a resolver chosen for a zone the network has stopped publishing.
-With all four refused a forwarded name is strictly deeper than a zone
-this network publishes, whatever order an operator writes in and
-whatever they remove. Which row covers a query is
+to a resolver chosen for a zone the network has stopped publishing. No
+deeper zone is what makes that the right question rather than any
+suffix match, because zones nest -- a row an inner zone still answers
+is a row the removal does nothing to, and refusing on it would make an
+operator dismantle the inner zone to retire the outer one.
+
+With all of that a forwarded name is strictly deeper than every zone
+this network publishes and has nothing of the network's beneath it,
+whatever order an operator writes in and whatever they remove. A zone
+published *above* a forwarded name is accepted and has to be: that is
+where an exception lives, and the row stays the deepest entry and goes
+on being reached first. Which row covers a query is
 the front-end's routing and not the store's: the list is in key order
 and is not a precedence. As with the collection above, `forward_name`
 reads one row by its whole identity, for an operator about to remove

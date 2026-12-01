@@ -239,8 +239,11 @@ enum RecordType {
 // this schema's, because the protocol has already numbered these and
 // an operator reads and writes that number -- so a value here is the
 // code, and there is no table anywhere mapping one numbering to
-// another. Zero is not one of them: no DHCP option has code 0, so
-// the unspecified value costs nothing.
+// another. Zero is not one of them: RFC 2132 section 3.1 gives code
+// 0 to the Pad option, which is structural padding a server writes to
+// align what follows rather than a value an operator configures, so
+// the number is free for "unset" here and the unspecified value costs
+// nothing.
 //
 // Deliberately absent is every code that describes the interface or
 // the lease -- the subnet mask, the broadcast address, the lease

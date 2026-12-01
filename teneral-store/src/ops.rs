@@ -264,6 +264,31 @@ const DNS_NAME_LIMIT: usize = 255;
 /// has six bits and a longer label has nowhere to say how long it is.
 const DNS_LABEL_LIMIT: usize = 63;
 
+/// How many octets the longest name a zone's own handler derives puts
+/// in front of that zone's suffix.
+///
+/// `hostmaster` is that name -- the mail box the SOA names -- at one
+/// length octet and ten for the label. The apex NS's `ns` is shorter
+/// and the apex itself adds nothing, so this one number is the whole
+/// of the room those names need.
+///
+/// It is subtracted from [`DNS_NAME_LIMIT`] on the zone's write path
+/// because the alternative is a zone the API took and the DNS
+/// front-end cannot serve: a suffix inside the limit on its own and
+/// outside it once prefixed makes the name the front-end builds
+/// unbuildable, and that failure lands when a catalog is next built
+/// rather than when the write happened -- a daemon that will not
+/// start for an interface, for a write that was accepted. Refusing
+/// where the operator is standing is the rule this store keeps
+/// everywhere else.
+///
+/// Stated here and held to it there. The front-end's
+/// `the_names_a_zone_derives_fit_the_room_the_store_leaves` asserts
+/// every prefix it puts in front of a suffix is within this, so a
+/// third derived name longer than `hostmaster` fails that test rather
+/// than making this number quietly not enough.
+pub const DERIVED_NAME_OCTETS: usize = 11;
+
 /// The canonical form of a DNS name, or a sentence saying what is
 /// wrong with it, with the rule about a label's characters supplied by
 /// the caller.
@@ -4021,14 +4046,86 @@ const ZONE_FOR_NAME: &str = "SELECT suffix FROM zone
      WHERE network = ?1 AND (?2 = suffix OR ?2 LIKE '%.' || suffix)
      ORDER BY length(suffix) DESC LIMIT 1";
 
-/// A record inside a zone, where the *zone* is the parameter: the
-/// same comparison as above with the two sides swapped, because this
-/// caller has the zone and wants a record rather than the other way
-/// round. The pattern is still built from the suffix, so the reasoning
-/// above about which side a wildcard could reach is unchanged.
-const RECORD_INSIDE_ZONE: &str = "SELECT name FROM static_record
+/// A record inside a zone that no deeper zone of this network also
+/// covers, where the *zone* is the parameter.
+///
+/// The outer comparison is the one above with the two sides swapped,
+/// because this caller has the zone and wants a record rather than
+/// the other way round. The pattern is still built from a suffix, so
+/// the reasoning above about which side a wildcard could reach is
+/// unchanged -- and it holds for the inner comparison too, whose
+/// pattern is another zone's suffix.
+///
+/// The `NOT EXISTS` is what makes this the right question for a
+/// removal. Zones nest, so a record inside `lan` may be inside
+/// `guest.lan` as well, and a read reaches the most specific zone
+/// covering a name: the row that loses its zone when `lan` goes is
+/// only the row no remaining zone covers more closely. Comparing
+/// lengths is how "more closely" is decided, and that is sound
+/// because both suffixes cover one name and are therefore suffixes of
+/// each other -- of two suffixes of one name, the longer is the
+/// deeper.
+const RECORD_NO_DEEPER_ZONE_COVERS: &str = "SELECT name FROM static_record
      WHERE network = ?1 AND (name = ?2 OR name LIKE '%.' || ?2)
+       AND NOT EXISTS (
+            SELECT 1 FROM zone
+             WHERE zone.network = ?1
+               AND length(zone.suffix) > length(?2)
+               AND (static_record.name = zone.suffix
+                    OR static_record.name LIKE '%.' || zone.suffix))
      ORDER BY name LIMIT 1";
+
+/// The same comparison twice more, with a name from the *record*
+/// grammar on the pattern side.
+///
+/// What makes the two statements above need no escape is that their
+/// pattern is always a zone's suffix: that has been through
+/// [`canonical_host_name`], so `_` is impossible in it. A forwarded
+/// name has been through [`canonical_record_name`] instead, where an
+/// underscore is exactly the relaxation that grammar exists for --
+/// and `_` is one of `LIKE`'s two wildcards. Unescaped,
+/// `_acme-challenge.lan` as a pattern would match
+/// `x.Qacme-challenge.lan` as readily as the names beneath the row
+/// itself, so the escape is not belt and braces here; it is what
+/// makes these two mean what the two above mean.
+///
+/// `%` stays impossible in either grammar, and `\` is in neither,
+/// which is what leaves it free to be the escape character. The value
+/// side needs nothing either way: a wildcard means nothing there.
+const RECORD_AT_OR_BENEATH_NAME: &str = r"SELECT name FROM static_record
+     WHERE network = ?1
+       AND (name = ?2 OR name LIKE '%.' || replace(?2, '_', '\_') ESCAPE '\')
+     ORDER BY name LIMIT 1";
+
+/// A zone of this network at or beneath a forwarded name, longest
+/// first so a refusal names the deepest one in the way.
+const ZONE_AT_OR_BENEATH_NAME: &str = r"SELECT suffix FROM zone
+     WHERE network = ?1
+       AND (suffix = ?2 OR suffix LIKE '%.' || replace(?2, '_', '\_') ESCAPE '\')
+     ORDER BY length(suffix) DESC LIMIT 1";
+
+/// The nearest forwarded name of this network covering a name, with
+/// one of the resolvers it goes to, where the *covered name* is the
+/// parameter.
+///
+/// Both write paths that can put something inside a forwarded
+/// subtree ask this one question of this one statement: a record at
+/// the name, and a zone published at it. What makes it one question
+/// is that a forwarder is reached before anything shallower and after
+/// anything deeper, so "a forwarded name at or above this name" is
+/// the whole of what either writer needs to know.
+///
+/// The pattern is built from the column here rather than from the
+/// parameter, and the column holds forwarded names, so it is escaped
+/// for the reason above. Longest first, because the row taking the
+/// name is the deepest one covering it and that is the row an
+/// operator would remove. One row and not the collection: a name sent
+/// to two resolvers is two rows and one exception, so the first is
+/// enough to say what is in the way.
+const FORWARDED_NAME_AT_OR_ABOVE: &str = r"SELECT name, address FROM forward_name
+     WHERE network = ?1
+       AND (?2 = name OR ?2 LIKE '%.' || replace(name, '_', '\_') ESCAPE '\')
+     ORDER BY length(name) DESC LIMIT 1";
 
 /// The types a network already holds records of at one name.
 ///
@@ -4166,8 +4263,12 @@ fn require_zone_for(transaction: &Transaction<'_>, network: &str, name: &str) ->
 /// Refuse a forwarded name that is not an exception inside one of its
 /// network's zones.
 ///
-/// Two refusals, and they are the two halves of what "an exception
-/// carved out of a zone's authority" means.
+/// Four refusals. The first two are the two halves of what "an
+/// exception carved out of a zone's authority" means. The second two
+/// keep the exception from swallowing something already configured at
+/// or beneath it, and each is the mirror of a refusal made on that
+/// other row's own write path -- which is what stops the same pair of
+/// rows being reachable by writing them in the other order.
 ///
 /// A name inside no zone of this network is refused because the
 /// question it asks is a different one. This table beats a zone's
@@ -4217,22 +4318,96 @@ fn require_forwardable_name(
         });
     }
 
+    // A record at or beneath this name. A catalog keys a handler by
+    // name and a read walks labels from the most specific, so a
+    // forwarder here is reached before the zone that holds the
+    // record and the record stops being answered with nothing saying
+    // so -- the same silent drop the refusal above is for, written
+    // the other way round.
+    //
+    // At or beneath, because a forwarder takes the whole subtree
+    // under its name and not only the name itself: a record at
+    // `a.printer.lan` is as unanswerable behind a forwarder at
+    // `printer.lan` as one at `printer.lan` is.
+    let inhabited: Option<String> = transaction
+        .query_row(RECORD_AT_OR_BENEATH_NAME, params![network, name], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage(
+            "looking for the records a forwarded name would cover",
+        ))?;
+
+    if let Some(record) = inhabited {
+        return Err(Error::Conflict {
+            kind: FORWARD_NAME,
+            id: name.to_owned(),
+            held_by: format!(
+                "the network {network} holds the record {record}, which is at or beneath \
+                 {name}, and a name beneath a forwarded name is answered by that name's \
+                 resolver rather than from the records configured for it; remove the record \
+                 first"
+            ),
+        });
+    }
+
+    // And a zone at or beneath it, which is the same walk reaching
+    // the other kind of entry first. A zone deeper than this name
+    // takes that subtree back from the forwarder, so the row would go
+    // on naming a resolver no query for those names could reach. The
+    // refusal above has already dealt with the zone this name sits
+    // inside, so what is left here is a zone deeper than it.
+    let narrowed: Option<String> = transaction
+        .query_row(ZONE_AT_OR_BENEATH_NAME, params![network, name], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(storage(
+            "looking for the zones a forwarded name would cover",
+        ))?;
+
+    if let Some(deeper) = narrowed {
+        return Err(Error::Conflict {
+            kind: FORWARD_NAME,
+            id: name.to_owned(),
+            held_by: format!(
+                "the network {network} publishes the zone {deeper}, which is at or beneath \
+                 {name}, and a zone deeper than a forwarded name is answered from its own \
+                 records rather than by that name's resolver; remove the zone first"
+            ),
+        });
+    }
+
     Ok(())
 }
-
-/// One resolver a network already sends a name to, if it sends it
-/// anywhere.
-///
-/// One row and not the collection: what asks is a refusal that names
-/// where the name goes, and a name sent to two resolvers is two rows
-/// and one exception, so the first is enough to say what is in the
-/// way.
-const FORWARD_NAME_ADDRESS: &str = "SELECT address FROM forward_name
-     WHERE network = ?1 AND name = ?2 ORDER BY address LIMIT 1";
 
 /// An alias one network holds at one name, if it holds one there.
 const ALIAS_AT_NAME: &str = "SELECT rdata FROM static_record
      WHERE network = ?1 AND name = ?2 AND type = 'cname' LIMIT 1";
+
+/// The forwarded name covering this name, if this network has one,
+/// with the resolver it goes to.
+///
+/// [`FORWARDED_NAME_AT_OR_ABOVE`] read for its two callers, so that
+/// neither repeats the row handling and the question is asked in one
+/// place by both.
+fn forwarded_name_covering(
+    transaction: &Transaction<'_>,
+    network: &str,
+    name: &str,
+) -> Result<Option<(String, Ipv4Addr)>> {
+    let found: Option<(String, i64)> = transaction
+        .query_row(FORWARDED_NAME_AT_OR_ABOVE, params![network, name], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(storage("looking for a forwarded name covering a name"))?;
+
+    match found {
+        Some((forwarded, address)) => Ok(Some((forwarded, address_from_row(address)?))),
+        None => Ok(None),
+    }
+}
 
 /// Refuse a zone whose suffix is a name this network already holds
 /// something at that only works below an apex.
@@ -4245,12 +4420,23 @@ const ALIAS_AT_NAME: &str = "SELECT rdata FROM static_record
 /// by writing them in the other order, and the refusal protects
 /// nothing.
 ///
-/// A **forwarded name** at this suffix is
-/// [`require_forwardable_name`]'s second refusal from the other side.
-/// A catalog registers a zone handler and then a forwarder, keyed by
-/// name, so the forwarder would replace the handler: every record an
-/// operator configured inside the zone would stop being answered and
-/// the whole suffix would go to a resolver instead.
+/// A **forwarded name** at or above this suffix is
+/// [`require_forwardable_name`]'s second and fourth refusals from the
+/// other side. At the suffix, a catalog registers a zone handler and
+/// then a forwarder, keyed by name, so the forwarder would replace
+/// the handler: every record an operator configured inside the zone
+/// would stop being answered and the whole suffix would go to a
+/// resolver instead. Above it, the new zone is the deeper entry and
+/// it is the forwarded name that stops being reached for that
+/// subtree, leaving a row naming a resolver nothing goes to -- which
+/// is the renewal an exception exists for, quietly failing for one
+/// name.
+///
+/// Beneath the suffix is the configuration this table is *for* and is
+/// not refused. A forwarded name is written inside a zone, so a zone
+/// published above an existing exception leaves that exception exactly
+/// where it was: still the deepest entry, still reached first, still
+/// excepted from the zone it was carved out of.
 ///
 /// An **alias** at this suffix is [`require_no_alias_collision`]'s
 /// apex refusal from the other side. The apex answers the SOA and the
@@ -4264,22 +4450,15 @@ fn require_suffix_is_free(
     network: &str,
     suffix: &str,
 ) -> Result<()> {
-    let forwarded: Option<i64> = transaction
-        .query_row(FORWARD_NAME_ADDRESS, params![network, suffix], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map_err(storage("looking for a forwarded name at a zone's suffix"))?;
-
-    if let Some(address) = forwarded {
-        let address = address_from_row(address)?;
+    if let Some((name, address)) = forwarded_name_covering(transaction, network, suffix)? {
         return Err(Error::Conflict {
             kind: ZONE,
             id: suffix.to_owned(),
             held_by: format!(
-                "the network {network} forwards the name {suffix} to {address}, and a zone at a \
-                 forwarded name is answered by the forwarder rather than from its own records; \
-                 remove the forwarded name first"
+                "the network {network} forwards the name {name} to {address}, which covers \
+                 {suffix}, and a zone is reached before any forwarder above it: this zone would \
+                 be answered from its own records rather than by that resolver, and that name \
+                 would stop being an exception for this subtree; remove the forwarded name first"
             ),
         });
     }
@@ -4304,6 +4483,41 @@ fn require_suffix_is_free(
     Ok(())
 }
 
+/// Refuse a suffix with no room left for the names its own zone
+/// derives.
+///
+/// [`canonical_host_name`] has already held the suffix to what the
+/// wire can carry. This is the narrower question the zone asks on top
+/// of it: the handler built for this zone derives `hostmaster.` and
+/// `ns.` in front of the suffix, and a derived name over
+/// [`DNS_NAME_LIMIT`] octets cannot be built at all. See
+/// [`DERIVED_NAME_OCTETS`] for why that is refused here rather than
+/// discovered later.
+///
+/// Only on the way in. A suffix an earlier build accepted is left
+/// exactly as it is -- this is not consulted by the read path or by
+/// [`delete_zone`], so a zone already written over the bound can
+/// still be removed, which is the one thing an operator holding one
+/// needs to be able to do.
+fn require_room_for_derived_names(suffix: &str) -> Result<()> {
+    let room = DNS_NAME_LIMIT - DERIVED_NAME_OCTETS;
+    let octets = dns_name_octets(suffix);
+
+    if octets > room {
+        return Err(Error::Invalid {
+            what: "zone suffix",
+            detail: format!(
+                "the suffix {suffix} is {octets} octets on the wire and a zone's suffix has \
+                 {room} to work with, the names a zone derives from its own suffix -- the SOA's \
+                 hostmaster and the apex NS -- needing {DERIVED_NAME_OCTETS} more and a name \
+                 over {DNS_NAME_LIMIT} being one the wire format cannot carry"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 /// Give a network a zone.
 pub(crate) fn create_zone(
     conn: &mut Connection,
@@ -4313,6 +4527,7 @@ pub(crate) fn create_zone(
     ttl_seconds: i64,
 ) -> Result<Cursor> {
     let suffix = canonical_host_name("zone suffix", suffix)?;
+    require_room_for_derived_names(&suffix)?;
     validate_ttl_seconds(ttl_seconds)?;
 
     let now = writing.clock.unix_seconds();
@@ -4422,12 +4637,18 @@ pub(crate) fn update_zone(
     ))
 }
 
-/// A forwarded name inside a zone, where the *zone* is the parameter:
-/// [`RECORD_INSIDE_ZONE`]'s comparison against the other table, and
-/// the reasoning there about which side a wildcard could reach
-/// applies here unchanged.
-const FORWARDED_NAME_INSIDE_ZONE: &str = "SELECT name FROM forward_name
+/// A forwarded name inside a zone that no deeper zone of this
+/// network also covers, where the *zone* is the parameter:
+/// [`RECORD_NO_DEEPER_ZONE_COVERS`]'s question asked of the other
+/// table, and everything that comment says applies here unchanged.
+const FORWARDED_NAME_NO_DEEPER_ZONE_COVERS: &str = "SELECT name FROM forward_name
      WHERE network = ?1 AND (name = ?2 OR name LIKE '%.' || ?2)
+       AND NOT EXISTS (
+            SELECT 1 FROM zone
+             WHERE zone.network = ?1
+               AND length(zone.suffix) > length(?2)
+               AND (forward_name.name = zone.suffix
+                    OR forward_name.name LIKE '%.' || zone.suffix))
      ORDER BY name LIMIT 1";
 
 /// Remove a zone that is still where the caller read it.
@@ -4441,6 +4662,16 @@ const FORWARDED_NAME_INSIDE_ZONE: &str = "SELECT name FROM forward_name
 /// it with nothing to be excepted from -- a row the write path refuses
 /// to create, left behind by a removal, still sending one name to a
 /// resolver the network chose for a zone it no longer publishes.
+///
+/// Both questions are asked of the rows this zone is the *closest*
+/// zone to, not of every row beneath its suffix. With zones `lan` and
+/// `guest.lan`, a row at `x.guest.lan` is answered out of `guest.lan`
+/// and removing `lan` leaves it exactly where it was, so refusing on
+/// it would be refusing on a row nothing was about to happen to --
+/// and an operator with nested zones would have to dismantle the
+/// inner one to retire the outer. The queries above decide
+/// "closest"; the rule they implement is the read path's, which
+/// reaches the most specific zone covering a name.
 pub(crate) fn delete_zone(
     conn: &mut Connection,
     writing: &Writing<'_>,
@@ -4465,11 +4696,13 @@ pub(crate) fn delete_zone(
     }
 
     let inhabited: Option<String> = transaction
-        .query_row(RECORD_INSIDE_ZONE, params![network, suffix], |row| {
-            row.get(0)
-        })
+        .query_row(
+            RECORD_NO_DEEPER_ZONE_COVERS,
+            params![network, suffix],
+            |row| row.get(0),
+        )
         .optional()
-        .map_err(storage("looking for the records inside a zone"))?;
+        .map_err(storage("looking for the records only this zone covers"))?;
 
     if let Some(name) = inhabited {
         return Err(Error::Conflict {
@@ -4484,12 +4717,14 @@ pub(crate) fn delete_zone(
 
     let excepted: Option<String> = transaction
         .query_row(
-            FORWARDED_NAME_INSIDE_ZONE,
+            FORWARDED_NAME_NO_DEEPER_ZONE_COVERS,
             params![network, suffix],
             |row| row.get(0),
         )
         .optional()
-        .map_err(storage("looking for the forwarded names inside a zone"))?;
+        .map_err(storage(
+            "looking for the forwarded names only this zone covers",
+        ))?;
 
     if let Some(name) = excepted {
         return Err(Error::Conflict {
@@ -4529,6 +4764,45 @@ pub(crate) fn delete_zone(
     ))
 }
 
+/// Refuse a record at or beneath a name this network forwards.
+///
+/// [`require_forwardable_name`]'s third refusal from the other side,
+/// and the reason is the one that side gives: a forwarder is keyed by
+/// its own name, a read walks labels from the most specific, so the
+/// forwarder is reached before the zone this record would be answered
+/// from and the record answers nothing. Without this the same pair is
+/// reachable by writing the forwarded name first, which is the order
+/// an operator carving an exception out of a zone would naturally
+/// write in.
+///
+/// The row named in the refusal is the deepest forwarded name
+/// covering this one, because that is the row actually taking the
+/// name and so the row to remove. A record *above* a forwarded name
+/// is not this question and is not refused: that name is still
+/// answered from its zone, and the forwarder only takes what is
+/// beneath it.
+fn require_no_forwarded_name_above(
+    transaction: &Transaction<'_>,
+    network: &str,
+    name: &str,
+    data: &RecordData,
+) -> Result<()> {
+    if let Some((forwarded, address)) = forwarded_name_covering(transaction, network, name)? {
+        return Err(Error::Conflict {
+            kind: STATIC_RECORD,
+            id: static_record_id(name, data),
+            held_by: format!(
+                "the network {network} forwards the name {forwarded} to {address}, which covers \
+                 {name}, and a name at or beneath a forwarded name is answered by that name's \
+                 resolver rather than from the records configured for it; remove the forwarded \
+                 name first"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 /// Write a record into one of a network's zones.
 ///
 /// The create is a compare-and-set against the record not existing,
@@ -4560,6 +4834,7 @@ pub(crate) fn create_static_record(
     require_network(&transaction, network)?;
     let suffix = require_zone_for(&transaction, network, &name)?;
     require_no_alias_collision(&transaction, network, &name, data, &suffix)?;
+    require_no_forwarded_name_above(&transaction, network, &name, data)?;
 
     let sequence = event_static_record_written(&transaction, writing, network, &name, data, now)?;
 

@@ -511,9 +511,9 @@ noticing. The TTL is the exception because a resolver acts on it.
 |-----------|------------|------------|
 | `list_zones` | read | Named network. Most specific suffix first, which is the order "which zone covers this name" is answered in. |
 | `get_zone` | read | Named network. |
-| `create_zone` | write | Named network. A suffix the network already publishes is a conflict rather than an overwrite, and so is one the network already holds a forwarded name or an alias at: both of those rows only work below an apex, and each is refused on its own write path once the zone exists. |
+| `create_zone` | write | Named network. A suffix the network already publishes is a conflict rather than an overwrite, and so is one a forwarded name of the network covers -- the suffix itself or any name above it -- or one the network holds an alias at: those rows only work below an apex or beneath nothing, and each is refused on its own write path once the zone exists. A suffix with less than eleven octets of the wire's limit left over is refused as well, that being what the `hostmaster.` and `ns.` names the zone derives need. |
 | `update_zone` | write | Named network. Needs the expected cursor. The TTL only: the suffix is the zone's identity. |
-| `delete_zone` | write | Named network. Needs the expected cursor. A zone with records, or with forwarded names, still inside it is refused, naming one of them. |
+| `delete_zone` | write | Named network. Needs the expected cursor. A zone with records, or with forwarded names, inside it that no deeper zone of the network still covers is refused, naming one of them. With nested zones, a row the inner zone still answers does not hold the outer one. |
 
 `update_zone` changes the TTL and nothing else, because the TTL is the
 only part of a zone that is not its identity -- a zone whose suffix
@@ -538,7 +538,7 @@ zone that has since been removed.
 |-----------|------------|------------|
 | `list_static_records` | read | Named network. In the key's order, a name's several records being a set rather than a precedence. |
 | `get_static_record` | read | Named network. Names the whole identity, type and data included. |
-| `create_static_record` | write | Named network. A name inside none of the network's zones is refused. |
+| `create_static_record` | write | Named network. A name inside none of the network's zones is refused, and so is a name a forwarded name of the network covers: that name is answered by its resolver, so the record would answer nothing. |
 | `delete_static_record` | write | Named network. Needs the expected cursor, and the whole identity. |
 
 **There is no `update_static_record`, and that is the resource rather
@@ -693,7 +693,7 @@ the network is otherwise authoritative for.
 |-----------|------------|------------|
 | `list_forward_names` | read | Named network. By name and then by address. An empty collection is a complete answer: nothing excepted from any zone. |
 | `get_forward_name` | read | Named network. Names the whole identity, the address included. |
-| `create_forward_name` | write | Named network. A name inside none of the network's zones is refused, and so is a name that is a zone's own suffix. |
+| `create_forward_name` | write | Named network. A name inside none of the network's zones is refused, and so is a name that is a zone's own suffix, a name the network holds a record at or beneath, and a name the network publishes a zone at or beneath. |
 | `delete_forward_name` | write | Named network. Needs the expected cursor, and the whole identity. |
 
 **A row written while the daemon is running has no handler until the

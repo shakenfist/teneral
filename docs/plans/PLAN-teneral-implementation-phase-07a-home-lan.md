@@ -660,6 +660,26 @@ question that `upstream_resolver` does not answer per name and is
 not being extended to here. An operator who wants that is asking
 for a feature nothing has asked for yet.
 
+**That was still a claim about one kind of row, and the second
+review round found the two it left out.** Those four refusals
+covered the zone and the forwarded name in both orders; nothing
+asked about a *record* at or beneath a forwarded name, and
+nothing asked about a zone published *beneath* one. Both are the
+same walk reaching the deeper catalog entry first: a forwarder
+written over a record's name takes that record's answers, and a
+zone written under a forwarder takes that subtree back from it,
+which is the renewal an exception exists for failing for one
+host. What the table now keeps is the whole relation rather than
+a list of pairs -- a forwarded name is deeper than every zone
+this network publishes and has nothing of the network's beneath
+it -- and the two write paths that can put something underneath
+one read a single statement, so they cannot come to disagree
+about what covering means. A zone published *above* a forwarded
+name stays accepted, which is the one direction that must not be
+refused: that is where an exception lives, and the first attempt
+at this round's fix refused it, which is why there is now a test
+that writes one.
+
 ### 11. The apex NS record is derived, and names a host the zone
 also answers for
 
@@ -1444,12 +1464,18 @@ list's names take the host rule (RFC 3397 carries them as host names),
 and the *read* canonicalisation a query name goes through takes the
 record rule, without which a query for `_acme-challenge.<zone>` would
 have been answered as a name nothing holds and the relaxation undone on
-the way out. The `LIKE` patterns in `ZONE_FOR_NAME` and
-`RECORD_INSIDE_ZONE` were checked rather than assumed: both build the
-*pattern* from a zone suffix, which the host rule keeps free of `_` and
-`%`, and a record name with an underscore is only ever the value being
-matched, where a wildcard means nothing. Their comment said no operand
-could hold a wildcard and now says which side and why.
+the way out. The `LIKE` patterns in `ZONE_FOR_NAME` and the
+record-side comparison beside it were checked rather than assumed:
+both build the *pattern* from a zone suffix, which the host rule keeps
+free of `_` and `%`, and a record name with an underscore is only ever
+the value being matched, where a wildcard means nothing. Their comment
+said no operand could hold a wildcard and now says which side and why.
+**The second review round added comparisons that put a forwarded name
+on the pattern side, where that reasoning does not hold**: that
+grammar is the one the underscore was relaxed for, so those statements
+escape it, and their comment says the escape is what makes them mean
+what the others mean rather than being belt and braces. A test writes
+the name an unescaped pattern would have wrongly matched.
 
 **Phase 6's prediction of this change is rewritten rather than left
 standing.** `canonicalise_dns_name`'s comment said the narrow character
@@ -2108,3 +2134,38 @@ test already asserts that the daemon's first read happened before
 the window's writes landed, so a number too small fails there
 rather than passing with the window untested. The comment says
 that instead of carrying the arithmetic it had wrong.
+
+### The second review round
+
+Twelve items again, on the first round's head: one to fix, two to
+document, six to consider and three informational. The `fix`
+item was the third pair of a class the first round swept two
+thirds of -- a forwarded name shadowing a static record -- and
+one `consider` item was the subtree half of a pair the first
+round did fix, so the round was answered by doing the whole
+matrix rather than the two reported cases. Decision 10 carries
+the correction. Four refusals became six, reading one statement
+between them, and `delete_zone`'s two refusals now ask about the
+rows no deeper zone still covers, which is the read path's own
+rule rather than any suffix match.
+
+Three things worth recording beyond the items.
+
+The review's example for the subtree case was unreachable as
+written: it used `host._acme-challenge.lan` as a zone suffix, and
+a suffix takes the host grammar, which has no underscore. The
+general case is real and is what the fix and its test use.
+
+The first attempt at that fix refused the wrong direction -- a
+forwarded name *beneath* the new suffix rather than above it --
+which would have made a zone published above an existing
+exception impossible to write. Nothing in the suite caught it
+except the new test's own expectation, so a test for the
+direction that must stay accepted was added beside it.
+
+The new comparisons put a forwarded name on a `LIKE` pattern,
+where the first round's reasoning about wildcards does not hold,
+so they escape the underscore. The zone-suffix bound the round
+also added is stated in the store and held to by a test in the
+front-end, which is what stops a third derived name longer than
+`hostmaster.` making the number quietly not enough.

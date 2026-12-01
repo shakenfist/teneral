@@ -114,7 +114,7 @@ pub use model::{
     Explanation, ForwardName, Lease, NameAnswer, NameOrigin, Network, RecordData, RecordType,
     StaticRecord, UpstreamResolver, Zone,
 };
-pub use ops::client_name;
+pub use ops::{DERIVED_NAME_OCTETS, client_name};
 pub use schema::SCHEMA_VERSION;
 pub use selector::{ClientIdentity, Selector, SelectorKind};
 pub use sqlite::{SnapshotView, SqliteStore};

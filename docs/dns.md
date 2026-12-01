@@ -513,15 +513,36 @@ per-host challenge name needs a row of its own. A name that merely ends
 in the same labels is not covered either
 (`dns-forward-override-matches-at-label-boundaries`).
 
-**Two names are refused on the write path.** A name inside none of the
-network's zones: this table's job is to carve an exception out of a
-zone's authority, and which resolver a name outside every zone goes to
-is a different question the table does not answer. And a name that *is*
-one of the zones' suffixes, which would cover the zone entire and leave
-every record in it unanswerable with nothing saying so; the refusal
-names the zone, because the remedy is to stop publishing the zone.
-With both in place a forwarded name is strictly deeper than the zone it
-sits in, so it cannot collide with a zone's own catalog entry.
+**Four names are refused on the write path**, and they are the whole
+of what "an exception carved out of a zone's authority" has to mean
+once a catalog routes by name.
+
+A name inside none of the network's zones: this table's job is to
+carve an exception out of a zone's authority, and which resolver a
+name outside every zone goes to is a different question the table
+does not answer. A name that *is* one of the zones' suffixes, which
+would cover the zone entire and leave every record in it unanswerable
+with nothing saying so; the refusal names the zone, because the remedy
+is to stop publishing the zone. A name a record of this network
+already stands at or beneath, since the forwarder is the deeper entry
+and is reached in front of the zone that record is answered from. And
+a name a zone of this network is published at or beneath, which is the
+same walk reaching the other kind of entry: a zone deeper than the
+forwarded name takes that subtree back from the forwarder, leaving the
+row naming a resolver no query for those names goes to -- the renewal
+this feature exists for, quietly failing for one host.
+
+At or beneath, in both of the last two, because a forwarder takes
+everything under its name and not only the name itself. Each of the
+four has a mirror on the other row's own write path, or the same pair
+of rows is reachable by writing them in the other order and the
+refusal protects nothing; the store's own page has the matrix. With
+all of them a forwarded name is strictly deeper than every zone this
+network publishes and has nothing of the network's beneath it, so it
+cannot collide with another catalog entry whichever order an operator
+writes in. A zone published *above* an existing forwarded name is
+accepted, and has to be: that is where an exception lives, and the row
+goes on being the deepest entry.
 
 **This is the one place a name from inside a zone leaves the box, so it
 is the one with the isolation argument.** A forwarded name configured
