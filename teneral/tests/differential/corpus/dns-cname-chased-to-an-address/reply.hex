@@ -1,0 +1,33 @@
+# What dnsmasq 2.91 answered: the alias and the target's address, in
+# one answer.
+#
+# Header: id 27366, flags 0x8580 -- qr, aa, rd, ra, rcode 0. The counts
+# after the question are 2, 0, 1: two answer records, no authority, and
+# the one additional record is the EDNS OPT.
+6a e6 85 80 00 01 00 02 00 00 00 01
+
+# The question, restated.
+05 61 6c 69 61 73 02 6e 31 03 6c 61 62 00
+00 01 00 01
+
+# The alias. Its owner name is a two-octet pointer back to the
+# question's copy of it, and its data is the target written out in
+# full.
+c0 0c                                      # alias.n1.lab, compressed
+00 05                                      # type CNAME
+00 01                                      # class IN
+00 00 00 00                                # TTL 0, --local-ttl unset
+00 10                                      # 16 octets of rdata
+07 70 72 69 6e 74 65 72 02 6e 31 03 6c 61 62 00   # printer.n1.lab.
+
+# And the target's address, its owner name a pointer at the alias's
+# rdata rather than at the question.
+c0 2a                                      # printer.n1.lab, compressed
+00 01                                      # type A
+00 01                                      # class IN
+00 00 00 00                                # TTL 0
+00 04                                      # four octets of rdata
+0a 00 00 1f                                # 10.0.0.31
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

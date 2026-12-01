@@ -71,6 +71,7 @@ mod domain;
 mod egress;
 mod error;
 mod identity;
+mod options;
 mod outcome;
 
 #[cfg(test)]
@@ -82,6 +83,7 @@ pub use decider::{Arrival, Decider};
 pub use domain::{DomainChoice, domain_choice};
 pub use egress::{Egress, Reply};
 pub use error::{Error, Result};
+pub use options::configured_options;
 pub use outcome::{Decided, Note, Outcome, Silence};
 
 /// The actor every write from this front-end is recorded against.

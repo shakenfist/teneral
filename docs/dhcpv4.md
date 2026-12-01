@@ -12,11 +12,14 @@ network namespace, answering each client from the network that
 claimed the interface the request arrived on. It reads the binding
 store and writes leases into it. It holds no per-network state of
 its own, so there is nothing to configure on it except which
-interfaces to serve.
+interfaces to serve. What a network's answers say beyond what its
+interface tells them -- a router or a resolver that is not this
+machine, and five other options -- is a value in the store, covered in
+[configuring an option value](#configuring-an-option-value).
 
 It does not serve BOOTP-only clients, relayed requests, DHCPv6, PXE
-or boot options, or arbitrary and vendor options. Each is covered
-below with the reason.
+or boot options, or any option outside the seven an operator can
+configure. Each is covered below with the reason.
 
 ## The three layers
 
@@ -134,7 +137,9 @@ An answer to a client that asked for nothing carries nine options in
 this order, which is what the reference implementation was measured
 sending (`dhcp-unasked-option-set`), and a tenth where the client's
 network publishes exactly one zone. Each comes from the only honest
-source, and none from configuration the front-end keeps.
+source, and none from configuration the front-end keeps. Two of the
+rows below are conditional: a value an operator configured for that
+code replaces the derived one, in the same position.
 
 | Option | Source |
 |--------|--------|
@@ -145,14 +150,44 @@ source, and none from configuration the front-end keeps.
 | 59 rebinding time (T2) | Seven-eighths of the lease time. |
 | 1 subnet mask | The prefix configured on that interface. |
 | 28 broadcast address | That address and mask. |
-| 3 router | The interface's own address. |
-| 6 name server | The interface's own address. |
+| 3 router | The network's configured router, where it has one; otherwise the interface's own address. |
+| 6 name server | The network's configured name servers, where it has them; otherwise the interface's own address. |
 | 15 domain name | The suffix of the one zone the network publishes, where it publishes exactly one. |
+| 4 time server | The network's configured value, where it has one; otherwise not sent. |
+| 42 NTP servers | The network's configured value, where it has one; otherwise not sent. |
+| 44 NetBIOS name servers | The network's configured value, where it has one; otherwise not sent. |
+| 119 domain search list | The network's configured value, where it has one; otherwise not sent. |
+| 121 classless static routes | The network's configured value, where it has one; otherwise not sent. |
 
 Option 15 comes tenth, immediately after option 6, which is where the
 reference implementation was measured putting it
 (`dns-domain-name-option-position`). See [the domain
 name](#the-domain-name) for when it is sent and when it is not.
+
+**The order of the five configured codes is teneral's own choice and
+not a measurement.** They are written after option 15, lowest code
+first -- 4, 42, 44, 119, 121 -- and before the client's name. The
+reference implementation emits a configured option in the reverse of
+the order it appeared on its own command line, so its order is a fact
+about how somebody wrote a configuration file and not about the code
+(`dhcp-configured-option-order`). Teneral reads its values from a table
+keyed by network and code, which has no such order to reverse, and the
+key's own order is the one that needs no second rule to state. RFC 2131
+specifies no order and a client reads an options area by code. Where
+only one is configured the two implementations agree, each putting it
+eleventh. Where several are, they differ, and the differential rig
+declares that as a divergence while comparing every option's own
+octets.
+
+The same reference measurement is why option 15's position here is
+only the position with nothing configured: with a router and a
+resolver configured the reference moves option 15 from tenth to
+eighth and puts the two configured values after it
+(`dhcp-configured-router-and-resolver-position`). Teneral keeps a
+configured router and resolver where the derived ones sit and option
+15 where it was measured with nothing configured, so that answer is
+one more place the order differs and every option's octets still
+compare.
 
 An acknowledgement carries a further option where the client asked to
 be called something and the name was its to have: option 12, its own
@@ -162,7 +197,10 @@ client asks to be called](#the-name-a-client-asks-to-be-called).
 
 Router and name server default to the server's own address because
 that is what the reference implementation does when nothing else is
-configured, and teneral has nothing else to configure.
+configured, and in Shaken Fist's topology the gateway is the server, so
+the derived answer is the right one and configuring it per network
+would be a row for every network saying what the interface already
+says.
 
 The two times are fractions of the lease time measured on a first
 grant. A renewal acknowledgement from the reference implementation was
@@ -171,23 +209,25 @@ each renewal (`dhcp-renewal-lowers-t1-and-t2`); the mechanism was not
 established, and teneral does not reproduce it.
 
 An INFORM is answered with six: 53, 54, 1, 28, 3 and 6, with no lease
-time and no times (`dhcp-inform-answered-without-a-lease`) -- and
-option 15 after the sixth where there is one to send
+time and no times (`dhcp-inform-answered-without-a-lease`) -- and option
+15 after the sixth where there is one to send
 (`dhcp-inform-answered-with-the-derived-configuration`). RFC 2131
 section 4.3.5 has a server answer an INFORM with the client's
-configuration parameters and does not enumerate which, so the set is
-the server's to choose; the six are what the reference implementation
-was measured sending with no domain configured, and the seventh is
-teneral's own and claims nothing about the reference, which was never
-measured answering an INFORM with a domain set. The argument for it is
-that an INFORM asks for exactly the configuration an answer derives,
-and the suffix is derived the same way as the mask and the router it
-already carries, so telling a client that asked for its configuration
-everything except its domain would be answering one client differently
-from another for no reason either could see. A NAK
-carries the message type and the server identifier and nothing else,
-because a refusal that carried a mask and a router would be describing
-a network the client is being told it is not on.
+configuration parameters and does not enumerate which, so the set is the
+server's to choose; the six are what the reference implementation was
+measured sending with no domain configured, and the seventh is teneral's
+own and claims nothing about the reference, which was never measured
+answering an INFORM with a domain set. The argument for it is that an
+INFORM asks for exactly the configuration an answer derives, and the
+suffix is derived the same way as the mask and the router it already
+carries, so telling a client that asked for its configuration everything
+except its domain would be answering one client differently from another
+for no reason either could see. The configured options are carried by an
+INFORM's answer too, the same argument applying: a client that asked for
+its configuration is asking for the routers and resolvers an operator
+wrote down. A NAK carries the message type and the server identifier and
+nothing else, because a refusal that carried a mask and a router would
+be describing a network the client is being told it is not on.
 
 Reading an interface's address and prefix is observation, not
 per-network state: it is read again for every request and nothing is
@@ -255,14 +295,109 @@ A refusal carries no option 15, as it carries no mask and no router: a
 NAK that described a domain would be describing a network the client
 is being told it is not on.
 
+### Configuring an option value
+
+An option value is a row keyed by network and code. The store holds
+the canonical rendering as text and parses it according to its code
+when it is written, so the grammar is written once and a value that
+could not be encoded is refused where an operator is standing to be
+told, naming the code and what was wrong with the value.
+
+Seven codes can be configured, and no others. Options 1, 28, 51, 53,
+54, 58 and 59 cannot: a mask, a broadcast address, the lease timers and
+the server identifier are facts about the interface and the lease, so a
+configured value could only contradict them, and a server that lets an
+operator state a mask that disagrees with the one the kernel holds has
+built a way to be silently wrong. Options 249 (the Microsoft form of
+option 121) and 150 (a TFTP server address) are also not served: both
+are defined and nothing the first consumer runs sets either, and a code
+nothing serves would be a configured answer that is silently never
+given.
+
+| Option | Name | A value looks like |
+|--------|-------------------------|--------------------|
+| 3 | `router` | Addresses, comma separated: `192.168.1.3` |
+| 4 | `time-server` | Addresses, comma separated |
+| 6 | `domain-name-server` | Addresses, comma separated: `192.168.1.8,192.168.1.9` |
+| 42 | `ntp-server` | Addresses, comma separated |
+| 44 | `netbios-name-server` | Addresses, comma separated |
+| 119 | `domain-search` | Names, comma separated: `home.stillhq.com,stillhq.com` |
+| 121 | `classless-static-route` | Routes separated by semicolons, each `<prefix length>,<destination>,<router>`: `0,0.0.0.0,192.168.1.3` |
+
+A list keeps the order it was written in. These lists are in order of
+preference, so sorting one would quietly make an operator's second
+resolver their first. Space around an entry is removed, and an empty
+entry or an empty value is refused rather than repaired.
+
+Option 119 is compressed as RFC 3397 section 2 describes, with pointer
+offsets counted from the start of the option's value. A household's two
+search names occupy twenty octets rather than thirty-one, and the bytes
+match the reference implementation's on every shape it was measured in
+(`dhcp-domain-search-is-compressed`). Option 121 carries only the
+significant octets of each destination, so a default route is five
+octets: one of prefix length, none of destination and four of router
+(`dhcp-classless-route-destination-is-significant-octets`). A
+destination with bits set below its prefix is refused, because those
+bits have nowhere to go on the wire and the route a client installed
+would not be the route the operator wrote.
+
+The operations are `create-dhcp-option`, `update-dhcp-option`,
+`delete-dhcp-option`, `get dhcp-option` and `list dhcp-options`; see
+[control-api.md](control-api.md). Creating one is a compare-and-set
+against the code not being configured, and updating or deleting is one
+against the position it was read at. A value is read for every reply,
+so a change applies to the next answer and not the next restart.
+
+**Two refusals.** A value that cannot be encoded is refused on the write
+path: an address that is not one, a name that breaks the host-name
+rules, a prefix longer than 32, a destination with host bits set, or an
+entry that is empty. And a value that would occupy more than 255 octets
+is refused, naming the length. That is the most one option's length
+octet can describe; RFC 3396 describes how to carry more by splitting it
+across several instances of the code, and teneral does not. Splitting
+needs a second encoding and a length computation inside the function
+that writes the bytes a hostile client's packet reaches, which is
+infallible on purpose, so the failure is kept where an operator is
+standing. The reference implementation was measured refusing the same
+configuration at the same limit and declining to start, and never
+splitting (`dhcp-overlong-option-refused-at-configuration`). The length
+checked is the value written out in full: compression only shortens, so
+that is an upper bound on whatever the encoder writes, and it can refuse
+a value a compressing encoder would have fitted but can never accept one
+that would not fit. The household's search list saves eleven octets by
+compression against two hundred and twenty-four of headroom, so no real
+configuration meets the difference.
+
+**What nothing bounds is the sum.** The refusal is per code. Seven
+codes at that limit, with a suffix and a client's name beside them,
+make a DHCP message of 2,386 octets where RFC 2131 section 2 obliges a
+client to be prepared for 548 of them. Teneral does not read option 57,
+the maximum message size a client may state, and RFC 2131 puts no
+requirement on a server to honour it in any case; the reference
+implementation accepts a value too large for the reply, drops it and
+says so only in its own log
+(`dhcp-option-without-room-is-dropped-silently`), and which option it
+drops was not measured. So an answer is sent whole, and a configuration
+that large is a larger reply than a client must accept. The
+configuration this was built for is 59 octets of options in a reply of
+412, and a test asserts both numbers and that the worst case exceeds
+the bound, so that bounding it without saying so fails. The fix needs a
+budget that knows what the client said it can take and a rule for what
+is dropped first, and a bound on the write path cannot be made
+honestly because the store does not know the suffix, the client's name
+or option 57.
+
+**A value this layer cannot write costs the option and not the
+answer, and is logged.** A row the store accepted is always writable,
+so this is a report of a value that reached the column some other way:
+the reply goes out without the option and a line carries the code and
+what about the value could not be carried.
+
 ### What is deferred
 
-A router or name server that is not this machine, an MTU, and any
-option outside the eleven are not available. Each would be
-a row in a table that does not exist, and its shape should be settled
-by the first consumer that names an option it needs. The master plan's
-*Future work* describes the obvious shape: an option code, a network
-or a binding, and bytes.
+A boot server, an MTU, and any option outside the seven are not
+available. Each is a code with a value and would be a row in the same
+table, with its encoder written in the same change.
 
 ## The lease time
 
@@ -376,6 +511,15 @@ The loser of a collision gets **no name at all** -- no `-2` suffix, no
 truncation -- because a client that silently became `laptop-2` is a
 worse outcome than a client with no name, and because inventing a name
 is inventing a fact about a machine.
+
+Two labels are nobody's whoever asks: `ns` and `hostmaster`, which
+every zone a network publishes derives a name from. A client called
+`ns` would otherwise answer under the name its zone publishes as its
+own name server, which is a takeover an unauthenticated packet reaches;
+the reasoning is in
+[binding-store.md](binding-store.md#which-name-a-network-answers-with).
+A client that asks for one is given its address and told no name, and
+the note says which of the two reasons it was.
 
 The precedence is evaluated where a name is **read** and nowhere else.
 Two things follow, and both are properties an operator can rely on. A

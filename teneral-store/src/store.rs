@@ -60,8 +60,8 @@ use crate::error::Result;
 use crate::history::{Digest, History, Snapshot};
 use crate::identity::{Epoch, StoreIdentity};
 use crate::model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, Network, RecordData,
-    StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, DhcpOption, DhcpOptionCode, Explanation, ForwardName, Lease,
+    NameAnswer, Network, RecordData, StaticRecord, UpstreamResolver, Zone,
 };
 use crate::selector::{ClientIdentity, Selector};
 
@@ -784,6 +784,107 @@ pub trait BindingStore: Send + Sync {
         expected: &Cursor,
     ) -> Result<Cursor>;
 
+    /// Say what `network` answers for the DHCP option `code`, `value`
+    /// being the text an operator wrote.
+    ///
+    /// Serves demands 1, 3 and 4. One method for configuring a code
+    /// and for changing it, because the resource has one changeable
+    /// part: `expected` is what says which the caller meant.
+    /// `None` is a compare-and-set against the code not being
+    /// configured -- a value already there is a conflict, naming it,
+    /// rather than an overwrite -- and `Some` is a compare-and-set
+    /// against the value still being at that position, exactly as a
+    /// zone's TTL is. Neither is an unconditional write, which is the
+    /// rule every other change in this trait keeps.
+    ///
+    /// The value arrives as text and is parsed here, according to its
+    /// code, because the refusal is the interesting part and it
+    /// belongs where every other refusal about a stored value is: a
+    /// malformed address list, a search name no zone could hold, a
+    /// route whose prefix is not a prefix, and a value too long for
+    /// the one octet the format gives its length. The store keeps the
+    /// one canonical rendering of what it accepted, so a value cannot
+    /// have two spellings, and refuses rather than splitting a long
+    /// one across several instances of the code.
+    ///
+    /// A code with no row is answered as the front-end derives it,
+    /// which for the router and the resolver is the arrival
+    /// interface's own address and for every other code is not at all.
+    /// Which codes exist is [`DhcpOptionCode`]'s list, so a code
+    /// nothing can encode cannot be named here.
+    async fn set_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        value: &str,
+        expected: Option<&Cursor>,
+    ) -> Result<Cursor>;
+
+    /// Stop `network` answering for `code`, which must still be at
+    /// `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. The code goes back to whatever the
+    /// front-end derives, and the absence of a row is that
+    /// configuration rather than a special case of anything -- as the
+    /// absence of an upstream resolver is the configuration that does
+    /// not forward.
+    async fn delete_dhcp_option(
+        &self,
+        actor: &Actor,
+        network: &str,
+        code: DhcpOptionCode,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
+    /// Have `network` send `name`, and every name beneath it, to the
+    /// resolver at `address` instead of answering it.
+    ///
+    /// Serves demands 1, 3 and 4. This is the one piece of
+    /// configuration in this trait that lets a name inside a
+    /// network's own zone leave the box, so it is worth saying
+    /// exactly what it is: an *exception* to a zone's authority, for
+    /// a name an operator names, and nothing else. Every other name
+    /// in the zone is still answered out of the zone, and a miss is
+    /// still an authoritative denial that is never forwarded.
+    ///
+    /// The name takes a record's grammar rather than a host name's,
+    /// an underscore being a name's business and the shape this
+    /// exists for. Two names are refused: one inside none of the
+    /// network's zones, because which resolver such a name goes to is
+    /// [`BindingStore::create_upstream_resolver`]'s question rather
+    /// than this one; and one that *is* a zone's suffix, because a
+    /// row covering a zone entire would leave every record in it
+    /// unanswered with nothing saying so.
+    ///
+    /// The same name sent to a second resolver is a second row rather
+    /// than a conflict -- the key is the network, the name and the
+    /// address together -- and the same pair twice is refused.
+    async fn create_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Cursor>;
+
+    /// Stop `network` sending `name` to `address`, which must still
+    /// be at `expected`.
+    ///
+    /// Serves demands 1, 3 and 4. No update, for the reason a
+    /// resolver has none: the whole of this resource is its identity.
+    /// Removing the last row of a name gives the name back to the
+    /// zone that publishes it, and that is not a special case of
+    /// anything.
+    async fn delete_forward_name(
+        &self,
+        actor: &Actor,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+        expected: &Cursor,
+    ) -> Result<Cursor>;
+
     /// Give this store a new epoch, and say where the new order
     /// starts.
     ///
@@ -1296,6 +1397,74 @@ pub trait ReadHandle: Send {
         network: &str,
         address: std::net::Ipv4Addr,
     ) -> Result<Option<UpstreamResolver>>;
+
+    /// Every DHCP option `network` configures a value for, lowest
+    /// code first.
+    ///
+    /// Serves demand 4, and it is the whole of what a front-end asks
+    /// of this table: the question is "every option this network
+    /// sets", answered once per reply it builds, which is why the
+    /// primary key's leading column is the only index there is. An
+    /// empty list is a complete answer and the configuration that
+    /// derives every value from the interface a request arrived on.
+    ///
+    /// The code order is the key's and is a statement about this list
+    /// rather than about a reply. Where each option goes in a reply is
+    /// the front-end's, and for the five codes that have no derived
+    /// value it is the front-end's *choice*: the reference
+    /// implementation's own order is the reverse of the order the
+    /// options appeared in its configuration, which is a fact about
+    /// that implementation rather than about the protocol and is not
+    /// something this table could reproduce -- a row has no
+    /// configuration order. So a caller that read this list as a
+    /// packet's layout would have invented one.
+    async fn dhcp_options(&self, network: &str) -> Result<Vec<DhcpOption>>;
+
+    /// What `network` answers for the DHCP option `code`, or `None`.
+    ///
+    /// Serves demand 4. A front-end never asks this -- it reads the
+    /// whole collection once per reply it builds -- and what does is
+    /// an operator reading back the one code they are about to
+    /// change, which is also the position a change has to be made
+    /// against. `None` is the configuration in which the code is
+    /// answered as the front-end derives it, and is an answer rather
+    /// than an absence of one.
+    async fn dhcp_option(&self, network: &str, code: DhcpOptionCode) -> Result<Option<DhcpOption>>;
+
+    /// Every name `network` sends to a resolver instead of answering,
+    /// by name and then by address.
+    ///
+    /// Serves demand 4, and it is the whole of what a front-end asks
+    /// of this table: the question is "every name this network
+    /// forwards", asked once when a catalog is built, which is why
+    /// the primary key's leading column is the only index there is.
+    /// An empty list is a complete answer and the configuration in
+    /// which every name inside the network's zones is answered out of
+    /// the zone.
+    ///
+    /// The order is the key's and is not a precedence. Which row
+    /// covers a query is decided by how many labels of it the row's
+    /// name matches, longest first, so a caller walking this list and
+    /// stopping at the first name the query ends in would answer from
+    /// a shallower row than the operator configured. The front-end
+    /// that routes by it does the matching in one place and says so
+    /// there.
+    async fn forward_names(&self, network: &str) -> Result<Vec<ForwardName>>;
+
+    /// One name `network` sends to one resolver, or `None`.
+    ///
+    /// Serves demand 4. Both halves of the identity are parameters
+    /// because both are in the key: one name sent to two resolvers is
+    /// two rows, so a read naming the name alone would be naming a
+    /// set. A front-end never asks this either; what does is an
+    /// operator reading back the row they are about to remove, which
+    /// is where the position a removal is made against comes from.
+    async fn forward_name(
+        &self,
+        network: &str,
+        name: &str,
+        address: std::net::Ipv4Addr,
+    ) -> Result<Option<ForwardName>>;
 
     /// One value for `network`'s configuration, at this position.
     ///

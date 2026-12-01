@@ -10,15 +10,16 @@ can fail are documented once for the whole fleet, in
 [`templates/release-automation-rust/README.md`](https://github.com/shakenfist/development/blob/main/templates/release-automation-rust/README.md).
 This page records only what is particular to teneral.
 
-**Nothing here can run yet.** The release workflow, the two
-proposing and tagging scripts and the version check are all in the
-tree, but there is no GitHub repository behind them: no remote to
-push a branch to, no merge queue to land it through, no `release`
-environment to approve and no tag ruleset. Whoever creates the
-repository configures those first, following steps 2 to 4 of the
-fleet's
-[`RELEASE-SETUP.md`](https://github.com/shakenfist/development/blob/main/templates/release-automation/RELEASE-SETUP.md).
-Until then this page describes a process rather than one that has
+**No release has been made yet.** The repository exists and the
+workflow, the two proposing and tagging scripts and the version check
+are in it, but no tag has ever been pushed, so `release.yml` has never
+run. Three pieces of GitHub-side configuration it needs are also not
+in place: a ruleset on `develop` and the merge queue it makes work, a
+`release` environment with required reviewers, and a tag ruleset
+restricting who may create a `v*` tag; steps 2 to 4 of the fleet's
+[`RELEASE-SETUP.md`](https://github.com/shakenfist/development/blob/main/templates/release-automation/RELEASE-SETUP.md)
+do them, and [development.md](development.md) says what is configured.
+Until they are, this page describes a process rather than one that has
 been run.
 
 ## The release process

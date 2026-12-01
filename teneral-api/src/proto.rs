@@ -19,9 +19,9 @@ pub use generated::*;
 use std::net::Ipv4Addr;
 
 use teneral_store::{
-    Capability as StoreCapability, Cursor as StoreCursor, EventKind as StoreEventKind,
-    RecordData as StoreRecordData, RecordType as StoreRecordType, Selector as StoreSelector,
-    SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
+    Capability as StoreCapability, Cursor as StoreCursor, DhcpOptionCode as StoreDhcpOptionCode,
+    EventKind as StoreEventKind, RecordData as StoreRecordData, RecordType as StoreRecordType,
+    Selector as StoreSelector, SelectorKind as StoreSelectorKind, Token as StoreToken, TokenScope,
 };
 
 /// The store's position, as the wire carries it.
@@ -145,6 +145,8 @@ pub fn resource_kind(kind: StoreEventKind) -> ResourceKind {
         StoreEventKind::Zone => ResourceKind::Zone,
         StoreEventKind::StaticRecord => ResourceKind::StaticRecord,
         StoreEventKind::UpstreamResolver => ResourceKind::UpstreamResolver,
+        StoreEventKind::DhcpOption => ResourceKind::DhcpOption,
+        StoreEventKind::ForwardName => ResourceKind::ForwardName,
     }
 }
 
@@ -167,6 +169,8 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
         ResourceKind::Zone => Some(StoreEventKind::Zone),
         ResourceKind::StaticRecord => Some(StoreEventKind::StaticRecord),
         ResourceKind::UpstreamResolver => Some(StoreEventKind::UpstreamResolver),
+        ResourceKind::DhcpOption => Some(StoreEventKind::DhcpOption),
+        ResourceKind::ForwardName => Some(StoreEventKind::ForwardName),
         ResourceKind::Unspecified => None,
     }
 }
@@ -179,6 +183,8 @@ pub fn resource_kind_from_wire(value: ResourceKind) -> Option<StoreEventKind> {
 pub fn record_type(kind: StoreRecordType) -> RecordType {
     match kind {
         StoreRecordType::A => RecordType::A,
+        StoreRecordType::Cname => RecordType::Cname,
+        StoreRecordType::Txt => RecordType::Txt,
     }
 }
 
@@ -193,6 +199,8 @@ pub fn record_type(kind: StoreRecordType) -> RecordType {
 pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
     match value {
         RecordType::A => Some(StoreRecordType::A),
+        RecordType::Cname => Some(StoreRecordType::Cname),
+        RecordType::Txt => Some(StoreRecordType::Txt),
         RecordType::Unspecified => None,
     }
 }
@@ -204,12 +212,17 @@ pub fn record_type_from_wire(value: RecordType) -> Option<StoreRecordType> {
 /// leaves as one value, which is what makes a type and a payload that
 /// disagree unrepresentable rather than merely refused: the store
 /// holds `RecordData`, so there is no way to write a record whose data
-/// is not of its type. Exhaustive on the type, so a type this build
-/// comes to serve and has no reading for does not compile.
+/// is not of its type.
+///
+/// Through the store's own parser rather than one written here, which
+/// is what makes the rdata this crate hands over canonical: the store
+/// holds `rdata` as a component of the record's primary key, so a
+/// second reading of an operator's text would be a second spelling of
+/// one record. The refusal it returns is dropped to `None` because
+/// this function's caller already builds the sentence a request is
+/// refused with, naming the type.
 pub fn record_data_from_wire(kind: StoreRecordType, rdata: &str) -> Option<StoreRecordData> {
-    match kind {
-        StoreRecordType::A => rdata.parse().ok().map(StoreRecordData::A),
-    }
+    StoreRecordData::parse(kind, rdata).ok()
 }
 
 /// The record type the store spells `name`, or `None` for a spelling
@@ -223,6 +236,96 @@ pub fn record_type_named(name: &str) -> Option<StoreRecordType> {
     StoreRecordType::ALL
         .into_iter()
         .find(|kind| kind.as_str() == name)
+}
+
+/// Every spelling a record type has, for a message that has to list
+/// them.
+///
+/// Derived from the store's own list rather than written out, so a
+/// refusal naming the types this build serves cannot name a different
+/// set from the one it accepts.
+pub fn record_type_spellings() -> Vec<&'static str> {
+    StoreRecordType::ALL
+        .into_iter()
+        .map(StoreRecordType::as_str)
+        .collect()
+}
+
+/// A DHCP option code, as the wire carries it.
+///
+/// An exhaustive match and not a cast, for the reason a record type
+/// is. The two numberings happen to agree here -- both are the
+/// protocol's own code -- and the match is what keeps that an
+/// observation rather than a thing neither side may change.
+pub fn dhcp_option_code(code: StoreDhcpOptionCode) -> DhcpOptionCode {
+    match code {
+        StoreDhcpOptionCode::Router => DhcpOptionCode::Router,
+        StoreDhcpOptionCode::TimeServer => DhcpOptionCode::TimeServer,
+        StoreDhcpOptionCode::DomainNameServer => DhcpOptionCode::DomainNameServer,
+        StoreDhcpOptionCode::NtpServer => DhcpOptionCode::NtpServer,
+        StoreDhcpOptionCode::NetbiosNameServer => DhcpOptionCode::NetbiosNameServer,
+        StoreDhcpOptionCode::DomainSearch => DhcpOptionCode::DomainSearch,
+        StoreDhcpOptionCode::ClasslessStaticRoute => DhcpOptionCode::ClasslessStaticRoute,
+    }
+}
+
+/// The option code a wire value names, or `None` for one this build
+/// does not serve.
+///
+/// `None` rather than a default, because a code this build cannot name
+/// is a request to be refused: a value stored under a guessed code
+/// would be an answer an operator configured and no client was ever
+/// given. The unspecified value lands here too, a field nobody set not
+/// being a code.
+pub fn dhcp_option_code_from_wire(value: DhcpOptionCode) -> Option<StoreDhcpOptionCode> {
+    match value {
+        DhcpOptionCode::Router => Some(StoreDhcpOptionCode::Router),
+        DhcpOptionCode::TimeServer => Some(StoreDhcpOptionCode::TimeServer),
+        DhcpOptionCode::DomainNameServer => Some(StoreDhcpOptionCode::DomainNameServer),
+        DhcpOptionCode::NtpServer => Some(StoreDhcpOptionCode::NtpServer),
+        DhcpOptionCode::NetbiosNameServer => Some(StoreDhcpOptionCode::NetbiosNameServer),
+        DhcpOptionCode::DomainSearch => Some(StoreDhcpOptionCode::DomainSearch),
+        DhcpOptionCode::ClasslessStaticRoute => Some(StoreDhcpOptionCode::ClasslessStaticRoute),
+        DhcpOptionCode::Unspecified => None,
+    }
+}
+
+/// The option code the protocol numbers `number`, or `None` for one
+/// this build does not serve.
+///
+/// Through the store's own list rather than a second table of numbers,
+/// for the reason `record_type_named` is: an option value reaches this
+/// crate twice over, once typed and once as the JSON an event carries,
+/// where its code is that number.
+pub fn dhcp_option_code_numbered(number: u8) -> Option<StoreDhcpOptionCode> {
+    StoreDhcpOptionCode::from_number(number)
+}
+
+/// The option code the store spells `name`, or `None` for a spelling
+/// this build does not know.
+///
+/// The hyphenated name rather than the number, because this is what a
+/// person types: the number is what the column holds and what the
+/// wire carries, and both are reached from here. A spelling accepted
+/// here and refused by the daemon cannot exist, the list being the
+/// store's own.
+pub fn dhcp_option_code_named(name: &str) -> Option<StoreDhcpOptionCode> {
+    StoreDhcpOptionCode::ALL
+        .into_iter()
+        .find(|code| code.as_str() == name)
+}
+
+/// Every spelling an option code has, with the number beside it, for a
+/// message that has to list them.
+///
+/// Both halves, because an operator reading a refusal has the number
+/// in front of them -- it is what the configuration grammar this
+/// replaces is written in -- and the name is what they have to type.
+pub fn dhcp_option_code_spellings() -> Vec<String> {
+    StoreDhcpOptionCode::ALL
+        .into_iter()
+        .map(|code| format!("{} ({})", code.as_str(), code.number()))
+        .collect()
 }
 
 /// The selector kind the store spells `name`, or `None` for a spelling

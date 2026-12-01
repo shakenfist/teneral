@@ -95,7 +95,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::history::{self, EventKind};
-use crate::model::{Lease, NameAnswer, NameOrigin};
+use crate::model::{Lease, NameAnswer, NameOrigin, RecordData};
 use crate::ops::{self, LEASE, Reading, Writing};
 use crate::selector::{ClientIdentity, Selector};
 
@@ -381,7 +381,7 @@ pub(crate) fn name_holder(
         network: lease.network,
         name: label.to_owned(),
         origin: NameOrigin::Lease,
-        addresses: vec![lease.address],
+        records: vec![RecordData::A(lease.address)],
         cursor: lease.cursor,
     }))
 }

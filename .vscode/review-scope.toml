@@ -67,9 +67,8 @@
 #   it are made in the manifests, which are in scope.
 # - .github/exported-config/ is a snapshot of this repository's GitHub
 #   settings, written by export-repo-config.yml. It is a record of
-#   state configured in the GitHub UI, not an input to anything. It
-#   does not exist yet -- there is no repository for it to be exported
-#   from -- and is named here so that it never becomes an orphan.
+#   state configured in the GitHub UI, not an input to anything. It is
+#   named here so that it never becomes an orphan.
 # - LICENSE is verbatim upstream licence text.
 #
 # The review tooling's own state files -- REVIEWS.md, this file, and

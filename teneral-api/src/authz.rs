@@ -209,6 +209,10 @@ pub fn required_capability(request: &request::Kind) -> StoreCapability {
         | request::Kind::GetStaticRecord(_)
         | request::Kind::ListUpstreamResolvers(_)
         | request::Kind::GetUpstreamResolver(_)
+        | request::Kind::ListDhcpOptions(_)
+        | request::Kind::GetDhcpOption(_)
+        | request::Kind::ListForwardNames(_)
+        | request::Kind::GetForwardName(_)
         | request::Kind::Digest(_)
         | request::Kind::Explain(_) => StoreCapability::Read,
 
@@ -230,7 +234,12 @@ pub fn required_capability(request: &request::Kind) -> StoreCapability {
         | request::Kind::CreateStaticRecord(_)
         | request::Kind::DeleteStaticRecord(_)
         | request::Kind::CreateUpstreamResolver(_)
-        | request::Kind::DeleteUpstreamResolver(_) => StoreCapability::Write,
+        | request::Kind::DeleteUpstreamResolver(_)
+        | request::Kind::CreateDhcpOption(_)
+        | request::Kind::UpdateDhcpOption(_)
+        | request::Kind::DeleteDhcpOption(_)
+        | request::Kind::CreateForwardName(_)
+        | request::Kind::DeleteForwardName(_) => StoreCapability::Write,
 
         request::Kind::Watch(_) => StoreCapability::Watch,
 
@@ -312,6 +321,17 @@ pub fn named_network(request: &request::Kind) -> Option<&str> {
         request::Kind::GetUpstreamResolver(request) => Some(&request.network),
         request::Kind::CreateUpstreamResolver(request) => Some(&request.network),
         request::Kind::DeleteUpstreamResolver(request) => Some(&request.network),
+
+        request::Kind::ListDhcpOptions(request) => Some(&request.network),
+        request::Kind::GetDhcpOption(request) => Some(&request.network),
+        request::Kind::CreateDhcpOption(request) => Some(&request.network),
+        request::Kind::UpdateDhcpOption(request) => Some(&request.network),
+        request::Kind::DeleteDhcpOption(request) => Some(&request.network),
+
+        request::Kind::ListForwardNames(request) => Some(&request.network),
+        request::Kind::GetForwardName(request) => Some(&request.network),
+        request::Kind::CreateForwardName(request) => Some(&request.network),
+        request::Kind::DeleteForwardName(request) => Some(&request.network),
 
         request::Kind::Digest(request) => Some(&request.network),
 
@@ -409,6 +429,15 @@ mod tests {
             request::Kind::GetUpstreamResolver(Default::default()),
             request::Kind::CreateUpstreamResolver(Default::default()),
             request::Kind::DeleteUpstreamResolver(Default::default()),
+            request::Kind::ListDhcpOptions(Default::default()),
+            request::Kind::GetDhcpOption(Default::default()),
+            request::Kind::CreateDhcpOption(Default::default()),
+            request::Kind::UpdateDhcpOption(Default::default()),
+            request::Kind::DeleteDhcpOption(Default::default()),
+            request::Kind::ListForwardNames(Default::default()),
+            request::Kind::GetForwardName(Default::default()),
+            request::Kind::CreateForwardName(Default::default()),
+            request::Kind::DeleteForwardName(Default::default()),
         ]
     }
 
@@ -432,7 +461,7 @@ mod tests {
         // covering less than they claim to, and nothing else would
         // say so: the compiler insists on the match in this module
         // being exhaustive, and cannot insist on a list in a test.
-        assert_eq!(every_request_kind().len(), 47);
+        assert_eq!(every_request_kind().len(), 56);
     }
 
     #[test]
@@ -462,7 +491,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts, (22, 19, 1, 5));
+        assert_eq!(counts, (26, 24, 1, 5));
     }
 
     #[test]
@@ -484,7 +513,7 @@ mod tests {
         // The nine that name none: the listing of networks, the two
         // questions whose answer is a network, the five operator
         // operations, and the stream.
-        assert_eq!((named, unnamed), (38, 9));
+        assert_eq!((named, unnamed), (47, 9));
     }
 
     /// What an operation does to a lease.
@@ -544,7 +573,16 @@ mod tests {
             | request::Kind::ListUpstreamResolvers(_)
             | request::Kind::GetUpstreamResolver(_)
             | request::Kind::CreateUpstreamResolver(_)
-            | request::Kind::DeleteUpstreamResolver(_) => "nothing to do with a lease",
+            | request::Kind::DeleteUpstreamResolver(_)
+            | request::Kind::ListDhcpOptions(_)
+            | request::Kind::GetDhcpOption(_)
+            | request::Kind::CreateDhcpOption(_)
+            | request::Kind::UpdateDhcpOption(_)
+            | request::Kind::DeleteDhcpOption(_)
+            | request::Kind::ListForwardNames(_)
+            | request::Kind::GetForwardName(_)
+            | request::Kind::CreateForwardName(_)
+            | request::Kind::DeleteForwardName(_) => "nothing to do with a lease",
         }
     }
 
@@ -568,7 +606,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts, (3, 1, 43));
+        assert_eq!(counts, (3, 1, 52));
     }
 
     /// What an operation does to the names a network publishes.
@@ -584,18 +622,30 @@ mod tests {
     /// could hold it. An operation added to the schema that did write
     /// one would have to be classified here before this compiled,
     /// which is where its author learns that it must not exist.
+    ///
+    /// A forwarded name is classified with the static record and the
+    /// zone, although what it writes is which names a network does
+    /// *not* answer: it is an operator's configuration of the name
+    /// space either way, and leaving it out would be leaving the one
+    /// operation that lets a name inside a zone leave the box
+    /// unclassified by the function whose subject is the names a
+    /// network publishes.
     fn against_a_published_name(request: &request::Kind) -> &'static str {
         match request {
             request::Kind::ListStaticRecords(_)
             | request::Kind::GetStaticRecord(_)
             | request::Kind::ListZones(_)
-            | request::Kind::GetZone(_) => "reads what an operator configured",
+            | request::Kind::GetZone(_)
+            | request::Kind::ListForwardNames(_)
+            | request::Kind::GetForwardName(_) => "reads what an operator configured",
 
             request::Kind::CreateStaticRecord(_)
             | request::Kind::DeleteStaticRecord(_)
             | request::Kind::CreateZone(_)
             | request::Kind::UpdateZone(_)
-            | request::Kind::DeleteZone(_) => "writes what an operator configured",
+            | request::Kind::DeleteZone(_)
+            | request::Kind::CreateForwardName(_)
+            | request::Kind::DeleteForwardName(_) => "writes what an operator configured",
 
             // A binding carries a hostname, so these write a name as
             // well -- and they write it on the resource the name is a
@@ -641,7 +691,12 @@ mod tests {
             | request::Kind::DeleteToken(_)
             | request::Kind::ListTokens(_)
             | request::Kind::MintEpoch(_)
-            | request::Kind::Watch(_) => "nothing that publishes a name",
+            | request::Kind::Watch(_)
+            | request::Kind::ListDhcpOptions(_)
+            | request::Kind::GetDhcpOption(_)
+            | request::Kind::CreateDhcpOption(_)
+            | request::Kind::UpdateDhcpOption(_)
+            | request::Kind::DeleteDhcpOption(_) => "nothing that publishes a name",
         }
     }
 
@@ -655,7 +710,7 @@ mod tests {
         // such operation exists, so what is checked here is that none
         // has appeared: the classification above is exhaustive, and
         // the counts are what notice a write to a name quietly added
-        // beside the five an operator has.
+        // beside the seven an operator has.
         let mut counts = (0, 0, 0, 0);
         for kind in every_request_kind() {
             match against_a_published_name(&kind) {
@@ -666,7 +721,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts, (4, 5, 2, 36));
+        assert_eq!(counts, (6, 7, 2, 41));
     }
 
     #[test]

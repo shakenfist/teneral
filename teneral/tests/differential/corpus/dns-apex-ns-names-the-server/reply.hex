@@ -1,0 +1,28 @@
+# What dnsmasq 2.91 answered, as the capture recorded it.
+#
+# Header: id 48581, flags 0x8500 (qr, aa, rd; rcode 0), one question
+# restated, one answer, no authority, one additional. `ra` is clear:
+# this server has an upstream configured and still does not offer
+# recursion on an answer out of a zone it declares itself
+# authoritative for.
+bd c5 85 00 00 01 00 01 00 00 00 01
+
+# The question, restated.
+02 6e 31 03 6c 61 62 00
+00 02 00 01
+
+# The answer: n1.lab. 600 IN NS ns.n1.lab. The owner name is written
+# out in full rather than as a pointer to the question's copy of it,
+# which is the opposite of what the same server did for an address
+# record in experiment 7 -- compression is optional in RFC 1035
+# section 4.1.4 and is applied per record by whoever is writing.
+02 6e 31 03 6c 61 62 00                    # owner: n1.lab.
+00 02                                      # type NS
+00 01                                      # class IN
+00 00 02 58                                # ttl 600
+00 0b                                      # eleven octets of data
+02 6e 73 02 6e 31 03 6c 61 62 00           # ns.n1.lab.
+
+# The EDNS OPT, with no options of its own: the cookie the query sent
+# is not echoed.
+00 00 29 04 d0 00 00 00 00 00 00

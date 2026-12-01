@@ -1,0 +1,36 @@
+# What dnsmasq 2.91 answered: fourteen records -- thirteen aliases and
+# the address at the end of them -- in one answer. There is no small
+# bound on the chase.
+#
+# Header: id 34311, flags 0x8580 -- qr, aa, rd, ra, rcode 0. The counts
+# are one question, fourteen answers, no authority, one additional.
+86 07 85 80 00 01 00 0e 00 00 00 01
+
+# The question, restated.
+03 63 30 30 02 6e 31 03 6c 61 62 00 00 01 00 01
+
+# Thirteen aliases, each owned by the previous target and each written
+# as a pointer at where that target's rdata was written. Each is type
+# CNAME (0x0005), class IN, TTL 0, twelve octets of rdata.
+c0 0c 00 05 00 01 00 00 00 00 00 0c 03 63 30 31 02 6e 31 03 6c 61 62 00   # c00 -> c01
+c0 28 00 05 00 01 00 00 00 00 00 0c 03 63 30 32 02 6e 31 03 6c 61 62 00   # c01 -> c02
+c0 40 00 05 00 01 00 00 00 00 00 0c 03 63 30 33 02 6e 31 03 6c 61 62 00   # c02 -> c03
+c0 58 00 05 00 01 00 00 00 00 00 0c 03 63 30 34 02 6e 31 03 6c 61 62 00   # c03 -> c04
+c0 70 00 05 00 01 00 00 00 00 00 0c 03 63 30 35 02 6e 31 03 6c 61 62 00   # c04 -> c05
+c0 88 00 05 00 01 00 00 00 00 00 0c 03 63 30 36 02 6e 31 03 6c 61 62 00   # c05 -> c06
+c0 a0 00 05 00 01 00 00 00 00 00 0c 03 63 30 37 02 6e 31 03 6c 61 62 00   # c06 -> c07
+c0 b8 00 05 00 01 00 00 00 00 00 0c 03 63 30 38 02 6e 31 03 6c 61 62 00   # c07 -> c08
+c0 d0 00 05 00 01 00 00 00 00 00 0c 03 63 30 39 02 6e 31 03 6c 61 62 00   # c08 -> c09
+c0 e8 00 05 00 01 00 00 00 00 00 0c 03 63 31 30 02 6e 31 03 6c 61 62 00   # c09 -> c10
+c1 00 00 05 00 01 00 00 00 00 00 0c 03 63 31 31 02 6e 31 03 6c 61 62 00   # c10 -> c11
+c1 18 00 05 00 01 00 00 00 00 00 0c 03 63 31 32 02 6e 31 03 6c 61 62 00   # c11 -> c12
+
+# The thirteenth alias, whose target is a host name and so sixteen
+# octets of rdata rather than twelve.
+c1 30 00 05 00 01 00 00 00 00 00 10 07 70 72 69 6e 74 65 72 02 6e 31 03 6c 61 62 00   # c12 -> printer
+
+# And the address at the end of the chain.
+c1 48 00 01 00 01 00 00 00 00 00 04 0a 00 00 1f   # printer.n1.lab. IN A 10.0.0.31
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

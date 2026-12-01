@@ -1,0 +1,15 @@
+# Header: id 27366, flags 0x0120 (rd, ad), one question, one additional.
+6a e6 01 20 00 01 00 00 00 00 00 01
+
+# Question: alias.n1.lab. IN A -- an alias, asked for an address,
+# which is the question a chase answers.
+05 61 6c 69 61 73                          # "alias"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 2c 94 ed 3e e9 20 dd 93

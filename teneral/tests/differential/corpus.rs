@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use teneral_store::RecordData;
 
 /// The corpus path as a reader of a failure message should see it,
 /// from the root of the repository.
@@ -138,6 +139,24 @@ pub struct Configuration {
     /// The records an operator wrote into those zones.
     #[serde(default)]
     pub records: Vec<Record>,
+    /// The DHCPv4 option values it configures, by code.
+    ///
+    /// Part of the configuration in exactly the sense the ranges are.
+    /// A configured value replaces what the front-end derives from the
+    /// arrival interface for the two codes it derives, and is the only
+    /// source there is for the other five, so a case captured against
+    /// a server that was given one has to say so or the comparison
+    /// would be against a configuration the capture was not taken
+    /// under.
+    ///
+    /// The order of this list is not load-bearing and is deliberately
+    /// not asserted on: the store holds these keyed by network and
+    /// code, so there is no configuration order for either
+    /// implementation to reproduce. Which is itself the reason a case
+    /// carrying several of them records the option order as a
+    /// divergence.
+    #[serde(default)]
+    pub dhcp_options: Vec<DhcpOptionValue>,
     /// The resolvers it forwards to, which is what makes forwarding
     /// opt-in per network rather than a global switch.
     ///
@@ -184,16 +203,61 @@ pub struct Zone {
 
 /// One record an operator wrote.
 ///
-/// An address and no type, because an address record is the only type
-/// a zone publishes today: the store's `RecordData` makes a type and
-/// a payload that disagree unrepresentable, so a `type` key here
-/// would be a second place for them to disagree.
+/// The type is the key that is set rather than a `type` field beside
+/// the data, which is the same reasoning the store's `RecordData` is
+/// an enum for: a type and a payload that disagree are unrepresentable
+/// instead of refused, so a case cannot say `type = "a"` beside a
+/// domain name. Exactly one of the three is set, and a case setting
+/// none or two is refused with a sentence rather than defaulted.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     /// The whole owner name, not a label relative to a zone.
     pub name: String,
-    pub address: Ipv4Addr,
+    /// An address record's address.
+    #[serde(default)]
+    pub address: Option<Ipv4Addr>,
+    /// An alias's target, as a domain name.
+    #[serde(default)]
+    pub cname: Option<String>,
+    /// A text record's character-strings, in order. A list of one is
+    /// written as a list of one: `txt = ["hello"]`, so that a case
+    /// cannot be read as holding one string where it holds two.
+    #[serde(default)]
+    pub txt: Option<Vec<String>>,
+}
+
+impl Record {
+    /// What this record says, as the store holds it.
+    pub fn data(&self) -> Result<RecordData, String> {
+        match (&self.address, &self.cname, &self.txt) {
+            (Some(address), None, None) => Ok(RecordData::A(*address)),
+            (None, Some(target), None) => Ok(RecordData::Cname(target.clone())),
+            (None, None, Some(strings)) => Ok(RecordData::Txt(strings.clone())),
+            (None, None, None) => Err(format!(
+                "the record {} says nothing: one of address, cname or txt is the record's data",
+                self.name
+            )),
+            _ => Err(format!(
+                "the record {} sets more than one of address, cname and txt, so it names more \
+                 than one record",
+                self.name
+            )),
+        }
+    }
+}
+
+/// One DHCPv4 option value an operator configured.
+///
+/// The code as a number, which is what an operator writes and what the
+/// store's column holds, and the value in the store's own canonical
+/// spelling -- so a case says what was configured in the words the
+/// configuration is kept in rather than in a rendering of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpOptionValue {
+    pub code: u8,
+    pub value: String,
 }
 
 /// One lease the server held when the exchange was captured.

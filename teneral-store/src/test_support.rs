@@ -156,6 +156,11 @@ pub(crate) const IFNAME: &str = "eth0";
 pub(crate) const ZONE_SUFFIX: &str = "lan";
 /// A name both networks hold a record for, inside that zone.
 pub(crate) const SHARED_NAME: &str = "printer.lan";
+/// A name inside that zone which a network can send to a resolver
+/// instead of answering, and the shape that configuration exists for:
+/// a certificate's challenge record, written into the public DNS at a
+/// name inside a suffix the network otherwise answers for itself.
+pub(crate) const FORWARDED_NAME: &str = "_acme-challenge.lan";
 /// How long both networks' zones publish their records for.
 pub(crate) const ZONE_TTL: i64 = 600;
 

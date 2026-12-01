@@ -458,6 +458,86 @@ pub enum ClientCommand {
         position: ExpectedArgs,
     },
 
+    /// Say what a network answers one DHCP option with, where it
+    /// answers nothing of its own today. A code it already answers for
+    /// is a conflict naming the value it answers with: change that
+    /// value rather than adding a second answer for one code.
+    CreateDhcpOption {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        #[command(flatten)]
+        option: OptionArgs,
+        #[command(flatten)]
+        value: OptionValueArgs,
+    },
+
+    /// Change the value a network answers one DHCP option with. The
+    /// value is the only part of the resource that is not its
+    /// identity, so it is the only part this changes.
+    UpdateDhcpOption {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        #[command(flatten)]
+        option: OptionArgs,
+        #[command(flatten)]
+        value: OptionValueArgs,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Stop a network answering for one DHCP option. The code goes
+    /// back to whatever the daemon derives, which for the router and
+    /// the domain name server is the address of the interface a
+    /// request arrived on and for every other code is nothing at all.
+    DeleteDhcpOption {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        #[command(flatten)]
+        option: OptionArgs,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
+    /// Have a network send a name, and every name beneath it, to a
+    /// resolver instead of answering it out of its own zone. A name
+    /// inside none of the network's zones is refused, and so is a name
+    /// that is a zone's own suffix, which would cover the zone entire.
+    ///
+    /// A row written while the daemon is running has no handler until
+    /// the daemon restarts, as a zone and a resolver have none: the
+    /// daemon's startup line names the forwarded names it started
+    /// with, which is how a daemon that knows about a row is told from
+    /// one that does not.
+    CreateForwardName {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        /// The whole owner name, not a label relative to a zone. An
+        /// underscore is allowed in it, this being a name rather than
+        /// a host name.
+        name: String,
+        /// The resolver that name is sent to, reached on the protocol's
+        /// own port. The same name sent to a second resolver is a
+        /// second row rather than a conflict.
+        address: String,
+    },
+
+    /// Stop a network sending a name to a resolver. Removing the last
+    /// row of a name gives the name back to the zone that publishes
+    /// it, when the daemon next restarts.
+    DeleteForwardName {
+        #[command(flatten)]
+        connection: ClientArgs,
+        network: String,
+        name: String,
+        address: String,
+        #[command(flatten)]
+        position: ExpectedArgs,
+    },
+
     /// Take a lease away from the client holding it. It is the only
     /// write to a lease there is: a lease is made by the daemon
     /// answering a client, so one cannot be invented here.
@@ -572,6 +652,42 @@ pub struct HostnameArgs {
     pub hostname: Option<String>,
 }
 
+/// Which DHCP option a command is about.
+///
+/// Its own type because it appears on four subcommands and the
+/// spelling is worth explaining once: the name rather than the number,
+/// as a record's type and a selector's kind are names, and the number
+/// is in the help beside each name because that is what the
+/// configuration grammars this replaces are written in.
+#[derive(Debug, Args)]
+pub struct OptionArgs {
+    /// The option, by name: `router`, `time-server`,
+    /// `domain-name-server`, `ntp-server`, `netbios-name-server`,
+    /// `domain-search` or `classless-static-route`. A code this build
+    /// cannot write into an answer is refused here rather than on the
+    /// socket.
+    #[arg(value_name = "CODE")]
+    pub code: String,
+}
+
+/// The value a network answers an option with.
+///
+/// Separate from [`OptionArgs`] because the two writes carry it and
+/// the read and the removal do not.
+#[derive(Debug, Args)]
+pub struct OptionValueArgs {
+    /// The value, as a comma-separated list: dotted quads for the five
+    /// codes that carry addresses, domain names for `domain-search`,
+    /// and `<prefix-length>,<destination>,<router>` routes separated
+    /// by semicolons for `classless-static-route` -- where a prefix
+    /// length of zero is the default route, as in `0,0.0.0.0,10.0.0.1`.
+    /// A value that cannot be encoded for its code is refused, and so
+    /// is one whose encoding exceeds the single octet an option's
+    /// length travels in.
+    #[arg(value_name = "VALUE")]
+    pub value: String,
+}
+
 /// What a record says, which is the rest of its identity beside its
 /// name.
 ///
@@ -580,12 +696,17 @@ pub struct HostnameArgs {
 /// one: a name legitimately holds several.
 #[derive(Debug, Args)]
 pub struct RecordArgs {
-    /// The record's type. `a`, which is the only one a zone publishes.
+    /// The record's type: `a`, `cname` or `txt`. A type this build
+    /// does not serve is refused here rather than on the socket.
     #[arg(value_name = "TYPE")]
     pub record_type: String,
 
-    /// The record's data in the form it is written: for an address
-    /// record, the dotted quad.
+    /// The record's data in the form it is written: a dotted quad for
+    /// `a`, a domain name for `cname`, and for `txt` the record's
+    /// character-strings -- one string written plainly, or several
+    /// written in quotes and separated by spaces, as in `"one" "two"`,
+    /// which is one record holding two strings rather than two
+    /// records.
     #[arg(value_name = "RDATA")]
     pub rdata: String,
 }
@@ -616,6 +737,13 @@ pub enum Collection {
     /// Every resolver a network forwards to. None of them is the
     /// configuration that does not forward.
     UpstreamResolvers { network: String },
+    /// Every DHCP option a network answers a configured value for,
+    /// lowest code first. None of them is the configuration that
+    /// derives every value from the arrival interface.
+    DhcpOptions { network: String },
+    /// Every name a network sends to a resolver instead of answering
+    /// out of its own zone.
+    ForwardNames { network: String },
     /// Every token whose scope lies inside the caller's. Never carries
     /// a secret.
     Tokens,
@@ -699,6 +827,22 @@ pub enum Resource {
     },
     /// One resolver a network forwards to.
     UpstreamResolver { network: String, address: String },
+    /// What a network answers one DHCP option with. A code it
+    /// configures no value for is no such resource: what a client is
+    /// told for it is the daemon's own derivation, which is not a
+    /// resource and has no position to answer with.
+    DhcpOption {
+        network: String,
+        #[command(flatten)]
+        option: OptionArgs,
+    },
+    /// One name a network sends to one resolver. Both halves of the
+    /// identity are named because one name may be sent to several.
+    ForwardName {
+        network: String,
+        name: String,
+        address: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -719,4 +863,6 @@ pub enum KindArg {
     Zone,
     StaticRecord,
     UpstreamResolver,
+    DhcpOption,
+    ForwardName,
 }

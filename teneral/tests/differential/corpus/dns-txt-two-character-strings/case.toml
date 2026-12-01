@@ -1,0 +1,94 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "A text record of two character-strings: one record holding both, byte for byte."
+
+protocol = "dns"
+
+provenance = [
+    "dns-txt-rdata-is-character-strings",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --domain=n1.lab --local=/n1.lab/ --host-record=printer.n1.lab,10.0.0.31 --txt-record=t1.n1.lab,hello --txt-record=t2.n1.lab,one,two --server=127.0.0.3 --log-queries"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "n3-txt.pcap"
+pcap_sha256 = "a4cc7f774df4f74f4562d239ed57ccb7e1d00c9299a5988a66baa3427874e294"
+frames = "3 and 4 of 16"
+write_up = "linux-bridge-lab.md, experiment 9 -> A TXT record, its character-strings, and an A query for a TXT-only name"
+request_bytes = 50
+response_bytes = 58
+
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["127.0.0.3"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+# Two strings in one record, written as a list of two. The store holds
+# this as the one quoted line `"one" "two"`, which is a rendering of
+# the same fact and not a second one: a list of one string would be
+# `txt = ["one two"]` and a different record.
+[[network.records]]
+name = "t2.n1.lab"
+txt = ["one", "two"]
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["flags", "ra", "answer-ttls", "message-length"]
+asserts = """
+The measurement this case carries is the shape of a text record's data,
+and it is the one a replacement is most likely to get wrong while
+looking right: `answer-count` is **one**, and the two strings are
+inside that one record's rdata. A server that emitted two records each
+holding one string would answer the same text and fail here, and a
+server that joined the strings with a space would emit one record of
+the right length holding the wrong thing and fail on `answer-records`.
+
+Both halves are compared against the bytes. The count is one in both
+replies, and the record itself renders as `t2.n1.lab. IN TXT "one"
+"two"` in both -- the rig reads a text record's rdata as its
+character-strings rather than as hex precisely so that this comparison
+says which strings and how many.
+
+The length octets are the assertion underneath the rendering: eight
+octets of rdata, `03 6f 6e 65 03 74 77 6f`, which is RFC 1035 section
+3.3.14's sequence of character-strings and is what the store's quoted
+form `"one" "two"` is a rendering of.
+
+The four divergences are this corpus's standing four for an answering
+DNS case, and `dns-local-name-answered-authoritatively` sets out each
+one: `ra` and the flags word, a defect recorded rather than hidden;
+`answer-ttls`, 0 against the zone's 600; and `message-length`, where
+the reference writes the owner name as a pointer and hickory writes it
+out.
+"""

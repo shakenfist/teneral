@@ -31,17 +31,18 @@
 //! not written again here. It is the one piece of reasoning that would
 //! otherwise exist in two crates and be wrong in one of them.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use hickory_server::proto::op::ResponseCode;
-use hickory_server::proto::rr::rdata::{A, SOA};
+use hickory_server::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
 use hickory_server::proto::rr::{LowerName, Name, RData, Record, RecordType, TSigResponseContext};
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
     AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, LookupRecords,
     ZoneHandler, ZoneTransfer, ZoneType,
 };
-use teneral_store::{BindingStore, NameAnswer, NameOrigin, ReadHandle, Zone};
+use teneral_store::{BindingStore, NameAnswer, NameOrigin, ReadHandle, RecordData, Zone};
 
 use crate::error::{Error, Result};
 
@@ -69,8 +70,46 @@ const SOA_EXPIRE: i32 = 1_209_600;
 const SOA_MINIMUM: u32 = 600;
 
 /// The label put in front of a zone's suffix to make the mail-box name
-/// in its SOA.
-const HOSTMASTER: &str = "hostmaster";
+/// in its SOA, and the one put in front of it to make the name of the
+/// server that answers for the zone.
+///
+/// Derived rather than configured, exactly as the SOA's other names
+/// are, and for the same reason: there is one host answering a teneral
+/// zone -- the daemon the query reached -- so a column for its name
+/// would be a column that could disagree with the only possible
+/// answer.
+///
+/// Taken from the store rather than spelled here, because what the
+/// store does with them is what makes them reserved: it leaves room
+/// for them in front of every zone suffix it accepts, and it publishes
+/// no projected name at either label. Two spellings of `ns` would be a
+/// name this zone publishes as its own name server and the store does
+/// not know to hold back.
+const HOSTMASTER: &str = teneral_store::HOSTMASTER_LABEL;
+const NAMESERVER: &str = teneral_store::NAMESERVER_LABEL;
+
+/// How many aliases one answer will follow.
+///
+/// A number this front-end chose, and **not** one the reference
+/// implementation was measured at: it has no small bound, a
+/// thirteen-hop chain coming back as fourteen records in one answer
+/// (`dns-cname-chased-within-held-names`). So this is a narrowing, and
+/// the differential corpus records it as one.
+///
+/// Eight, because a chase costs a store read per hop and the reason
+/// there is no cache in this front-end is that a query is a store
+/// read -- so the bound is what stops one query being an unbounded
+/// number of them. It is far above anything a real configuration
+/// needs: the household this was built for has eleven aliases and
+/// every one of them points one hop at an address record in the same
+/// zone.
+///
+/// A chain longer than this, and a chain that loops, are answered with
+/// what was gathered rather than with SERVFAIL, because a configured
+/// loop is an operator's mistake and a truncated chain tells them more
+/// about it than a response code does. Both are logged, which is the
+/// only place an operator can find out that an answer was cut short.
+const CHASE_LIMIT: usize = 8;
 
 /// One network's zone, answered out of the binding store.
 ///
@@ -99,19 +138,46 @@ pub struct StoreZoneHandler {
     apex: Name,
     /// `hostmaster.` in front of the apex: the SOA's mail box.
     hostmaster: Name,
+    /// `ns.` in front of the apex: the name the zone's apex NS gives,
+    /// and a name inside the zone that this handler answers an address
+    /// for.
+    nameserver: Name,
+    /// The same name as a query carries it, held rather than derived
+    /// for the reason `origin` is: every query that misses inside this
+    /// zone is compared against it, so building it per query would be
+    /// an allocation on the busiest path there is.
+    nameserver_queried: LowerName,
+    /// The address `nameserver` answers with, which is the address of
+    /// the interface the query arrived on.
+    ///
+    /// Held rather than read, because it is not store state: it is the
+    /// interface the operator asked to serve, observed. The same
+    /// address options 3 and 6 default to on the DHCPv4 side, and the
+    /// same one a client is already talking to -- so a resolver that
+    /// follows this zone's NS record arrives back here, which is the
+    /// property a delegation is supposed to have.
+    server: Ipv4Addr,
 }
 
 impl StoreZoneHandler {
-    /// A handler answering `zone` out of `store`.
+    /// A handler answering `zone` out of `store`, served on the
+    /// interface holding `server`.
     ///
     /// The zone is taken as a value read from the store rather than as
     /// a bare suffix, so a caller cannot build a handler for a zone
     /// that does not exist. Nothing is copied out of the row and kept:
     /// everything an answer carries beyond the suffix is either
     /// derived here or read again per query.
-    pub fn new(store: Arc<dyn BindingStore>, zone: &Zone) -> Result<Self> {
+    ///
+    /// `server` is the arrival interface's own address, which is not
+    /// store state and cannot be: it is what the kernel says about the
+    /// interface an operator asked to serve. It is what `ns.<suffix>`
+    /// answers with.
+    pub fn new(store: Arc<dyn BindingStore>, zone: &Zone, server: Ipv4Addr) -> Result<Self> {
         let apex = fqdn(&zone.suffix)?;
         let hostmaster = fqdn(&format!("{HOSTMASTER}.{}", zone.suffix))?;
+        let nameserver = fqdn(&format!("{NAMESERVER}.{}", zone.suffix))?;
+        let nameserver_queried = LowerName::new(&nameserver);
 
         Ok(Self {
             store,
@@ -120,6 +186,9 @@ impl StoreZoneHandler {
             origin: LowerName::new(&apex),
             apex,
             hostmaster,
+            nameserver,
+            nameserver_queried,
+            server,
         })
     }
 
@@ -193,35 +262,90 @@ impl StoreZoneHandler {
             return Ok(answered(vec![self.soa(ttl, serial)]));
         }
 
+        // The apex's NS: the zone's other record that nobody
+        // configured. It names `ns.<suffix>`, which this handler
+        // answers an address for below, and the two are derived from
+        // the one suffix so neither can disagree with the other.
+        //
+        // The catalog asks for it by this exact route when it is
+        // building the authority section of a successful SOA answer,
+        // which is why an apex SOA reply now carries the NS beside it
+        // -- the shape the reference implementation was measured
+        // emitting (`dns-authoritative-apex-ns-follows-the-auth-server-name`)
+        // and, before this, the arm that answered NODATA and left a
+        // "ns_lookup errored" line in the log on every SOA query.
+        //
+        // Deliberately not `ANY`, exactly as the SOA above is not: a
+        // client asking a zone's apex for everything is asking what
+        // the zone holds, and the records that describe the zone
+        // itself are answered when they are asked for by name. No
+        // store read precedes this, for the same reason the SOA's arm
+        // has none -- an operator cannot write an NS or an SOA, the
+        // record types being the three a zone publishes, so there is
+        // nothing at the apex this could be shadowing.
+        if at_apex && rtype == RecordType::NS {
+            return Ok(answered(vec![self.apex_ns(ttl)]));
+        }
+
         let held = view
             .published_name(&self.network, &name.to_string())
             .await?;
 
-        match (held, rtype) {
-            // What the zone is for. `ANY` is answered as `A` and not
-            // as everything: an address record is the only type a name
-            // below the apex can hold here, so the two answers are the
-            // same answer, and a zone that one day holds a second type
-            // revisits this arm in the same change that adds it.
-            (Some(answer), RecordType::A | RecordType::ANY) => {
-                Ok(answered(addresses(name, ttl, &answer)))
+        let Some(answer) = held else {
+            // The apex exists whatever else the zone holds, because it
+            // holds the SOA. So a type the apex does not carry is
+            // NODATA and not a denial of the zone's own name.
+            if at_apex {
+                return Ok(no_data());
             }
 
-            // The name exists and holds no record of this type.
-            // NOERROR with an empty answer section -- which the
-            // catalog builds out of this error -- and the zone's SOA
-            // in the authority section, to say how long the absence is
-            // good for. NXDOMAIN here would make a client give up on
-            // every type at once, and with no AAAA anywhere in this
-            // tree an AAAA query for a local name is the ordinary case
-            // rather than an edge one.
-            (Some(_), _) => Ok(no_data()),
+            // The name this zone's apex NS gives, which nothing in the
+            // store holds: answered with the address of the interface
+            // the query arrived on.
+            //
+            // **This is a deliberate improvement on the reference
+            // implementation rather than a reproduction of it.** The
+            // reference publishes an apex NS naming a host inside its
+            // own zone and then answers NXDOMAIN for that host
+            // (`dns-authoritative-zone-does-not-answer-for-its-own-ns`),
+            // so the delegation it publishes is lame by construction: a
+            // resolver that followed the NS record would have nowhere
+            // to go. Here the NS names the host the query already
+            // reached, and saying so costs one derived record.
+            //
+            // This is the arm for the name nothing holds, which is the
+            // precedence every other name in the zone has and the
+            // right way round: a record an operator wrote at
+            // `ns.<suffix>` is a record an operator wrote, and a
+            // derived answer that beat it would be a configured record
+            // no query is ever answered from. The apex's own NS and
+            // SOA are not like that -- no operator can write either,
+            // so there is nothing of theirs to lose.
+            //
+            // What a *projection* claims at this name is settled
+            // before the read gets here: the store publishes no
+            // binding's and no client's name at a label a zone derives
+            // one from, so this arm is reached for a network that
+            // accepts client names and has a client called `ns` on it.
+            // That belongs there and not here, because a projected
+            // name is answered forwards and backwards out of one
+            // precedence, and a front-end that overrode it one way
+            // round would be a second precedence disagreeing with the
+            // first about who holds the name.
+            //
+            // The one case left to decide below is a record an
+            // operator wrote here that says nothing about where this
+            // host is.
+            if name == &self.nameserver_queried {
+                if matches!(rtype, RecordType::A | RecordType::ANY) {
+                    return Ok(answered(vec![self.nameserver_address(ttl)]));
+                }
 
-            // The apex exists whatever else the zone holds, because it
-            // holds the SOA. So a type the apex does not carry is the
-            // same NODATA as above, and not a denial of the zone's own
-            // name.
-            (None, _) if at_apex => Ok(no_data()),
+                // The name exists -- this handler answers an address
+                // for it -- so a type it does not hold is NODATA and
+                // not a denial.
+                return Ok(no_data());
+            }
 
             // A name inside the zone that nothing holds: an
             // authoritative NXDOMAIN, decided here and never
@@ -229,8 +353,253 @@ impl StoreZoneHandler {
             // there is nowhere else the answer could come from, and
             // asking anyway would tell an upstream resolver which of
             // the network's names are unused.
-            (None, _) => Ok(nx_domain()),
+            return Ok(nx_domain());
+        };
+
+        // An alias is followed for every type but the two that are
+        // asking about the node rather than about what it stands for.
+        // An explicit `CNAME` query wants the alias and nothing else,
+        // which is what the reference implementation was measured
+        // doing ("An explicit CNAME query returns the alias alone and
+        // chases nothing"); and `ANY` means every record at this node,
+        // which for an alias node is the alias, RFC 1034 section 3.6.2
+        // allowing nothing else there.
+        if answer.alias().is_some() && !matches!(rtype, RecordType::CNAME | RecordType::ANY) {
+            return Ok(answered(
+                self.chase(&zones, view.as_mut(), answer, rtype).await?,
+            ));
         }
+
+        let mut records = self.records_at(&zones, &answer, rtype)?;
+
+        // The derived address joins what the store holds at the name
+        // the apex NS gives, where what it holds says nothing about
+        // where that host is. A text record there is the ordinary
+        // case: it takes the name, and an all-or-nothing precedence
+        // would answer NODATA for the address -- the lame delegation
+        // this derived record exists to avoid, brought about by a
+        // record that was not about addresses at all.
+        //
+        // An alias is the one shape left alone. RFC 1034 section 3.6.2
+        // allows nothing beside a CNAME, so an address added there
+        // would publish a node no resolver should be sent; the chase
+        // above has answered it already, and an alias at this name is
+        // a configuration RFC 2181 section 10.3 forbids an NS record
+        // to point at -- which `docs/dns.md` says, rather than this
+        // code quietly correcting the operator.
+        if name == &self.nameserver_queried
+            && matches!(rtype, RecordType::A | RecordType::ANY)
+            && answer.addresses().is_empty()
+            && answer.alias().is_none()
+        {
+            records.push(self.nameserver_address(ttl));
+        }
+
+        if records.is_empty() {
+            // The name exists and holds no record of this type.
+            // NOERROR with an empty answer section -- which the
+            // catalog builds out of this error -- and the zone's SOA
+            // in the authority section, to say how long the absence is
+            // good for. NXDOMAIN here would make a client give up on
+            // every type at once, and with no AAAA anywhere in this
+            // tree an AAAA query for a local name is the ordinary case
+            // rather than an edge one. It is also what an address
+            // query for a name holding only a text record answers,
+            // which the reference implementation agrees with
+            // (`dns-txt-only-name-a-query-is-nodata`).
+            return Ok(no_data());
+        }
+
+        Ok(answered(records))
+    }
+
+    /// The records one held name answers a query of `rtype` with.
+    ///
+    /// No chase and no precedence: both are decided before this is
+    /// called. What it does is turn the records the store holds for one
+    /// name into records on the wire, keeping the ones the question
+    /// asked about -- so an answer with nothing in it is NODATA, which
+    /// is the caller's reading rather than this function's.
+    ///
+    /// `ANY` keeps everything, which is what RFC 1034 section 3.6.2
+    /// makes it mean and a change from when an address record was the
+    /// only type a name could hold: the arm that answered `ANY` as `A`
+    /// said it would be revisited in the change that added a second
+    /// type, and this is it.
+    fn records_at(
+        &self,
+        zones: &[Zone],
+        answer: &NameAnswer,
+        rtype: RecordType,
+    ) -> Result<Vec<Record>> {
+        let ttl = lifetime(zones, answer);
+        let owner = fqdn(&answer.name)?;
+
+        let mut records = Vec::with_capacity(answer.records.len());
+        for record in &answer.records {
+            let asked_for = rtype == RecordType::ANY
+                || match record {
+                    RecordData::A(_) => rtype == RecordType::A,
+                    RecordData::Cname(_) => rtype == RecordType::CNAME,
+                    RecordData::Txt(_) => rtype == RecordType::TXT,
+                };
+            if !asked_for {
+                continue;
+            }
+
+            records.push(on_the_wire(owner.clone(), ttl, record)?);
+        }
+
+        Ok(records)
+    }
+
+    /// An alias, and the chain it stands for as far as this network's
+    /// own zones reach.
+    ///
+    /// The whole chain in one answer, which is what a client expects
+    /// and what the reference implementation was measured doing within
+    /// the names it itself holds, with `aa` set and whether or not
+    /// recursion was asked for (`dns-cname-chased-within-held-names`).
+    /// The alternative -- the alias alone, every time -- is correct and
+    /// costs a round trip per hop.
+    ///
+    /// **Within this network's zones only, which is the isolation
+    /// property rather than a convenience.** The probe is
+    /// network-scoped, so a target in another network's zone is simply
+    /// a target this network does not hold: the chase stops and the
+    /// alias comes back alone, exactly as it does for a target on the
+    /// public internet. Neither is forwarded and neither is denied --
+    /// NOERROR with what was gathered, which is what the reference
+    /// answers for a target it does not hold
+    /// (`dns-cname-to-a-name-not-held-answered-alone`) and what lets a
+    /// resolver ask the right server itself.
+    ///
+    /// Two endings are this front-end's own and are logged rather than
+    /// returned in the bytes. A chain longer than [`CHASE_LIMIT`] is
+    /// cut; a chain that returns to a name already in it is stopped
+    /// where it closes. Both answer with the records gathered so far,
+    /// because an operator reading a truncated chain learns where the
+    /// mistake is and an operator reading SERVFAIL learns nothing --
+    /// and the reference cannot be compared on either, a configured
+    /// loop stopping it from starting at all
+    /// (`dns-cname-loop-refused-at-startup`). Teneral cannot refuse a
+    /// loop where it is configured: its records arrive one at a time
+    /// over an API, so there is no moment at which the whole graph is
+    /// in front of a validator.
+    async fn chase(
+        &self,
+        zones: &[Zone],
+        view: &mut dyn ReadHandle,
+        answer: NameAnswer,
+        rtype: RecordType,
+    ) -> Result<Vec<Record>> {
+        let mut records = Vec::new();
+        let mut walked = vec![answer.name.clone()];
+        let mut held = answer;
+
+        loop {
+            let Some(target) = held.alias().map(ToOwned::to_owned) else {
+                // The end of the chain: a name holding data rather
+                // than another alias. Whatever of it the question
+                // asked about goes after the aliases, and nothing does
+                // where the question was about a type this name does
+                // not hold -- which is the alias chain alone, NOERROR,
+                // and not NODATA, because the name the client asked
+                // about does exist and does answer with something.
+                records.extend(self.records_at(zones, &held, rtype)?);
+                break;
+            };
+
+            records.push(on_the_wire(
+                fqdn(&held.name)?,
+                lifetime(zones, &held),
+                &RecordData::Cname(target.clone()),
+            )?);
+
+            if walked.contains(&target) {
+                tracing::warn!(
+                    network = %self.network,
+                    zone = %self.suffix,
+                    alias = %held.name,
+                    %target,
+                    "a configured alias chain loops; answering with the chain up to the loop"
+                );
+                break;
+            }
+
+            if records.len() >= CHASE_LIMIT {
+                tracing::warn!(
+                    network = %self.network,
+                    zone = %self.suffix,
+                    alias = %held.name,
+                    %target,
+                    hops = CHASE_LIMIT,
+                    "a configured alias chain is longer than this server will follow; \
+                     answering with the first hops of it"
+                );
+                break;
+            }
+
+            let Some(next) = view.published_name(&self.network, &target).await? else {
+                // A target none of this network's zones holds. The
+                // alias stands on its own and the resolver asks again
+                // for the target, which is the one place it can get
+                // the right answer.
+                break;
+            };
+
+            walked.push(target);
+            held = next;
+        }
+
+        Ok(records)
+    }
+
+    /// The zone's apex NS, derived.
+    ///
+    /// One record, naming `ns.<suffix>`, at the zone's own TTL. There
+    /// is no column for it and no way to configure a second: a teneral
+    /// zone is answered by the one daemon the query reached, so a
+    /// second name server would be a name server that does not exist.
+    ///
+    /// This closes a divergence `docs/dns.md` recorded rather than
+    /// inventing a behaviour. A declared authoritative zone on the
+    /// reference implementation emits an apex NS built from its
+    /// configured server name, and a domain it merely serves locally
+    /// emits none at all
+    /// (`dns-authoritative-apex-ns-follows-the-auth-server-name`,
+    /// `dns-local-domain-has-no-apex-ns`). A teneral zone is a
+    /// declared zone and the name is derived rather than configured,
+    /// so this is the same record arrived at without a configuration
+    /// option.
+    ///
+    /// The SOA's MNAME is not changed to match it, and that is worth
+    /// stating rather than leaving to be noticed. The reference builds
+    /// both from one configured name, so its SOA and its NS agree;
+    /// here the SOA names the apex and the NS names `ns.` in front of
+    /// it. Nothing consumes MNAME -- zone transfer is refused, there
+    /// is no secondary and no notify, so it is a field that has to be
+    /// well formed rather than one anybody reads -- and the SOA's shape
+    /// is itself a measured comparison. Aligning the two would be a
+    /// change to that comparison for no consumer's benefit.
+    fn apex_ns(&self, ttl: u32) -> Record {
+        Record::from_rdata(
+            self.apex.clone(),
+            ttl,
+            RData::NS(NS(self.nameserver.clone())),
+        )
+    }
+
+    /// The address the name the apex NS gives answers with.
+    ///
+    /// One statement of it for the two places it is reached: the name
+    /// nothing holds, and the name something holds that says nothing
+    /// about where the host is. Two spellings of it could come to
+    /// disagree about this zone's name server's address, which is the
+    /// same reason the NS record and this address are both derived
+    /// from the one suffix rather than configured.
+    fn nameserver_address(&self, ttl: u32) -> Record {
+        Record::from_rdata(self.nameserver.clone(), ttl, RData::A(A::from(self.server)))
     }
 
     /// The zone's SOA, derived.
@@ -370,7 +739,7 @@ impl ZoneHandler for StoreZoneHandler {
     }
 }
 
-/// The records a held name answers with.
+/// How long a resolver may cache what one held name answers with.
 ///
 /// The lifetime is the origin's rather than the zone's, which is this
 /// project's own policy and not anything observed. A name projected
@@ -379,18 +748,56 @@ impl ZoneHandler for StoreZoneHandler {
 /// -- so it is published with no cacheable lifetime at all. A name an
 /// operator wrote, as a record or as a binding's host name, changes
 /// only when that operator changes it, so it carries the zone's TTL.
-fn addresses(name: &LowerName, ttl: u32, answer: &NameAnswer) -> Vec<Record> {
-    let ttl = match answer.origin {
-        NameOrigin::StaticRecord | NameOrigin::Binding => ttl,
+///
+/// Which zone's TTL is the question a chase makes real, and it is the
+/// zone the *answer's own* name falls inside rather than the one the
+/// query was routed to: a network publishing `lan` and `guest.lan`
+/// can hold an alias in one pointing at a name in the other, and the
+/// lifetime of the target's record is the target's zone's to state.
+/// `zones` arrives most specific first, which is the order a name is
+/// routed to a zone in, so the first match is the publisher.
+///
+/// A name inside none of them cannot arise -- the store refuses a
+/// record outside every zone and a projection is a label inside one --
+/// and if it somehow did, zero is the honest answer: cache nothing.
+fn lifetime(zones: &[Zone], answer: &NameAnswer) -> u32 {
+    match answer.origin {
         NameOrigin::Lease => 0,
-    };
-    let owner = Name::from(name.clone());
+        NameOrigin::StaticRecord | NameOrigin::Binding => zones
+            .iter()
+            .find(|zone| inside(&answer.name, &zone.suffix))
+            .map_or(0, zone_ttl),
+    }
+}
 
-    answer
-        .addresses
-        .iter()
-        .map(|address| Record::from_rdata(owner.clone(), ttl, RData::A(A::from(*address))))
-        .collect()
+/// One record the store holds, as a record on the wire.
+///
+/// The one place a stored record becomes rdata, so that the chase and
+/// the direct answer cannot render the same record differently. It is
+/// fallible for the two types that carry text: a target has to parse
+/// as a name, and a text record's strings have to fit what a
+/// character-string can hold. The store's write path refuses both, so
+/// a failure here is a row that reached the column some other way --
+/// which is why it is an error with a sentence rather than a record
+/// quietly left out of the answer.
+fn on_the_wire(owner: Name, ttl: u32, record: &RecordData) -> Result<Record> {
+    let rdata = match record {
+        RecordData::A(address) => RData::A(A::from(*address)),
+        RecordData::Cname(target) => RData::CNAME(CNAME(fqdn(target)?)),
+        RecordData::Txt(strings) => RData::TXT(
+            TXT::try_new(strings.iter().map(|string| string.as_bytes().to_vec())).map_err(
+                |error| Error::Record {
+                    name: owner.to_string(),
+                    detail: format!(
+                        "its {} character-string(s) are not ones a text record can carry: {error}",
+                        strings.len()
+                    ),
+                },
+            )?,
+        ),
+    };
+
+    Ok(Record::from_rdata(owner, ttl, rdata))
 }
 
 /// The SOA's serial: a position in the store's order.

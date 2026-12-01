@@ -229,11 +229,10 @@ converts an open question into a settled one without settling it.
 
 `REVIEWS.md` needs no change in a pull request that changes code
 or documentation: it is generated, and `prune-reviews.yml` is what
-retires a mark whose file has changed. That workflow cannot run
-until the repository has a remote and its GitHub-side
-configuration, so until then `REVIEWS.md` is only as current as the
-last hand-run of `./tools/review-tracking.sh regen`. Either way, do
-not hand-edit it.
+retires a mark whose file has changed. That workflow runs on every
+push and daily, so `REVIEWS.md` is as current as its last run; if you
+need it sooner, `./tools/review-tracking.sh regen` regenerates it.
+Either way, do not hand-edit it.
 
 ## Wave 2: Deeper review
 

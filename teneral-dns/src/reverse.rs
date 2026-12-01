@@ -26,7 +26,7 @@
 //! answer worth having and does tell that resolver about addressing it
 //! has no business knowing. Denied locally, nothing sent.
 //!
-//! # Why the denials carry no SOA
+//! # Why the denials carry no SOA, and no NS either
 //!
 //! A forward denial carries the zone's SOA, because a teneral zone is a
 //! resource an operator created and the SOA says how long the denial is
@@ -37,6 +37,13 @@
 //! authoritative NXDOMAIN with an empty authority section -- which is
 //! also the shape the reference implementation was measured emitting
 //! for the same question (`dns-reverse-from-a-lease-and-a-record`).
+//!
+//! The same argument covers the apex NS a forward zone now derives.
+//! There it is `ns.` in front of the suffix an operator configured;
+//! here there is no such suffix, and a name borrowed from one of the
+//! network's forward zones would be a claim about which of them speaks
+//! for this address space that nobody has made. Both apexes below
+//! therefore answer SOA and NS the same way: with nothing.
 
 use std::sync::Arc;
 
@@ -105,12 +112,26 @@ impl ReverseZoneHandler {
         rtype: RecordType,
     ) -> Result<LookupControlFlow<AuthLookup>> {
         // The apex, asked for the records a zone keeps about itself.
-        // Answered empty rather than with a derived SOA, for the reason
-        // this module's documentation gives -- and this arm is also the
-        // route the catalog takes to build the authority section of
-        // every denial below, which is why the empty answer here is
-        // what makes those denials carry an empty authority section
-        // instead of a warning in the log.
+        // Answered empty rather than with a derived SOA *or a derived
+        // NS*, for the reason this module's documentation gives -- and
+        // this arm is also the route the catalog takes to build the
+        // authority section of every denial below, which is why the
+        // empty answer here is what makes those denials carry an empty
+        // authority section instead of a warning in the log.
+        //
+        // The NS is the half worth spelling out, because the forward
+        // side now derives one. A forward zone's apex NS is
+        // `ns.<suffix>`, built from the suffix an operator configured;
+        // a reverse zone has no suffix an operator configured and no
+        // row of any kind, so there is no name to build one from and
+        // the only candidate would be a name borrowed from one of the
+        // network's forward zones -- a claim about which of them speaks
+        // for this address space, which nobody made. It would also
+        // change the bytes of the denials below: the empty authority
+        // section they carry is the shape the reference implementation
+        // was measured emitting for the same question
+        // (`dns-reverse-from-a-lease-and-a-record`), and an NS here
+        // would be an authority record in every one of them.
         //
         // Deliberately not `ANY`: the apex of the reverse zone of a /32
         // is itself an address name, and a client asking that name for
@@ -324,7 +345,11 @@ impl ZoneHandler for PrivateReverseZoneHandler {
         // The apex asked about itself, which is the route the catalog
         // takes to the authority section of the denial below. Empty, so
         // the denial carries no SOA and no warning is logged for a
-        // missing one.
+        // missing one -- and no NS either, which the forward side does
+        // derive: there is nothing here an NS could name. This handler
+        // answers for address space that is explicitly *not* this
+        // interface's, so the one thing it could honestly say about a
+        // name server is that it is not one.
         if name == &self.origin && matches!(rtype, RecordType::SOA | RecordType::NS) {
             return answered(Vec::new());
         }

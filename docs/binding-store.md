@@ -6,8 +6,10 @@ interfaces attached to them, the address ranges they own, the
 answers an operator configured for a client identity, the leases
 that record who is actually using which address right now, and the
 names each network publishes -- the suffixes it is authoritative
-for, the records an operator wrote into them, and the resolvers it
-forwards everything else to. Every front-end is a translation
+for, the records an operator wrote into them, the resolvers it
+forwards everything else to and the names it sends there instead of
+answering them -- and the DHCP option values it answers with beyond
+what its interface says. Every front-end is a translation
 between a wire protocol and a question asked of this store, and no
 front-end holds per-network state of its own.
 
@@ -221,10 +223,13 @@ questions that make a dotted quad wrong -- the lowest free address
 in a span, and whether a span contains an address -- are never asked
 of a record's data. What *is* asked is equality, which is why the
 data is part of the record's key, and the column has to be able to
-hold whatever a later record type's data turns out to be. What keeps
-the equality sound is that the text is canonical: an address record's
-data is parsed as an address on the way in and written back as the
-one rendering of it, so `10.0.0.5` cannot become two rows.
+hold whatever the next record type's data turns out to be -- which it
+has already had to do twice. What keeps the equality sound is that the
+text is canonical: the data is parsed according to the record's type
+on the way in and written back as the one rendering of it, so
+`10.0.0.5` cannot become two rows, an alias is held lower case and
+without a trailing dot, and a text record's character-strings are held
+as one quoted line.
 
 Every configured row carries a `cursor_seq`, the sequence number of
 the event the write that produced its state emitted. A reader gets
@@ -250,6 +255,8 @@ fail separately is a write whose attribution is sometimes absent.
 | `zone` | `(network, suffix)` | A suffix one network is authoritative for. Two networks publishing one suffix is the ordinary case, so the suffix alone is not an identity. |
 | `static_record` | `(network, name, type, rdata)` | The whole of a record is its identity, because one name legitimately holds several records. |
 | `upstream_resolver` | `(network, address)` | Somewhere one network forwards to. A network with no rows here does not forward. |
+| `dhcp_option` | `(network, code)` | One network answers one value for one code, so the value is the only thing about a row that can change. The same code in two networks is the ordinary case. |
+| `forward_name` | `(network, name, address)` | A name a network sends to a resolver instead of answering it. One name sent to two resolvers is two rows. |
 | `token` | `id` | A credential is store-global: its answer is which networks may be reached, so it is not keyed by one. |
 | `token_network` | `(token, network)` | The networks one token may reach, as names rather than references -- a token may be minted before its network exists. |
 | `token_capability` | `(token, capability)` | Rows rather than columns or bits, so a capability for a resource this schema does not hold yet is an insert. |
@@ -394,12 +401,31 @@ configurations of one thing with nothing saying which a query would
 match. A name the wire format could not carry -- an empty label, a
 label over 63 octets, a name over 255 octets once each label's length
 byte is counted -- is refused where it arrives rather than stored and
-discovered by whatever tried to answer from it. The accepted
-character set is narrower than the wire format's, being letters,
-digits and hyphens with no leading or trailing hyphen: the only
-record type the store holds is a host's address, so a name that
-cannot be a host name would be a record configured for a query that
-never arrives.
+discovered by whatever tried to answer from it.
+
+A zone's suffix is held to eleven octets less than that, because a
+zone is not only a name: the front-end derives `hostmaster.<suffix>`
+for the SOA's mail box and `ns.<suffix>` for the apex NS, and a
+derived name over the limit cannot be built at all. A suffix inside
+the limit on its own and outside it once prefixed would be a zone the
+API accepted and the front-end then refused to serve -- an interface
+that stops being served, discovered at the next catalog build rather
+than by the operator who wrote it. Eleven is what `hostmaster` costs,
+one length octet and ten for the label, and the front-end has a test
+that holds every name it derives to that number so a longer one
+cannot be added without widening the bound here.
+
+The accepted character set is narrower than the wire format's, and
+there are two of them rather than one. A name that will be published
+as a host's own -- a binding's, a lease's, the one a client asks for
+in option 12, a zone's suffix, a name in a domain search list -- is
+letters, digits and hyphens with no leading or trailing hyphen, which
+is RFC 1123 section 2.1's rule about a host name. A record's owner
+name and an alias's target may also hold an underscore, in any label,
+because RFC 2181 section 11 says plainly that the letter-digit-hyphen
+rule restricts host names rather than names, and `_acme-challenge` is
+a real record name. The split is two functions rather than one with a
+mode, so that a caller picks a rule by naming it.
 
 The writes refuse such a name and the **reads answer with nothing
 held**, and the asymmetry is deliberate. A query name is chosen by
@@ -409,16 +435,16 @@ would let an unauthenticated byte on the wire reach an error path.
 **The whole of a static record is its identity**, which is what the
 API's resource model specifies and is why the record's data is in its
 key: one name legitimately holds several records, and a key without
-the data would make the second of two configured answers overwrite
-the first. The consequence is that there is no way to *change* a
-static record -- a record whose data moved is a different record --
-and nothing is lost by the absence, because removing one row and
-writing another says exactly what a consumer applying the events has
-to be told in any case. The record's type is constrained to the types
-a query can be answered from, today just the address record, for the
-reason a selector kind is constrained: a type nothing answers would
-be a record an operator configured, that the store stored, and that
-no query would ever reach.
+the data would make the second of two configured answers overwrite the
+first. The consequence is that there is no way to *change* a static
+record -- a record whose data moved is a different record -- and
+nothing is lost by the absence, because removing one row and writing
+another says exactly what a consumer applying the events has to be
+told in any case. The record's type is constrained to the types a
+query can be answered from -- the address record, the alias and the
+text record -- for the reason a selector kind is constrained: a type
+nothing answers would be a record an operator configured, that the
+store stored, and that no query would ever reach.
 
 A record's name is the whole owner name rather than a label relative
 to a zone, and which zone it belongs to is derived from it rather
@@ -426,7 +452,12 @@ than recorded. Two rules follow, and neither is expressible as a
 constraint on one row, so both are checked in the transaction that
 writes: a record whose name falls inside none of its network's zones
 is refused, and a zone with records still inside it refuses to be
-removed, naming one of them.
+removed, naming one of them. A third follows from both: a zone cannot
+be created at a name the network already holds an alias at, because an
+apex answers that zone's SOA and its NS and RFC 1034 section 3.6.2
+allows an alias to share a name with neither -- which the record write
+path refuses at a suffix that exists already, so the zone write path
+has to refuse the same pair arriving in the other order.
 
 **Forwarding is opt-in per network, by configuring resolvers on it.**
 There is no configuration file, so an upstream resolver is store
@@ -442,17 +473,98 @@ resolver is reached on the protocol's own port and the rows are read
 in address order, neither a port nor a preference being something any
 consumer has asked for.
 
-Every child table references its network with `ON DELETE RESTRICT`.
-A network with interfaces attached, ranges configured, bindings
-written, leases held, zones published, records in them or resolvers
-configured refuses to be deleted, and the refusal names what is in
-the way: deleting a network and silently detaching its interfaces
-would hand those interfaces to whichever network claimed them next,
-and dropping a zone with its network would take a whole name space
-with it with the first symptom being a client resolving nothing. A
-lease is deliberately not a child of a range, because a pool can be
-resized under a lease that is already held, and cascading that into a
-revocation would take an address away from a client still using it.
+**A network's DHCP option values are rows keyed by network and code,
+and not a column per option.** An option is a code with a value, which
+is the shape both configuration grammars this replaces already have; a
+store that modelled it as a column would have to migrate to learn the
+next code. Seven codes can be configured -- 3, 4, 6, 42, 44, 119 and
+121 -- and the column's constraint duplicates the list that exists in
+the code, as a selector kind's does, because a code the front-end
+cannot write would be a value an operator configured and no client was
+ever given. The value is text holding one canonical rendering, parsed
+by its code on the way in and refused, naming the code, where it could
+not be encoded or would occupy more than 255 octets; the layer above
+reads it back as a typed value, so the grammar is written once. A row
+for code 3 or 6 replaces the value the front-end derives from the
+interface, and no row leaves it alone, so the absence of a row is a
+configuration and not a special case. [The DHCPv4 front-end
+page](dhcpv4.md#configuring-an-option-value) describes the values.
+
+There is one write for a value and not two. `set_dhcp_option` takes the
+position the value is expected to be at: nothing is a compare-and-set
+against the code not being configured, and a position is one against
+the value still being where it was read. That keeps the rule that no
+change to an existing resource is unconditional, and avoids the window
+a remove-and-write would leave, in which a network answered the derived
+router where an operator had configured another. The trait offers the
+whole collection for a network, which is the only question a front-end
+asks and is read once per reply, and **a single-row read**,
+`dhcp_option(network, code)`, which no front-end uses: what asks is an
+operator reading back the value they are about to change, which is
+where the position a change is made against comes from. `None` there is
+an answer -- the code is as the front-end derives it -- and not an
+absence of one.
+
+**A forwarded name is its own table and not a nullable name on the
+upstream resolvers.** A resolver is where a network sends everything it
+is not authoritative for; a forwarded name is a named exception that
+beats a zone's authority. Folding them together would make "the
+resolvers this network forwards to" a query with an `IS NULL` in it,
+which is how a default becomes a special case of an exception. The
+address is in the key because one name sent to two resolvers is two
+places to ask, and there is no port column for the reason the resolver
+table has none. The name is a whole owner name in a record's grammar,
+since `_acme-challenge.<zone>` is the shape the table exists for.
+
+The write refuses four names, all checked in the transaction: a name
+inside none of the network's zones; a name that is one of the zones'
+own suffixes, which would cover the zone entire and leave every record
+in it unanswerable; a name a record of this network already stands at
+or beneath, which the forwarder would be reached in front of; and a
+name a zone of this network is published at or beneath, which would
+take that subtree back from the forwarder and leave the row naming a
+resolver nothing goes to.
+
+**Every one of them has a mirror on the other row's own write path**,
+because otherwise the same pair of rows is reachable by writing them
+in the other order and the refusal protects nothing. The zone write
+refuses a suffix a forwarded name covers; the record write refuses a
+name a forwarded name covers; and those two read the one statement
+that answers "which forwarded name of this network covers this name",
+so the two write paths cannot come to differ about what covering
+means. **The zone removal refuses a zone with a record or a forwarded
+name inside it that no deeper zone still covers**, naming the row: a
+row excepted from no zone's authority is one the write path refuses
+outright, and a removal that left one behind would keep sending a name
+to a resolver chosen for a zone the network has stopped publishing. No
+deeper zone is what makes that the right question rather than any
+suffix match, because zones nest -- a row an inner zone still answers
+is a row the removal does nothing to, and refusing on it would make an
+operator dismantle the inner zone to retire the outer one.
+
+With all of that a forwarded name is strictly deeper than every zone
+this network publishes and has nothing of the network's beneath it,
+whatever order an operator writes in and whatever they remove. A zone
+published *above* a forwarded name is accepted and has to be: that is
+where an exception lives, and the row stays the deepest entry and goes
+on being reached first. Which row covers a query is
+the front-end's routing and not the store's: the list is in key order
+and is not a precedence. As with the collection above, `forward_name`
+reads one row by its whole identity, for an operator about to remove
+it; a front-end reads the collection once, when a catalog is built.
+
+Every child table references its network with `ON DELETE RESTRICT`. A
+network with interfaces attached, ranges configured, bindings written,
+leases held, zones published, records in them, resolvers or forwarded
+names configured or option values set refuses to be deleted, and the
+refusal names what is in the way: deleting a network and silently
+detaching its interfaces would hand those interfaces to whichever
+network claimed them next, and dropping a zone with its network would
+take a whole name space with it with the first symptom being a client
+resolving nothing. A lease is deliberately not a child of a range,
+because a pool can be resized under a lease that is already held, and
+cascading that into a revocation would take an address away from a
+client still using it.
 
 Every index over a network's own rows leads with the network. An
 index on an address or a holder alone would answer a question
@@ -602,18 +714,54 @@ answered under every zone the network publishes, because choosing one
 of two suffixes would answer differently depending on row order. An
 operator's record holding a label takes it everywhere rather than in
 one zone only -- a name an operator wrote down is not a name a client
-may have next door to it. And a binding whose hostname is not a single
-label is not published at all: a binding's hostname is validated only
-as a name the store could report back, the stricter grammar belonging
-to the zones that publish it, so one with a dot in it is a
-configuration nothing answers from. That is a gap rather than a rule,
-and it is in *Known gaps*.
+may have next door to it. And a binding's hostname is held to the same
+single-label rule as a client's name when it is written, so one with a
+dot or an underscore in it is refused naming the rule and not accepted
+and then answered from nowhere. That rule is the write path's and
+applies from the build that introduced it: a hostname an earlier build
+accepted is left exactly as it is, no migration rewrites or refuses
+one, and it goes on being skipped by the read above -- a configured
+name no query is answered from. Rewriting such a binding is what
+surfaces it, the write being refused and naming the rule, which is how
+an operator finds the ones they have.
 
 Only a **live** lease holds a name. A lapsed row is one nothing holds
 the address under, so answering from it would publish an address that
 is free -- and the name would be out of the next client's reach until
 something swept the table, which is a dependence on the sweep this
 store does not take on anywhere else.
+
+**Two labels are published for nobody: `ns` and `hostmaster`.** They
+are the labels the DNS front-end derives a name from in front of every
+zone a network publishes -- the host the apex NS names and the mail box
+the SOA names -- and a projection answering at one of them is a name
+the zone describes itself with answering as somebody else's machine.
+`ns.<suffix>` is the one that matters: a resolver that followed the
+delegation would reach whoever holds the label, and on a network that
+accepts client names the label arrives in option 12 of an
+unauthenticated DHCPv4 packet. So both reads above answer nothing for
+them and `client_name_holder` says nobody holds them, which is what
+makes the forward and the reverse agree: a front-end that held the name
+back on its own forward path would still have handed the client the
+name as the reverse of its address.
+
+A **record** an operator wrote at one of those names is published
+exactly as any other record is. The reservation is of the label a
+projection would be published under, not of the name, and the
+front-end's own precedence at `ns.<suffix>` is in
+[dns.md](dns.md#the-apex-ns).
+
+It is a reservation at the read, like the rest of this order, and for
+the same reasons with one more: a client's name arrives in a packet and
+cannot be answered with an error, an operator's binding would be
+refused a label that is a legal label, and a network's first zone is
+often published after its bindings were written. The row goes on
+recording the name that was asked for; the DHCPv4 front-end's note says
+which of the two reasons a client was given no name, so an operator is
+not left looking for a collision that is not there. The labels and the
+room a zone suffix leaves for them are the one list
+(`DERIVED_LABELS`), so a third derived name reserves its label and
+widens that bound at once.
 
 ## The lease lifecycle
 
@@ -1184,13 +1332,14 @@ decide about rather than discover.
   getting its old address back**, the second step of the selection
   order reading the lapsed lease row that the sweep deletes. Whoever
   chooses the sweep interval is choosing both.
-- **The only record type an operator can configure is an address
-  record.** The resource model's example of a static record that is
-  not a host -- an alias to something off-network -- is therefore not
-  writable yet. The constraint is deliberate rather than an omission:
+- **The record types an operator can configure are the address
+  record, the alias and the text record.** `aaaa`, `srv` and `mx` are
+  not writable. The constraint is deliberate rather than an omission:
   a type the store accepted and nothing answered would be a
   configured answer silently never given, so a type arrives in the
-  same change as the code that serves it.
+  same change as the code that serves it -- which is how these three
+  arrived, the constrained column, the record type and the
+  front-end's answer in one commit.
 - **An upstream resolver is reached on the protocol's own port, and
   the resolvers of a network are consulted in address order.** There
   is no port column and no preference column, because no deployment
@@ -1199,14 +1348,19 @@ decide about rather than discover.
 - **Nothing refuses a zone whose suffix no interface's addressing
   would ever produce a query for.** A zone is a suffix an operator
   wrote, and the store has no view of what a client will ask.
-- **A binding's hostname is not held to the grammar that publishes
-  it.** It is validated as a name the store can report back, and the
-  stricter rule -- one label, letters, digits and hyphens -- is applied
-  where a name is read. So a binding named `printer.lan` is accepted
-  and then answered from nowhere, which is a configured answer silently
-  never given. Holding it to the label grammar on the way in is a
-  migration and a refusal somebody has to decide about, because it
-  would refuse configurations that already exist.
+- **A forwarded name added while a daemon runs is not served until it
+  restarts.** The front-end reads the rows when it builds a network's
+  catalog, because which handler a name reaches is routing and is
+  decided before any read can happen; a zone and a resolver have the
+  same bound. The store cannot say so at the write, which does not know
+  what is running, and the daemon's startup line names the forwarded
+  names it started with.
+- **A DHCP option's values are bounded one code at a time and not as a
+  sum.** Each is refused above 255 octets, and nothing bounds what seven
+  of them add up to in one reply. A bound on the write path could not be
+  made honestly from here: this store does not know the suffix a network
+  publishes, the client's own name or what the client said it could
+  accept. See [the DHCPv4 front-end page](dhcpv4.md#configuring-an-option-value).
 - **A name changing hands is not an event.** When the lease holding a
   name lapses, the next claimant's name is answered with at the next
   read -- which is the behaviour this store wants and is also a name

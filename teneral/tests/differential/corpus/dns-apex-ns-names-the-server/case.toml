@@ -1,0 +1,138 @@
+# One captured DNS exchange. See ../../README.md for what a case is,
+# and ../../../../../docs/differential-rig.md for how a capture gets
+# into this corpus lawfully.
+
+summary = "The apex of a declared authoritative zone, asked what name servers it has."
+
+protocol = "dns"
+
+# Three rows, for three claims. The first is what these bytes are: a
+# declared zone's apex NS, built from the server's own name rather
+# than from the apex. The second is why a teneral zone emits one at
+# all -- the same server was measured emitting none for a domain it
+# merely serves locally, and a teneral zone is a declared zone. The
+# third is where the 600 second lifetime in the configuration below
+# came from.
+provenance = [
+    "dns-authoritative-apex-ns-follows-the-auth-server-name",
+    "dns-local-domain-has-no-apex-ns",
+    "dns-authoritative-zone-soa-fields",
+]
+
+request = "query.hex"
+response = "reply.hex"
+
+[capture]
+observed = "2026-11-30"
+server = "dnsmasq 2.91-1+deb13u2, Debian 13.8, kernel 6.12.118+deb13-amd64, serving --interface=gw-n1 --bind-dynamic --no-hosts --no-resolv --log-queries --domain=n1.lab --auth-zone=n1.lab,10.0.0.0/24 --auth-server=ns.n1.lab,gw-n1 --host-record=printer.n1.lab,10.0.0.31 --txt-record=t1.n1.lab,hello --server=127.0.0.3"
+client = "BIND dig 9.20.30-1~deb13u1 in the client endpoint c1a, 10.0.0.11"
+link_type = "EN10MB"
+pcap = "n5-apex-auth.pcap"
+pcap_sha256 = "42f775f47b04dcf3a966932744fec0517ddff479f72af32bf8a996d0f461b6bb"
+frames = "1 and 2 of 10"
+write_up = "linux-bridge-lab.md, experiment 9 -> The apex NS: absent locally, present in a declared zone, and lame"
+request_bytes = 47
+response_bytes = 64
+
+# The configuration the capture was taken against. Teneral derives the
+# name its apex NS gives rather than taking it from a row, so there is
+# nothing here corresponding to `--auth-server`: the name is `ns.` in
+# front of the suffix, which is the name the capture's server was
+# given, arrived at without an option to get wrong.
+[network]
+name = "n1"
+interface = "gw-n1"
+server_address = "10.0.0.1"
+prefix_length = 24
+lease_seconds = 43200
+resolvers = ["127.0.0.3"]
+
+[[network.zones]]
+suffix = "n1.lab"
+ttl_seconds = 600
+
+# The two names the capture's server held, which this answer does not
+# depend on and which are part of the configuration because the
+# capture was taken against them.
+[[network.records]]
+name = "printer.n1.lab"
+address = "10.0.0.31"
+
+[[network.records]]
+name = "t1.n1.lab"
+txt = ["hello"]
+
+[comparison]
+status = "compared"
+fields = [
+    "id",
+    "opcode",
+    "rcode",
+    "qr",
+    "aa",
+    "rd",
+    "ra",
+    "flags",
+    "question",
+    "question-count",
+    "answer-count",
+    "authority-count",
+    "additional-count",
+    "answer-records",
+    "answer-ttls",
+    "additional-records",
+]
+agree = ["counts-match-sections", "answer-names-the-question"]
+diverges = ["message-length"]
+asserts = """
+**This case replaces a divergence with a comparison.** `docs/dns.md`
+recorded the missing apex NS as a measured difference, tolerable only
+because nothing in this tree delegates or transfers -- which stops
+being true when twelve zones move onto it. The record is now derived
+and this is the comparison: the apex answers NS with one record,
+authoritatively, at the zone's own lifetime, naming a host inside the
+zone.
+
+Every field of that is asserted against the captured bytes. The
+identifier echoed, the opcode, NOERROR, `qr`, `aa` and the echoed
+`rd`, all four counts, and the answer record itself -- owner name,
+class, type and data -- which is `n1.lab. IN NS ns.n1.lab.` in both
+replies, at TTL 600 in both. The additional section matches too, both
+replies carrying a bare EDNS OPT advertising 1232 octets and neither
+echoing the cookie `dig` sent.
+
+`ra` and the whole flags word are compared here, where the two
+sibling cases taken in experiment 7 declare them divergent, and the
+reason is the configuration rather than a change of policy. This
+capture's server was given an upstream and *still* clears `ra` on an
+answer out of a zone it declares itself authoritative for -- `dig`
+warned "recursion requested but not available" -- which is what
+teneral does for its own reason: it sets the bit only on an answer its
+forwarder produced. The two agree on this answer while disagreeing
+about why, so the comparison is honest and the defect the other cases
+record is unaffected. A case that declared the flags divergent here
+would be claiming a difference that is not in the bytes.
+
+The name teneral's NS record gives is derived and the capture's was
+configured: `--auth-server=ns.n1.lab,gw-n1` against `ns.` in front of
+the zone's suffix. They are the same name, which is the point --
+`dns-authoritative-apex-ns-follows-the-auth-server-name` measured that
+the record follows the server's name rather than the apex, and a
+daemon with exactly one server answering each zone can derive that
+name instead of asking for it.
+
+`message-length` is the encoding and is not a defect in either
+implementation: hickory compresses the NS record's rdata against the
+question's copy of the suffix where this capture wrote it out in full,
+so the two replies differ by the octets that saves. Compression is
+optional in RFC 1035 section 4.1.4 and a conforming receiver has to
+accept either form, so the length is declared divergent and the
+*name* is compared instead -- which `answer-records` does, following
+pointers on the way in.
+
+What this case cannot carry is the other half of the measurement, and
+it has a case of its own beside this one: the reference answers
+NXDOMAIN for the very host this record nominates, so the delegation it
+publishes is lame. Teneral answers an address for it, and
+`dns-apex-ns-host-is-nxdomain` records that as the divergence it is.
+"""

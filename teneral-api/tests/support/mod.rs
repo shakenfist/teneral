@@ -66,6 +66,18 @@ pub const RECORD: &str = "printer.lan";
 /// A resolver both networks forward to.
 pub const RESOLVER: &str = "192.168.1.1";
 
+/// The router both networks configure option 3 with, which is neither
+/// network's own interface: the configuration these rows exist for is
+/// the one where the gateway is not the server.
+pub const ROUTER: &str = "192.168.1.3";
+
+/// A name inside that zone which both networks send to a resolver
+/// instead of answering. The shape it is named for is the one real
+/// configuration that needs this: a certificate's challenge record,
+/// written into the public DNS inside a suffix the network otherwise
+/// answers for itself.
+pub const FORWARDED: &str = "_acme-challenge.lan";
+
 /// Distinguishes the directories of tests running at the same time in
 /// the same process.
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -582,6 +594,8 @@ pub fn every_scoped_request(network: &str) -> Vec<request::Kind> {
     .into_iter()
     .chain(every_name_read(network))
     .chain(every_name_write(network))
+    .chain(every_option_read(network))
+    .chain(every_option_write(network))
     .collect()
 }
 
@@ -616,6 +630,14 @@ pub fn every_name_read(network: &str) -> Vec<request::Kind> {
         }),
         request::Kind::GetUpstreamResolver(proto::GetUpstreamResolverRequest {
             network: network.to_owned(),
+            address: wire_address(RESOLVER),
+        }),
+        request::Kind::ListForwardNames(proto::ListForwardNamesRequest {
+            network: network.to_owned(),
+        }),
+        request::Kind::GetForwardName(proto::GetForwardNameRequest {
+            network: network.to_owned(),
+            name: FORWARDED.to_owned(),
             address: wire_address(RESOLVER),
         }),
     ]
@@ -672,6 +694,67 @@ pub fn every_name_write(network: &str) -> Vec<request::Kind> {
         request::Kind::DeleteUpstreamResolver(proto::DeleteUpstreamResolverRequest {
             network: network.to_owned(),
             address: wire_address(RESOLVER),
+            expected: Some(position.clone()),
+        }),
+        request::Kind::CreateForwardName(proto::CreateForwardNameRequest {
+            network: network.to_owned(),
+            name: FORWARDED.to_owned(),
+            address: wire_address(RESOLVER),
+        }),
+        request::Kind::DeleteForwardName(proto::DeleteForwardNameRequest {
+            network: network.to_owned(),
+            name: FORWARDED.to_owned(),
+            address: wire_address(RESOLVER),
+            expected: Some(position),
+        }),
+    ]
+}
+
+/// Every read of the values `network` answers a DHCP option with.
+///
+/// Its own list beside the name lists, and walked the same two ways,
+/// because a configured option is not a name: what it carries is an
+/// address, a search list or a route. The same code in two networks is
+/// two unrelated answers, which is what the scope check acts on.
+pub fn every_option_read(network: &str) -> Vec<request::Kind> {
+    vec![
+        request::Kind::ListDhcpOptions(proto::ListDhcpOptionsRequest {
+            network: network.to_owned(),
+        }),
+        request::Kind::GetDhcpOption(proto::GetDhcpOptionRequest {
+            network: network.to_owned(),
+            code: proto::DhcpOptionCode::Router as i32,
+        }),
+    ]
+}
+
+/// Every write to the values `network` answers a DHCP option with.
+///
+/// This is the one resource here with an update, because the value is
+/// the only part of it that is not its identity: a create carries no
+/// position and a change carries one, which is the whole of the
+/// difference between them.
+pub fn every_option_write(network: &str) -> Vec<request::Kind> {
+    let position = proto::Cursor {
+        epoch: "not-this-store".to_owned(),
+        sequence: 1,
+    };
+
+    vec![
+        request::Kind::CreateDhcpOption(proto::CreateDhcpOptionRequest {
+            network: network.to_owned(),
+            code: proto::DhcpOptionCode::Router as i32,
+            value: ROUTER.to_owned(),
+        }),
+        request::Kind::UpdateDhcpOption(proto::UpdateDhcpOptionRequest {
+            network: network.to_owned(),
+            code: proto::DhcpOptionCode::Router as i32,
+            value: ROUTER.to_owned(),
+            expected: Some(position.clone()),
+        }),
+        request::Kind::DeleteDhcpOption(proto::DeleteDhcpOptionRequest {
+            network: network.to_owned(),
+            code: proto::DhcpOptionCode::Router as i32,
             expected: Some(position),
         }),
     ]

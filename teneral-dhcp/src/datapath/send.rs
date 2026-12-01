@@ -280,12 +280,18 @@ mod tests {
         CLIENT_MAC, DISCOVER, Datagram, INFORM, LEASE_SECONDS, OFFERED_ADDRESS, PREFIX_LENGTH,
         REQUEST, SERVER_ADDRESS, option, options,
     };
-    use crate::wire::{Answer, LeaseSeconds, Request, ServerFacts};
+    use crate::wire::{Answer, LeaseSeconds, NetworkFacts, Request, ServerFacts};
 
     #[test]
     fn a_client_with_no_address_is_answered_below_the_ip_layer() {
         let request = parsed(&message(DISCOVER));
-        let answer = Answer::offer(&request, facts(), OFFERED_ADDRESS, lease(), None);
+        let answer = Answer::offer(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+        );
 
         assert_eq!(
             decide(&request, &answer),
@@ -302,7 +308,13 @@ mod tests {
         let mut datagram = message(DISCOVER);
         datagram.broadcast = true;
         let request = parsed(&datagram);
-        let answer = Answer::offer(&request, facts(), OFFERED_ADDRESS, lease(), None);
+        let answer = Answer::offer(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+        );
 
         assert_eq!(decide(&request, &answer), Delivery::Broadcast);
     }
@@ -310,7 +322,13 @@ mod tests {
     #[test]
     fn a_clear_broadcast_flag_is_not_permission_to_unicast_by_ip() {
         let request = parsed(&message(DISCOVER));
-        let answer = Answer::offer(&request, facts(), OFFERED_ADDRESS, lease(), None);
+        let answer = Answer::offer(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+        );
 
         assert!(
             !request.broadcast,
@@ -330,7 +348,14 @@ mod tests {
         let mut datagram = message(REQUEST);
         datagram.client_address = OFFERED_ADDRESS;
         let request = parsed(&datagram);
-        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease(), None, None);
+        let answer = Answer::acknowledge(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+            None,
+        );
 
         assert_eq!(
             decide(&request, &answer),
@@ -353,7 +378,14 @@ mod tests {
         datagram.client_address = OFFERED_ADDRESS;
         datagram.broadcast = true;
         let request = parsed(&datagram);
-        let answer = Answer::acknowledge(&request, facts(), OFFERED_ADDRESS, lease(), None, None);
+        let answer = Answer::acknowledge(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+            None,
+        );
 
         assert!(request.broadcast, "the client asked for a broadcast");
         assert_eq!(
@@ -370,7 +402,7 @@ mod tests {
         let mut datagram = message(INFORM);
         datagram.client_address = OFFERED_ADDRESS;
         let request = parsed(&datagram);
-        let answer = Answer::inform(&request, facts(), None);
+        let answer = Answer::inform(&request, facts(), NetworkFacts::none());
 
         assert_eq!(
             decide(&request, &answer),
@@ -403,7 +435,7 @@ mod tests {
         // address is still a reply, and broadcasting it is the only
         // thing left to do with it.
         let request = parsed(&message(INFORM));
-        let answer = Answer::inform(&request, facts(), None);
+        let answer = Answer::inform(&request, facts(), NetworkFacts::none());
 
         assert_eq!(decide(&request, &answer), Delivery::Broadcast);
     }
@@ -414,7 +446,13 @@ mod tests {
         datagram.hlen = 4;
         datagram.chaddr = vec![0x52, 0x54, 0x00, 0x11];
         let request = parsed(&datagram);
-        let answer = Answer::offer(&request, facts(), OFFERED_ADDRESS, lease(), None);
+        let answer = Answer::offer(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+        );
         let encoded = answer.encode();
         let reply = Reply::new(&arrival(), &request, &answer, &encoded);
 
@@ -432,7 +470,13 @@ mod tests {
         // cannot be built here: opening its packet socket needs a
         // privilege this test environment does not have.
         let request = parsed(&message(DISCOVER));
-        let answer = Answer::offer(&request, facts(), OFFERED_ADDRESS, lease(), None);
+        let answer = Answer::offer(
+            &request,
+            facts(),
+            OFFERED_ADDRESS,
+            lease(),
+            NetworkFacts::none(),
+        );
         let encoded = answer.encode();
         let elsewhere = Arrival {
             namespace: crate::datapath::UNNAMESPACED,

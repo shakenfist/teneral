@@ -1,0 +1,71 @@
+# A DHCPOFFER as dnsmasq 2.91 sent it: one Ethernet frame, 364
+# bytes, exactly as captured.
+#
+# Observed on 2026-11-30 at Unix time 1796014568.332494, on the bridge br-n1 of
+# the Linux-bridge lab -- dnsmasq 2.91-1+deb13u2 on Debian 13.8, kernel
+# 6.12.118+deb13-amd64, serving the configuration case.toml records.
+# This answers request.hex, and case.toml carries the capture's full
+# provenance and the docs/provenance.md rows the pair supports.
+#
+# These are bytes observed coming out of a running program. Nothing here
+# is derived from dnsmasq's source code, and nothing may be: dnsmasq is
+# GPL-2/3 and teneral is Apache-2.0, so an observation is the only
+# lawful source for a behaviour no RFC specifies.
+#
+# Hex text rather than a binary blob, for two reasons: a reviewer can
+# read the diff when a fixture changes, and the bytes can carry the
+# field annotations below. The harness strips comments and whitespace
+# and compares what decodes. The annotations are a reading aid; the
+# bytes are what the rig asserts on.
+
+# Ethernet: dst ff:ff:ff:ff:ff:ff, src fa:16:3e:00:01:01, type 0x0800 (IPv4)
+ff ff ff ff ff ff fa 16 3e 00 01 01 08 00
+
+# IPv4: 10.0.0.1 -> 255.255.255.255, protocol 17, total length 350
+45 c0 01 5e dd 21 00 00 40 11 91 ad 0a 00 00 01
+ff ff ff ff
+
+# UDP: 67 -> 68, length 330, checksum 0x0b5c
+00 43 00 44 01 4a 0b 5c
+
+# BOOTP: op=2 htype=1 hlen=6 hops=0
+02 01 06 00
+# xid=0x5a5a0001, secs=0, flags=0x8000 (broadcast flag set)
+5a 5a 00 01 00 00 80 00
+# ciaddr=0.0.0.0 yiaddr=10.0.0.128 siaddr=10.0.0.1 giaddr=0.0.0.0
+00 00 00 00 0a 00 00 80 0a 00 00 01 00 00 00 00
+# chaddr=fa:16:3e:00:01:0a, padded to 16 bytes
+fa 16 3e 00 01 0a 00 00 00 00 00 00 00 00 00 00
+# sname, 64 bytes, unused
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+# file, 128 bytes, unused
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+# magic cookie 99.130.83.99
+63 82 53 63
+
+# Options, one per line, in the order they were sent.
+35 01 02                                        # option 53 dhcp-message-type: OFFER (2)
+36 04 0a 00 00 01                               # option 54 server-identifier: 10.0.0.1
+33 04 00 00 a8 c0                               # option 51 ip-address-lease-time: 43200 seconds
+3a 04 00 00 54 60                               # option 58 renewal-time-t1: 21600 seconds
+3b 04 00 00 93 a8                               # option 59 rebinding-time-t2: 37800 seconds
+01 04 ff ff ff 00                               # option 1 subnet-mask: 255.255.255.0
+1c 04 0a 00 00 ff                               # option 28 broadcast-address: 10.0.0.255
+03 04 0a 00 00 01                               # option 3 router: 10.0.0.1
+06 04 0a 00 00 01                               # option 6 domain-name-server: 10.0.0.1
+0f 06 6e 31 2e 6c 61 62                         # option 15 domain-name: 'n1.lab'
+# option 119 domain-search: 'home.stillhq.com', then a pointer at
+# offset 5 of this value, which is where that name's second label
+# began -- so the second name is 'stillhq.com' in two octets.
+77 14 04 68 6f 6d 65 07 73 74 69 6c 6c 68 71 03 63 6f 6d 00 c0 05
+ff                                              # option 255 end

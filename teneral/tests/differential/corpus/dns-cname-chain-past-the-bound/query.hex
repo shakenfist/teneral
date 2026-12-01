@@ -1,0 +1,15 @@
+# Header: id 34311, flags 0x0120 (rd, ad), one question, one additional.
+86 07 01 20 00 01 00 00 00 00 00 01
+
+# Question: c00.n1.lab. IN A -- the head of a thirteen-hop alias chain
+# ending at an address record.
+03 63 30 30                                # "c00"
+02 6e 31                                   # "n1"
+03 6c 61 62                                # "lab"
+00                                         # root
+00 01                                      # type A
+00 01                                      # class IN
+
+# The EDNS OPT the client sent, with a cookie.
+00 00 29 04 d0 00 00 00 00 00 0c
+00 0a 00 08 8c 51 a5 a0 74 bd 14 b0

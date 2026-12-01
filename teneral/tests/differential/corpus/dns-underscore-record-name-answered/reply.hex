@@ -1,0 +1,22 @@
+# What dnsmasq 2.91 answered: the record, under the name as configured
+# and unrewritten.
+#
+# Header: id 29596, flags 0x8580 -- qr, aa, rd, ra, rcode 0. The counts
+# are one question, one answer, no authority, one additional.
+73 9c 85 80 00 01 00 01 00 00 00 01
+
+# The question, restated with the underscore label intact.
+0f 5f 61 63 6d 65 2d 63 68 61 6c 6c 65 6e 67 65 02 6e 31 03 6c 61 62 00
+00 10 00 01
+
+# The text record, its owner name a pointer back to the question's
+# copy of it.
+c0 0c                                      # _acme-challenge.n1.lab
+00 10                                      # type TXT
+00 01                                      # class IN
+00 00 00 00                                # TTL 0
+00 0c                                      # twelve octets of rdata
+0b 74 6f 6b 65 6e 2d 76 61 6c 75 65        # "token-value"
+
+# The EDNS OPT, with no options of its own.
+00 00 29 04 d0 00 00 00 00 00 00

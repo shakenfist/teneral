@@ -21,12 +21,15 @@ use crate::cursor::Cursor;
 use crate::error::Error;
 use crate::history::{Event, EventKind, History, Retention};
 use crate::identity::Epoch;
-use crate::model::{Binding, Lease, NameAnswer, NameOrigin, RecordData, RecordType, StaticRecord};
+use crate::model::{
+    Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionValue, Lease, NameAnswer,
+    NameOrigin, RecordData, RecordType, StaticRecord,
+};
 use crate::selector::{ClientIdentity, Selector, SelectorKind};
 use crate::store::BindingStore;
 use crate::test_support::{
-    ALPHA, ALPHA_NAMESPACE, BETA, BETA_NAMESPACE, FIXTURE_NOW, IFNAME, OPERATOR, POOL, POOL_FIRST,
-    POOL_LAST, SHARED_NAME, TwoNetworks, ZONE_SUFFIX, ZONE_TTL,
+    ALPHA, ALPHA_NAMESPACE, BETA, BETA_NAMESPACE, FIXTURE_NOW, FORWARDED_NAME, IFNAME, OPERATOR,
+    POOL, POOL_FIRST, POOL_LAST, SHARED_NAME, TwoNetworks, ZONE_SUFFIX, ZONE_TTL,
 };
 use crate::tokens::{Caller, Capability, MintedToken, TokenId, TokenScope, TokenStore};
 
@@ -3285,6 +3288,27 @@ async fn a_snapshots_events_say_what_the_live_events_said() {
         .create_upstream_resolver(&OPERATOR, ALPHA, Ipv4Addr::new(192, 168, 1, 1))
         .await
         .unwrap();
+    fixture
+        .store
+        .set_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            "192.168.1.8",
+            None,
+        )
+        .await
+        .unwrap();
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            FORWARDED_NAME,
+            Ipv4Addr::new(192, 168, 1, 1),
+        )
+        .await
+        .unwrap();
 
     let view = fixture.store.read().await.unwrap();
     let snapshot = view.snapshot(ALPHA).await.unwrap();
@@ -5535,7 +5559,7 @@ async fn one_name_holds_several_records_and_only_an_identical_one_is_refused() {
         assert_eq!(
             found
                 .iter()
-                .map(|record| record.data)
+                .map(|record| record.data.clone())
                 .collect::<Vec<RecordData>>(),
             vec![RecordData::A(ALPHA_ADDRESS), RecordData::A(BETA_ADDRESS)]
         );
@@ -5684,6 +5708,13 @@ async fn a_query_for_a_name_the_store_could_not_hold_is_answered_with_nothing() 
     // query name is chosen by whoever sent the packet, so a name no
     // zone could hold is nothing held rather than an error path an
     // unauthenticated byte can reach.
+    //
+    // `under_score.lan` is in the list for *both* reasons at once now,
+    // and that is deliberate: since the record types arrived it is a
+    // name a record could legitimately be held at, so what it asserts
+    // here is that nothing holds it -- while the same string asked for
+    // as a *zone* is still a name no zone could have, the suffix
+    // taking the host name's rule. One string, two rules, one answer.
     let view = fixture.store.read().await.unwrap();
     for network in [ALPHA, BETA] {
         for hostile in ["", "a..b", "under_score.lan", &"a".repeat(64)] {
@@ -6021,6 +6052,349 @@ async fn a_resolver_a_network_already_forwards_to_is_refused_and_a_stale_removal
 }
 
 #[tokio::test]
+async fn two_networks_forward_their_own_names_and_none_means_the_zone_answers() {
+    let fixture = TwoNetworks::new("forward-names-two-networks").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // No rows is the configuration in which every name inside the
+    // zone is answered out of the zone, and the absence of these rows
+    // is the whole of that rather than a flag beside it.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.forward_names(network).await.unwrap().is_empty());
+    }
+    drop(view);
+
+    // The same name in both networks, sent to a different resolver by
+    // each. This is the two-network shape the whole suite is built
+    // around applied to the one configuration that lets a name leave
+    // the box: a row read out of the wrong network would send a
+    // household's challenge name to somebody else's resolver.
+    let resolvers = [
+        (ALPHA, Ipv4Addr::new(192, 168, 1, 1)),
+        (BETA, Ipv4Addr::new(192, 168, 2, 1)),
+    ];
+    for (network, address) in resolvers {
+        fixture
+            .store
+            .create_forward_name(&OPERATOR, network, FORWARDED_NAME, address)
+            .await
+            .unwrap();
+    }
+
+    // And one name only alpha forwards, so that the length of each
+    // list is an assertion too: beta holding two rows would be beta
+    // holding alpha's.
+    let only_alpha = format!("deep.{FORWARDED_NAME}");
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &only_alpha, Ipv4Addr::new(192, 168, 1, 2))
+        .await
+        .unwrap();
+
+    let view = fixture.store.read().await.unwrap();
+    for (network, address) in resolvers {
+        let found = view.forward_names(network).await.unwrap();
+        let expected = if network == ALPHA { 2 } else { 1 };
+
+        assert_eq!(found.len(), expected, "the forwarded names of {network}");
+        let at_the_shared_name = found
+            .iter()
+            .find(|row| row.name == FORWARDED_NAME)
+            .unwrap_or_else(|| panic!("{FORWARDED_NAME} is not forwarded in {network}"));
+        assert_eq!(at_the_shared_name.network, network);
+        assert_eq!(at_the_shared_name.address, address);
+        assert_eq!(at_the_shared_name.written_by, OPERATOR.as_recorded());
+    }
+
+    assert_eq!(
+        view.forward_names(BETA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect::<Vec<String>>(),
+        vec![FORWARDED_NAME.to_owned()],
+        "beta can see a name only alpha forwards"
+    );
+}
+
+#[tokio::test]
+async fn one_name_sent_to_two_resolvers_is_two_rows_and_the_same_pair_twice_is_refused() {
+    let fixture = TwoNetworks::new("forward-names-conflict").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let first = Ipv4Addr::new(1, 1, 1, 1);
+    let second = Ipv4Addr::new(8, 8, 8, 8);
+
+    // Two resolvers for one name is the ordinary case -- the address
+    // is in the key, so this is one exception with two places to ask
+    // -- and the same pair again is not.
+    for address in [first, second] {
+        fixture
+            .store
+            .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, address)
+            .await
+            .unwrap();
+    }
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, id, .. }
+                 if *kind == "forwarded name" && id == "_acme-challenge.lan/1.1.1.1"),
+        "{refusal:?}"
+    );
+
+    let view = fixture.store.read().await.unwrap();
+    let held = view.forward_names(ALPHA).await.unwrap();
+    assert_eq!(
+        held.iter()
+            .map(|row| row.address)
+            .collect::<Vec<Ipv4Addr>>(),
+        vec![first, second]
+    );
+    drop(view);
+
+    // A removal from a position the row is no longer at is refused,
+    // although nothing about one of these can be changed: what moves
+    // the position a caller holds is another write, and a caller
+    // acting on a stale read is told rather than silently removing
+    // the exception a second operator had just put back.
+    fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first, &held[0].cursor)
+        .await
+        .unwrap();
+
+    let refusal = fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, first, &held[0].cursor)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::NotFound { kind, .. } if *kind == "forwarded name"),
+        "{refusal:?}"
+    );
+
+    // And the other resolver for that name is untouched, which is
+    // what makes the address part of the identity rather than a
+    // column: removing one place to ask is not removing the
+    // exception.
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.forward_names(ALPHA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.address)
+            .collect::<Vec<Ipv4Addr>>(),
+        vec![second]
+    );
+}
+
+#[tokio::test]
+async fn a_forwarded_name_outside_every_zone_is_refused_and_so_is_one_at_a_zones_apex() {
+    let fixture = TwoNetworks::new("forward-names-refusals").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    // A name no zone of this network contains. Refused because this
+    // table says which names are excepted from a zone's authority,
+    // and a name the network was never authoritative for has no
+    // authority to be excepted from -- which resolver *it* goes to is
+    // the upstream resolver list's question.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "challenge.example.org", resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, detail }
+                 if *what == "forwarded name" && detail.contains("falls inside none")),
+        "{refusal:?}"
+    );
+
+    // And the zone's own apex, which would cover the zone entire and
+    // leave every record in it unanswered with nothing saying so. The
+    // refusal names the zone, because the remedy is to stop
+    // publishing it rather than to spell the row differently.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, ZONE_SUFFIX, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, detail }
+                 if *what == "forwarded name" && detail.contains("is the whole of")),
+        "{refusal:?}"
+    );
+
+    // Neither wrote anything, in either network.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.forward_names(network).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_zone_at_a_name_its_network_forwards_is_refused() {
+    let fixture = TwoNetworks::new("forward-names-zone-mirror").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+    let forwarded = format!("x.{ZONE_SUFFIX}");
+
+    // Accepted, being inside the zone and deeper than its suffix,
+    // which is what an exception carved out of a zone's authority is.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name inside the zone");
+
+    // And now that same name as a zone of its own, which is the
+    // refusal above reached by writing the two rows in the other
+    // order. A catalog registers a forwarder after a zone handler and
+    // keys both by the name, so this zone would be answered by the
+    // resolver and every record configured inside it would stop being
+    // answered at all.
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &forwarded, ZONE_TTL)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, id, held_by }
+                 if *kind == "zone"
+                     && id == &forwarded
+                     && held_by.contains("forwards the name")),
+        "{refusal:?}"
+    );
+
+    {
+        let view = fixture.store.read().await.unwrap();
+        assert_eq!(
+            view.zones(ALPHA).await.unwrap().len(),
+            1,
+            "the suffix published already, and nothing else"
+        );
+    }
+
+    // The refusal is one network's. The other forwards nothing at
+    // that name, so the same suffix is an ordinary zone there -- which
+    // is the axis every name in this store travels on.
+    fixture
+        .store
+        .create_zone(&OPERATOR, BETA, &forwarded, ZONE_TTL)
+        .await
+        .expect("a zone in the network that forwards nothing at that name");
+
+    // And the removal of the zone the row sits inside is refused too,
+    // naming the row. Letting it go would leave a forwarded name
+    // excepted from no zone's authority, which is the row the write
+    // path refuses outright -- reached by removing rather than by
+    // writing.
+    let held = {
+        let view = fixture.store.read().await.unwrap();
+        view.zone(ALPHA, ZONE_SUFFIX).await.unwrap().unwrap()
+    };
+    let refusal = fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, ZONE_SUFFIX);
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("removing the zone of a forwarded name: {other:?}"),
+    }
+
+    // Removing the row is what lets the zone go.
+    let row = {
+        let view = fixture.store.read().await.unwrap();
+        view.forward_name(ALPHA, &forwarded, resolver)
+            .await
+            .unwrap()
+            .expect("the row that was written")
+    };
+    fixture
+        .store
+        .delete_forward_name(&OPERATOR, ALPHA, &forwarded, resolver, &row.cursor)
+        .await
+        .expect("the forwarded name goes");
+    fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .expect("and then the zone does");
+}
+
+#[tokio::test]
+async fn a_forwarded_name_takes_a_records_grammar_and_not_a_host_names() {
+    let fixture = TwoNetworks::new("forward-names-grammar").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    // The underscore is the whole point of the grammar this name
+    // takes: the configuration this table exists for is spelled with
+    // one, and a host name's rule would refuse the only shape anybody
+    // has asked for. The spelling is canonicalised on the way in, so
+    // a name typed with a trailing dot and in capitals is the same row
+    // as one typed plainly.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "_ACME-Challenge.LAN.", resolver)
+        .await
+        .unwrap();
+
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.forward_names(ALPHA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect::<Vec<String>>(),
+        vec![FORWARDED_NAME.to_owned()]
+    );
+    drop(view);
+
+    // A second write of the same name spelled differently is the
+    // conflict rather than a second row, which is what canonicalising
+    // on the way in buys.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, FORWARDED_NAME, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { kind, .. } if *kind == "forwarded name"),
+        "{refusal:?}"
+    );
+
+    // And a name the wire format cannot carry is refused here rather
+    // than in whatever tried to route by it.
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, "what ever.lan", resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Invalid { what, .. } if *what == "forwarded name"),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_network_that_publishes_names_refuses_to_be_deleted_and_names_what_is_in_the_way() {
     let fixture = TwoNetworks::new("zones-restrict").await;
     publish(&fixture, ZONE_TTL).await;
@@ -6031,12 +6405,24 @@ async fn a_network_that_publishes_names_refuses_to_be_deleted_and_names_what_is_
         .create_upstream_resolver(&OPERATOR, ALPHA, Ipv4Addr::new(192, 168, 1, 1))
         .await
         .unwrap();
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            FORWARDED_NAME,
+            Ipv4Addr::new(192, 168, 1, 1),
+        )
+        .await
+        .unwrap();
 
     // Every child table in this schema refuses the delete rather than
-    // being quietly discarded with its parent, and the three added
+    // being quietly discarded with its parent, and the four added
     // here are no exception: a zone dropped with its network would
     // take a whole name space with it and the first symptom would be
-    // a client resolving nothing.
+    // a client resolving nothing, while a forwarded name dropped with
+    // it would be a certificate renewal that stopped seeing its own
+    // challenge record.
     let view = fixture.store.read().await.unwrap();
     let mut networks = Vec::new();
     for network in [ALPHA, BETA] {
@@ -6107,6 +6493,860 @@ async fn the_table_takes_every_record_type_the_code_knows() {
         }
         other => panic!("the database accepted a type nothing answers: {other:?}"),
     }
+}
+
+/// The alias both networks hold, at different targets.
+const ALIAS_NAME: &str = "www.lan";
+/// What the first network's alias stands for.
+const ALPHA_TARGET: &str = "printer.lan";
+/// What the second network's stands for, which is a name only the
+/// second network holds.
+const BETA_TARGET: &str = "scanner.lan";
+
+#[tokio::test]
+async fn an_alias_round_trips_and_the_same_alias_in_two_networks_is_two_records() {
+    let fixture = TwoNetworks::new("records-cname").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let alpha = write_record(
+        &fixture,
+        ALPHA,
+        ALIAS_NAME,
+        RecordData::Cname(ALPHA_TARGET.to_owned()),
+    )
+    .await;
+    let beta = write_record(
+        &fixture,
+        BETA,
+        ALIAS_NAME,
+        RecordData::Cname(BETA_TARGET.to_owned()),
+    )
+    .await;
+
+    assert_eq!(alpha.data, RecordData::Cname(ALPHA_TARGET.to_owned()));
+    assert_eq!(beta.data, RecordData::Cname(BETA_TARGET.to_owned()));
+    assert_eq!(alpha.data.record_type(), RecordType::Cname);
+
+    // One name in two networks pointing at two targets, each read back
+    // from its own: the isolation property on a record type whose data
+    // is itself a name, which is the first type where a leak would
+    // publish another network's name rather than its address.
+    let view = fixture.store.read().await.unwrap();
+    for (network, target) in [(ALPHA, ALPHA_TARGET), (BETA, BETA_TARGET)] {
+        let found = view
+            .static_records_named(network, ALIAS_NAME)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "one alias in {network}");
+        assert_eq!(found[0].data, RecordData::Cname(target.to_owned()));
+        assert_eq!(found[0].network, network);
+    }
+
+    // And neither holds the other's.
+    assert!(
+        view.static_record(
+            ALPHA,
+            ALIAS_NAME,
+            &RecordData::Cname(BETA_TARGET.to_owned())
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "the first network held the second's alias"
+    );
+}
+
+#[tokio::test]
+async fn an_alias_is_canonicalised_and_may_hold_an_underscore() {
+    let fixture = TwoNetworks::new("records-cname-canonical").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // The target goes through the record name's grammar: lowered, with
+    // the root's trailing dot removed, so one alias cannot become two
+    // rows. Written three ways, removed between each, because the
+    // second spelling would otherwise be refused as the conflict it is
+    // -- which is the same statement read from the other side.
+    for written in ["PRINTER.LAN.", "printer.lan.", "Printer.Lan"] {
+        fixture
+            .store
+            .create_static_record(
+                &OPERATOR,
+                ALPHA,
+                ALIAS_NAME,
+                &RecordData::Cname(written.to_owned()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{written:?} was refused: {error}"));
+
+        let view = fixture.store.read().await.unwrap();
+        let found = view.static_records_named(ALPHA, ALIAS_NAME).await.unwrap();
+        assert_eq!(found.len(), 1, "{written:?} made a second row");
+        assert_eq!(found[0].data, RecordData::Cname(ALPHA_TARGET.to_owned()));
+        let held = found[0].clone();
+        drop(view);
+
+        fixture
+            .store
+            .delete_static_record(&OPERATOR, ALPHA, ALIAS_NAME, &held.data, &held.cursor)
+            .await
+            .unwrap();
+    }
+
+    // An underscore in the owner name and in the target, which RFC
+    // 2181 section 11 allows and the reference implementation was
+    // measured accepting.
+    write_record(
+        &fixture,
+        ALPHA,
+        "_acme-challenge.lan",
+        RecordData::Cname("_acme-challenge.elsewhere.lan".to_owned()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_record_holds_one_string_and_two_and_refuses_an_overlong_one() {
+    let fixture = TwoNetworks::new("records-txt").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // One string and two, which is the distinction RFC 1035 section
+    // 3.3.14 makes and the one the reference implementation was
+    // measured carrying inside a single record rather than as two
+    // records (`dns-txt-rdata-is-character-strings`).
+    let one = write_record(
+        &fixture,
+        ALPHA,
+        SHARED_NAME,
+        RecordData::Txt(vec!["hello".to_owned()]),
+    )
+    .await;
+    let two = write_record(
+        &fixture,
+        ALPHA,
+        SHARED_NAME,
+        RecordData::Txt(vec!["one".to_owned(), "two".to_owned()]),
+    )
+    .await;
+
+    assert_eq!(one.data.rdata(), "\"hello\"");
+    assert_eq!(two.data.rdata(), "\"one\" \"two\"");
+
+    // Two rows and not one: the data is a component of the key, so a
+    // name holding two text records holds two records.
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.static_records_named(ALPHA, SHARED_NAME)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(view);
+
+    // A string over the bound a length octet can describe is refused,
+    // and the refusal names the bound so that an operator knows to
+    // write the value as several strings.
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            ALPHA,
+            SHARED_NAME,
+            &RecordData::Txt(vec!["x".repeat(256)]),
+        )
+        .await
+        .unwrap_err();
+
+    match refusal {
+        Error::Invalid { detail, .. } => {
+            assert!(detail.contains("255"), "{detail}");
+            assert!(detail.contains("256 octets"), "{detail}");
+        }
+        other => panic!("the store took a 256-octet character-string: {other:?}"),
+    }
+
+    // A record with no string at all is refused, and one empty string
+    // is not the same thing: that is a record with one octet of data.
+    assert!(
+        fixture
+            .store
+            .create_static_record(&OPERATOR, ALPHA, SHARED_NAME, &RecordData::Txt(Vec::new()))
+            .await
+            .is_err()
+    );
+    write_record(
+        &fixture,
+        ALPHA,
+        SHARED_NAME,
+        RecordData::Txt(vec![String::new()]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_text_records_strings_have_one_spelling_however_they_are_written() {
+    let fixture = TwoNetworks::new("records-txt-canonical").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // The column is a key component, so two spellings of one list of
+    // strings would be two rows for one configured record. Every
+    // spelling below parses to the same record and renders to the one
+    // form the column holds.
+    let first = RecordData::parse(RecordType::Txt, "hello").unwrap();
+    for spelling in ["hello", "\"hello\"", "  hello  ", "\"hello\"  "] {
+        let parsed = RecordData::parse(RecordType::Txt, spelling)
+            .unwrap_or_else(|error| panic!("{spelling:?} was refused: {error}"));
+        assert_eq!(parsed, first, "{spelling:?}");
+        assert_eq!(parsed.rdata(), "\"hello\"");
+    }
+
+    // Two strings, where the separator is what distinguishes one
+    // record holding two from one holding a space.
+    assert_eq!(
+        RecordData::parse(RecordType::Txt, "\"one\" \"two\"").unwrap(),
+        RecordData::Txt(vec!["one".to_owned(), "two".to_owned()])
+    );
+    assert_eq!(
+        RecordData::parse(RecordType::Txt, "\"one two\"").unwrap(),
+        RecordData::Txt(vec!["one two".to_owned()])
+    );
+
+    // A quote and a backslash inside a string survive the round trip
+    // through the two escapes the rendering uses.
+    let awkward = RecordData::Txt(vec!["a\"b\\c".to_owned()]);
+    assert_eq!(awkward.rdata(), "\"a\\\"b\\\\c\"");
+    assert_eq!(
+        RecordData::parse(RecordType::Txt, &awkward.rdata()).unwrap(),
+        awkward
+    );
+
+    // A control character is refused rather than escaped, so a record
+    // cannot carry a newline into a log line; and the two shapes that
+    // have no one reading are refused rather than guessed at.
+    for refused in ["a\nb", "\"a\tb\"", "\"unclosed", "a\\b", "\"\\n\""] {
+        assert!(
+            RecordData::parse(RecordType::Txt, refused).is_err(),
+            "{refused:?} was accepted"
+        );
+    }
+
+    write_record(&fixture, ALPHA, SHARED_NAME, awkward.clone()).await;
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.static_records_named(ALPHA, SHARED_NAME).await.unwrap()[0].data,
+        awkward,
+        "the record did not survive the column"
+    );
+}
+
+#[tokio::test]
+async fn an_alias_and_another_type_at_one_name_are_refused_in_both_directions() {
+    let fixture = TwoNetworks::new("records-cname-collision").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // RFC 1034 section 3.6.2 allows no other data at a name an alias
+    // is held at, and the store's key would hold both perfectly
+    // happily -- so the rule is the write path's, in both directions,
+    // because an operator writes the two records in whichever order
+    // they happen to.
+    write_record(&fixture, ALPHA, SHARED_NAME, RecordData::A(ALPHA_ADDRESS)).await;
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            ALPHA,
+            SHARED_NAME,
+            &RecordData::Cname(ALPHA_TARGET.to_owned()),
+        )
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { held_by, .. } => {
+            assert!(held_by.contains("3.6.2"), "{held_by}");
+            assert!(held_by.contains("of type a"), "{held_by}");
+        }
+        other => panic!("an alias joined an address record: {other:?}"),
+    }
+
+    // The same name in the other network takes the alias, which is
+    // what makes this a rule about one network's node rather than
+    // about a name.
+    write_record(
+        &fixture,
+        BETA,
+        SHARED_NAME,
+        RecordData::Cname(ALPHA_TARGET.to_owned()),
+    )
+    .await;
+
+    // And the other direction: a record of another type at a name that
+    // already holds an alias, plus a second alias, which is other data
+    // as far as the first alias is concerned.
+    for refused in [
+        RecordData::A(BETA_ADDRESS),
+        RecordData::Txt(vec!["hello".to_owned()]),
+        RecordData::Cname(BETA_TARGET.to_owned()),
+    ] {
+        let refusal = fixture
+            .store
+            .create_static_record(&OPERATOR, BETA, SHARED_NAME, &refused)
+            .await
+            .unwrap_err();
+
+        match &refusal {
+            Error::Conflict { held_by, .. } => {
+                assert!(held_by.contains("3.6.2"), "{held_by}");
+                assert!(held_by.contains("of type cname"), "{held_by}");
+            }
+            other => panic!("{refused:?} joined an alias: {other:?}"),
+        }
+    }
+
+    // A text record and an address record at one name are not a
+    // collision: the rule is about an alias and nothing else.
+    write_record(
+        &fixture,
+        ALPHA,
+        SHARED_NAME,
+        RecordData::Txt(vec!["hello".to_owned()]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_alias_at_a_zones_apex_is_refused_and_another_type_there_is_not() {
+    let fixture = TwoNetworks::new("records-cname-apex").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // The apex answers two records nobody wrote -- the zone's SOA and
+    // its NS -- and neither is a row in this table, so the read the
+    // collision check makes cannot see them. The suffix is what it
+    // compares against instead, which is why this one is decidable on
+    // the write path where the projection case is not.
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            ALPHA,
+            ZONE_SUFFIX,
+            &RecordData::Cname(format!("elsewhere.{ZONE_SUFFIX}")),
+        )
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, held_by, .. } => {
+            assert_eq!(*kind, "static record");
+            assert!(held_by.contains("is the apex of"), "{held_by}");
+            assert!(held_by.contains("3.6.2"), "{held_by}");
+        }
+        other => panic!("an alias at the apex: {other:?}"),
+    }
+
+    // And the rule is the alias's and not the apex's. An address
+    // record and a text record at a zone's own name are ordinary
+    // records, the apex being a name like any other for the types an
+    // operator can write.
+    write_record(&fixture, ALPHA, ZONE_SUFFIX, RecordData::A(ALPHA_ADDRESS)).await;
+    write_record(
+        &fixture,
+        ALPHA,
+        ZONE_SUFFIX,
+        RecordData::Txt(vec!["v=spf1 -all".to_owned()]),
+    )
+    .await;
+
+    // And the same collision reached by writing the two rows in the
+    // other order: an alias deeper in the zone, which is an ordinary
+    // record, and then a zone of its own at that name, which would
+    // make it an apex. Refused naming the alias, the remedy being to
+    // remove it.
+    let deeper = format!("x.{ZONE_SUFFIX}");
+    write_record(
+        &fixture,
+        ALPHA,
+        &deeper,
+        RecordData::Cname(format!("elsewhere.{ZONE_SUFFIX}")),
+    )
+    .await;
+
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &deeper, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, &deeper);
+            assert!(held_by.contains("holds an alias at"), "{held_by}");
+            assert!(held_by.contains("3.6.2"), "{held_by}");
+        }
+        other => panic!("a zone at a name an alias stands at: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_name_and_a_record_at_or_beneath_it_refuse_each_other() {
+    let fixture = TwoNetworks::new("forward-names-record-mirror").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+    let forwarded = format!("printer.{ZONE_SUFFIX}");
+    let beneath = format!("a.{forwarded}");
+
+    // The record first. A forwarder is keyed by its own name and a
+    // read walks labels from the most specific, so a forwarder here is
+    // reached before the zone this record is answered from and the
+    // record stops being answered with nothing saying so.
+    write_record(&fixture, ALPHA, &forwarded, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "forwarded name");
+            assert_eq!(id, &forwarded);
+            assert!(held_by.contains("holds the record"), "{held_by}");
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("forwarding a name a record stands at: {other:?}"),
+    }
+
+    // And the subtree, which is the half an equality would miss: a
+    // forwarder takes everything under its name, so a record one label
+    // deeper is as unanswerable behind it as one at the name itself.
+    write_record(&fixture, ALPHA, &beneath, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains("at or beneath")),
+        "{refusal:?}"
+    );
+
+    // The other write order, in the other network, which is both the
+    // mirror and the isolation: BETA holds no record at that name, so
+    // the row it refused ALPHA is an ordinary exception here.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name in the network holding no record there");
+
+    for name in [&forwarded, &beneath] {
+        let refusal = fixture
+            .store
+            .create_static_record(&OPERATOR, BETA, name, &RecordData::A(ALPHA_ADDRESS))
+            .await
+            .unwrap_err();
+        match &refusal {
+            Error::Conflict { kind, held_by, .. } => {
+                assert_eq!(*kind, "static record");
+                assert!(held_by.contains("forwards the name"), "{held_by}");
+                assert!(held_by.contains(&forwarded), "{held_by}");
+            }
+            other => panic!("a record at or beneath a forwarded name: {other:?}"),
+        }
+    }
+
+    // A record *above* the forwarded name is not this question. That
+    // name is still answered out of its zone, the forwarder taking
+    // only what is beneath it, so refusing here would be refusing on
+    // a name nothing had happened to.
+    write_record(&fixture, BETA, ZONE_SUFFIX, RecordData::A(ALPHA_ADDRESS)).await;
+}
+
+#[tokio::test]
+async fn a_name_an_underscore_only_makes_look_alike_is_not_beneath_a_forwarded_name() {
+    let fixture = TwoNetworks::new("forward-names-underscore-escape").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // `_acme-challenge` is the shape the forward-name table exists
+    // for, and the underscore in it is one of `LIKE`'s two wildcards.
+    // The comparisons that ask whether a name is beneath a forwarded
+    // name put that name on the pattern side, so an unescaped `_`
+    // there matches any character and these two rows -- which share
+    // no name at all -- would refuse each other.
+    let resolver = Ipv4Addr::new(9, 9, 9, 9);
+    let challenge = format!("_acme-challenge.{ZONE_SUFFIX}");
+    let lookalike = format!("x.Qacme-challenge.{ZONE_SUFFIX}");
+
+    // The record first, then the forwarded name: the escape is on the
+    // parameter here.
+    write_record(&fixture, ALPHA, &lookalike, RecordData::A(ALPHA_ADDRESS)).await;
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &challenge, resolver)
+        .await
+        .expect("a forwarded name no record is beneath");
+
+    // And the other order in the other network, where the escape is on
+    // the column instead.
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &challenge, resolver)
+        .await
+        .expect("the same row in the other network");
+    write_record(&fixture, BETA, &lookalike, RecordData::A(ALPHA_ADDRESS)).await;
+
+    // The literal underscore is still matched, which is what says the
+    // escape narrowed the comparison rather than defeating it.
+    let refusal = fixture
+        .store
+        .create_static_record(
+            &OPERATOR,
+            BETA,
+            &format!("x.{challenge}"),
+            &RecordData::A(ALPHA_ADDRESS),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains(&challenge)),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_zone_beneath_a_forwarded_name_is_refused_in_either_order() {
+    let fixture = TwoNetworks::new("forward-names-zone-subtree").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // A zone deeper than a forwarded name takes that subtree back from
+    // the forwarder, because the deeper entry is what a read reaches
+    // first -- leaving the row naming a resolver no query for those
+    // names goes to, which is the renewal an exception exists for
+    // quietly failing. The pair cannot be the `_acme-challenge` shape
+    // this table was built for: a zone's suffix takes the host
+    // grammar, which has no underscore, so these are two ordinary
+    // labels.
+    let resolver = Ipv4Addr::new(9, 9, 9, 9);
+    let forwarded = format!("x.{ZONE_SUFFIX}");
+    let deeper = format!("y.{forwarded}");
+
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &forwarded, resolver)
+        .await
+        .expect("a forwarded name inside the zone");
+
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &deeper, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "zone");
+            assert_eq!(id, &deeper);
+            assert!(held_by.contains("forwards the name"), "{held_by}");
+            assert!(held_by.contains("which covers"), "{held_by}");
+            assert!(held_by.contains(&forwarded), "{held_by}");
+        }
+        other => panic!("a zone beneath a forwarded name: {other:?}"),
+    }
+
+    // And the other order: the deeper zone first, then the forwarded
+    // name above it, which is the same pair of rows reached the way an
+    // operator who configured the zone first would reach it.
+    fixture
+        .store
+        .create_zone(&OPERATOR, BETA, &deeper, ZONE_TTL)
+        .await
+        .expect("a zone nothing is forwarded above");
+
+    let refusal = fixture
+        .store
+        .create_forward_name(&OPERATOR, BETA, &forwarded, resolver)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Conflict { kind, id, held_by } => {
+            assert_eq!(*kind, "forwarded name");
+            assert_eq!(id, &forwarded);
+            assert!(held_by.contains("publishes the zone"), "{held_by}");
+            assert!(held_by.contains(&deeper), "{held_by}");
+        }
+        other => panic!("a forwarded name above a zone: {other:?}"),
+    }
+
+    // And the direction that is *not* refused, which is the one this
+    // table exists for. A forwarded name is written inside a zone, so
+    // a zone published above an existing exception leaves it exactly
+    // where it was -- still the deepest entry, still reached first,
+    // still excepted from the zone it was carved out of. Asserted
+    // because the natural mistake here is to compare the two names
+    // and refuse whenever they are related at all, which would make
+    // a second zone above an exception impossible to publish.
+    let outer = "b.a";
+    let nested = format!("c.{outer}");
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &nested, ZONE_TTL)
+        .await
+        .expect("an unrelated zone");
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &format!("f.{nested}"), resolver)
+        .await
+        .expect("an exception carved out of it");
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, outer, ZONE_TTL)
+        .await
+        .expect("a zone published above an existing exception");
+}
+
+#[tokio::test]
+async fn a_zone_suffix_with_no_room_for_the_names_it_derives_is_refused() {
+    let fixture = TwoNetworks::new("zone-suffix-derived-room").await;
+
+    // The wire's own arithmetic, one octet from the edge of what a
+    // zone may be: a length octet per label and the root's zero, so
+    // eighty-one two-character labels are two hundred and forty-four
+    // octets -- every one the limit leaves once the eleven that
+    // `hostmaster.` needs are taken out.
+    let fits = ["aa"; 81].join(".");
+    assert_eq!(crate::DERIVED_NAME_OCTETS, 11);
+
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &fits, ZONE_TTL)
+        .await
+        .expect("a suffix with exactly the room the derived names need");
+
+    // One character more in one label, which is one octet more on the
+    // wire. Inside the limit a name is held to on its own and outside
+    // it once the zone's own handler puts `hostmaster.` in front, so
+    // the refusal belongs here rather than at the next catalog build,
+    // where it would be an interface that stopped being served for a
+    // write that was taken.
+    let over = format!("a{fits}");
+    let refusal = fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &over, ZONE_TTL)
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Invalid { what, detail } => {
+            assert_eq!(*what, "zone suffix");
+            assert!(detail.contains("245 octets"), "{detail}");
+            assert!(detail.contains("244"), "{detail}");
+            assert!(detail.contains("hostmaster"), "{detail}");
+        }
+        other => panic!("a suffix with no room for the derived names: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_zone_a_deeper_zone_still_covers_goes_with_its_rows_in_place() {
+    let fixture = TwoNetworks::new("zone-removal-nested").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // Zones nest, and a read reaches the most specific one covering a
+    // name. So the rows a removal strands are the rows no remaining
+    // zone covers more closely -- and refusing on a row an inner zone
+    // still answers would make an operator dismantle the inner zone to
+    // retire the outer one.
+    let inner = format!("guest.{ZONE_SUFFIX}");
+    let resolver = Ipv4Addr::new(1, 1, 1, 1);
+
+    fixture
+        .store
+        .create_zone(&OPERATOR, ALPHA, &inner, ZONE_TTL)
+        .await
+        .expect("a zone inside the zone");
+
+    let covered = format!("x.{inner}");
+    let excepted = format!("f.{inner}");
+    write_record(&fixture, ALPHA, &covered, RecordData::A(ALPHA_ADDRESS)).await;
+    fixture
+        .store
+        .create_forward_name(&OPERATOR, ALPHA, &excepted, resolver)
+        .await
+        .expect("an exception carved out of the inner zone");
+
+    // A row the outer zone alone covers is still what the refusal is
+    // for, and it is asserted first so that the removal below is not
+    // the vacuous case.
+    let stranded = format!("y.{ZONE_SUFFIX}");
+    let row = write_record(&fixture, ALPHA, &stranded, RecordData::A(ALPHA_ADDRESS)).await;
+
+    let held = {
+        let view = fixture.store.read().await.unwrap();
+        view.zone(ALPHA, ZONE_SUFFIX).await.unwrap().unwrap()
+    };
+    let refusal = fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::Conflict { held_by, .. } if held_by.contains(&stranded)),
+        "{refusal:?}"
+    );
+
+    fixture
+        .store
+        .delete_static_record(
+            &OPERATOR,
+            ALPHA,
+            &stranded,
+            &RecordData::A(ALPHA_ADDRESS),
+            &row.cursor,
+        )
+        .await
+        .expect("the row the outer zone alone covered goes");
+
+    // And now the outer zone goes while both of the inner zone's rows
+    // stay exactly where they were, still covered and still answered.
+    fixture
+        .store
+        .delete_zone(&OPERATOR, ALPHA, ZONE_SUFFIX, &held.cursor)
+        .await
+        .expect("the outer zone, with the inner one still covering its rows");
+
+    let view = fixture.store.read().await.unwrap();
+    assert_eq!(
+        view.static_records_named(ALPHA, &covered)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the record the inner zone covers"
+    );
+    assert!(
+        view.forward_name(ALPHA, &excepted, resolver)
+            .await
+            .unwrap()
+            .is_some(),
+        "the exception the inner zone is excepted from"
+    );
+    assert_eq!(
+        view.zones(ALPHA).await.unwrap().len(),
+        1,
+        "the inner zone alone"
+    );
+}
+
+#[tokio::test]
+async fn an_operators_alias_takes_a_label_a_client_would_otherwise_be_given() {
+    let fixture = TwoNetworks::new("records-cname-label").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // The precedence between an operator's record and a projected name
+    // is the read path's, and an alias is an operator's record. A label
+    // an alias holds is a label a client is not told it has -- which is
+    // the half of this a client can see, and the half that a test for
+    // addresses alone would have got backwards, leaving the operator's
+    // alias unanswered while the client kept the name.
+    write_record(
+        &fixture,
+        ALPHA,
+        CLIENT_NAME_IN_ZONE,
+        RecordData::Cname(ALPHA_TARGET.to_owned()),
+    )
+    .await;
+
+    let view = fixture.store.read().await.unwrap();
+    let held = view
+        .client_name_holder(ALPHA, "kettle")
+        .await
+        .unwrap()
+        .expect("the label the alias holds");
+    assert_eq!(held.origin, NameOrigin::StaticRecord);
+    assert_eq!(
+        held.records,
+        vec![RecordData::Cname(ALPHA_TARGET.to_owned())]
+    );
+
+    // No address, which is the honest answer and not an empty one: the
+    // name is held, and what holds it has no address in it.
+    assert!(held.addresses().is_empty());
+
+    // The other network's label is nobody's, the alias being the first
+    // network's.
+    assert!(
+        view.client_name_holder(BETA, "kettle")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_underscore_is_a_record_name_and_not_a_name_a_host_is_published_under() {
+    let fixture = TwoNetworks::new("records-underscore").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    // A record's owner name may hold an underscore in any label, which
+    // RFC 2181 section 11 allows and the reference implementation was
+    // measured agreeing with. Both of the shapes the household needs:
+    // the challenge name at the zone's apex, and the same first label
+    // under a host -- which is *not* beneath the first, being the same
+    // label under a different parent.
+    for name in ["_acme-challenge.lan", "_acme-challenge.host.lan"] {
+        for network in [ALPHA, BETA] {
+            write_record(
+                &fixture,
+                network,
+                name,
+                RecordData::Txt(vec![format!("token-for-{network}")]),
+            )
+            .await;
+        }
+    }
+
+    // And a name that will be published as a host's own may not, per
+    // RFC 1123 section 2.1: not the one a client asks for, and not the
+    // one an operator writes on a binding. The binding's half was a
+    // silent drop until this change -- accepted, stored, and skipped by
+    // the read that publishes it -- so the refusal is the point of it.
+    let mac = Selector::new(SelectorKind::Mac, "02:00:00:00:00:01").unwrap();
+    let refusal = fixture
+        .store
+        .create_binding(&OPERATOR, ALPHA, &mac, ALPHA_ADDRESS, Some("kettle_1"))
+        .await
+        .unwrap_err();
+    match &refusal {
+        Error::Invalid { what, detail } => {
+            assert_eq!(*what, "hostname");
+            assert!(detail.contains("host's name"), "{detail}");
+        }
+        other => panic!("a binding took a hostname no zone would publish: {other:?}"),
+    }
+
+    // A hostname with a dot is refused by the same validator and for
+    // the other half of its reason: the suffix is appended on the way
+    // out, so a two-label hostname would be a binding placing itself
+    // inside a zone of its choosing.
+    assert!(
+        fixture
+            .store
+            .create_binding(&OPERATOR, ALPHA, &mac, ALPHA_ADDRESS, Some("kettle.lan"))
+            .await
+            .is_err()
+    );
+
+    // And the name it would have been written as is accepted, so the
+    // refusals above are about the shape and not about the write.
+    fixture
+        .store
+        .create_binding(&OPERATOR, ALPHA, &mac, ALPHA_ADDRESS, Some("kettle-1"))
+        .await
+        .unwrap();
+
+    // A client's own name takes the same rule on the read path, where
+    // what arrives is a packet and the answer is nothing held rather
+    // than a refusal.
+    assert_eq!(crate::client_name("kettle-1"), Some("kettle-1".to_owned()));
+    assert_eq!(crate::client_name("kettle_1"), None);
 }
 
 #[tokio::test]
@@ -6296,7 +7536,7 @@ async fn two_networks_accept_the_same_client_name_and_each_keeps_its_own() {
         assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
         assert_eq!(found.origin, NameOrigin::Lease);
         assert_eq!(
-            found.addresses,
+            found.addresses(),
             vec![address],
             "{network} answered with the other network's address"
         );
@@ -6346,7 +7586,7 @@ async fn between_two_leases_in_one_network_the_incumbent_keeps_the_name() {
             .expect("the name is answered");
         assert_eq!(found.origin, NameOrigin::Lease);
         assert_eq!(
-            found.addresses,
+            found.addresses(),
             vec![first],
             "{network} gave the name to the newcomer"
         );
@@ -6385,7 +7625,7 @@ async fn a_binding_configured_after_a_lease_took_the_name_takes_the_name_back() 
 
         let found = answered(&fixture, network).await.expect("the lease's name");
         assert_eq!(found.origin, NameOrigin::Lease);
-        assert_eq!(found.addresses, vec![address]);
+        assert_eq!(found.addresses(), vec![address]);
     }
 
     // Then an operator configures a binding with the same name, in
@@ -6418,7 +7658,7 @@ async fn a_binding_configured_after_a_lease_took_the_name_takes_the_name_back() 
             .await
             .expect("the binding's name");
         assert_eq!(found.origin, NameOrigin::Binding);
-        assert_eq!(found.addresses, vec![reserved]);
+        assert_eq!(found.addresses(), vec![reserved]);
 
         // And the lease still holds its address and still records the
         // name it asked for: it lost the name, not its lease.
@@ -6450,7 +7690,7 @@ async fn a_binding_configured_after_a_lease_took_the_name_takes_the_name_back() 
 
         let found = answered(&fixture, network).await.expect("the lease's name");
         assert_eq!(found.origin, NameOrigin::Lease);
-        assert_eq!(found.addresses, vec![leased]);
+        assert_eq!(found.addresses(), vec![leased]);
     }
 }
 
@@ -6496,7 +7736,7 @@ async fn a_record_an_operator_wrote_beats_a_binding_and_a_lease_for_one_name() {
         // wrote.
         let found = answered(&fixture, network).await.expect("the record");
         assert_eq!(found.origin, NameOrigin::StaticRecord);
-        assert_eq!(found.addresses, vec![configured]);
+        assert_eq!(found.addresses(), vec![configured]);
 
         // Asked as a label -- which is the question the DHCPv4
         // front-end asks before it tells a client what it is called
@@ -6561,7 +7801,7 @@ async fn a_client_name_is_stored_and_answered_only_where_the_network_accepts_the
             .expect("a renewal");
 
         let found = answered(&fixture, network).await.expect("the name");
-        assert_eq!(found.addresses, vec![address]);
+        assert_eq!(found.addresses(), vec![address]);
     }
 
     // And turned off again, the name stored on the lease stops being
@@ -6645,7 +7885,7 @@ async fn a_lapsed_lease_gives_its_name_to_the_next_client_that_asks() {
 
         // While the first lease is live it holds the name.
         let found = answered(&fixture, network).await.expect("the name");
-        assert_eq!(found.addresses, vec![first]);
+        assert_eq!(found.addresses(), vec![first]);
     }
 
     // The incumbent's lease lapses, and nothing sweeps it: the row is
@@ -6668,7 +7908,7 @@ async fn a_lapsed_lease_gives_its_name_to_the_next_client_that_asks() {
         );
 
         let found = answered(&fixture, network).await.expect("the name");
-        assert_eq!(found.addresses, vec![second]);
+        assert_eq!(found.addresses(), vec![second]);
     }
 }
 
@@ -6767,10 +8007,173 @@ async fn a_client_name_is_answered_whatever_case_either_side_wrote_it_in() {
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("{network} answers {asked}"));
-            assert_eq!(found.addresses, vec![address]);
+            assert_eq!(found.addresses(), vec![address]);
             assert_eq!(found.name, CLIENT_NAME_IN_ZONE, "the answer is canonical");
         }
     }
+}
+
+#[tokio::test]
+async fn a_label_a_zone_derives_a_name_from_is_published_for_nobody() {
+    // The reservation, from both sides and for both kinds of
+    // projection. Every zone derives `ns.<suffix>` -- the host its
+    // apex NS names, which the DNS front-end answers with the address
+    // of the interface the query arrived on -- so a projection
+    // published there is a resolver that follows the delegation and
+    // arrives somewhere that is not the daemon. On a network that
+    // accepts client names the label is asked for in an
+    // unauthenticated DHCPv4 packet, which makes it the one collision
+    // at that name a stranger can cause rather than an operator.
+    //
+    // Both directions, because the reverse is this precedence asked
+    // from the other side: a front-end that held the name back
+    // forwards and left the reverse alone would hand a client the
+    // name in a PTR, which is the half of a takeover that reaches an
+    // access-control list.
+    let fixture = TwoNetworks::new("derived-label").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (index, label) in crate::DERIVED_LABELS.iter().enumerate() {
+        let in_zone = format!("{label}.lan");
+        let leased = in_pool(20 + u8::try_from(index).unwrap());
+        let reserved = in_pool(30 + u8::try_from(index).unwrap());
+        let mac = format!("02:00:00:00:00:{:02x}", 20 + index);
+
+        // A client asking for it in alpha, and an operator's binding
+        // carrying it in beta: the two origins a projection has, one
+        // per network, so neither answer can be the other network's.
+        let lease = take_named(&fixture, ALPHA, &client(&mac), leased, Some(label)).await;
+        let selector = Selector::new(SelectorKind::Mac, &mac).expect("a selector");
+        fixture
+            .store
+            .create_binding(&OPERATOR, BETA, &selector, reserved, Some(label))
+            .await
+            .expect("a binding carrying the label");
+
+        // The row records what was asked for. The reservation is a
+        // reading of the rows and not a refusal of them, which is
+        // what makes it reversible and what makes it apply to a zone
+        // published after the row was written.
+        assert_eq!(lease.hostname.as_deref(), Some(*label));
+
+        for (network, address) in [(ALPHA, leased), (BETA, reserved)] {
+            let view = fixture.store.read().await.unwrap();
+
+            assert_eq!(
+                view.published_name(network, &in_zone).await.unwrap(),
+                None,
+                "{network} publishes {in_zone} for a projection"
+            );
+            assert_eq!(
+                view.client_name_holder(network, label).await.unwrap(),
+                None,
+                "{network} says somebody holds the label {label}"
+            );
+            assert_eq!(
+                view.published_address(network, address).await.unwrap(),
+                None,
+                "{network} reverses {address} to a name it does not answer forwards"
+            );
+        }
+    }
+
+    // And the label beside it is published exactly as before, in both
+    // networks, which is what says the reservation is these two
+    // labels and not a client's name being dropped.
+    let beside = take_named(
+        &fixture,
+        ALPHA,
+        &client(SHARED_MAC),
+        ALPHA_ADDRESS,
+        Some(CLIENT_NAME),
+    )
+    .await;
+    assert_eq!(beside.hostname.as_deref(), Some(CLIENT_NAME));
+    let found = answered(&fixture, ALPHA)
+        .await
+        .expect("the label beside the reserved ones is published");
+    assert_eq!(found.origin, NameOrigin::Lease);
+    assert_eq!(found.addresses(), vec![ALPHA_ADDRESS]);
+}
+
+#[tokio::test]
+async fn a_record_an_operator_wrote_at_a_derived_name_is_published() {
+    // The direction that must stay published, asserted because the
+    // reservation is written one label at a time and the natural
+    // mistake is to reserve the whole name. A record at `ns.lan` is a
+    // row an operator wrote under its own owner name, and the DNS
+    // front-end yields to it: a record configured and never answered
+    // from is the silent drop this project's premises start from.
+    let fixture = TwoNetworks::new("derived-label-record").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        fixture
+            .store
+            .create_static_record(
+                &OPERATOR,
+                network,
+                &format!("{}.lan", crate::NAMESERVER_LABEL),
+                &RecordData::A(address),
+            )
+            .await
+            .expect("a record at the name the apex NS gives");
+
+        let view = fixture.store.read().await.unwrap();
+        let found = view
+            .published_name(network, "ns.lan")
+            .await
+            .unwrap()
+            .expect("the record an operator wrote is published");
+
+        assert_eq!(found.origin, NameOrigin::StaticRecord);
+        assert_eq!(found.addresses(), vec![address]);
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_name_that_is_no_name_is_nothing_held_rather_than_a_refusal() {
+    // The asymmetry the other single-row reads have, applied to this
+    // one: a caller asking whether the store holds a row is asking a
+    // question that a name no row could carry answers with "no". The
+    // two write paths keep the refusal, where an operator is standing
+    // to be told what is wrong with what they typed.
+    let fixture = TwoNetworks::new("forward-name-read").await;
+    publish(&fixture, ZONE_TTL).await;
+    let view = fixture.store.read().await.unwrap();
+
+    for hostile in ["", ".", "..", "a..b", &"a".repeat(64), "kettle.lan-"] {
+        assert_eq!(
+            view.forward_name(ALPHA, hostile, Ipv4Addr::new(192, 168, 1, 2))
+                .await
+                .unwrap(),
+            None,
+            "{hostile:?}"
+        );
+    }
+
+    // And the name a row does carry is still found, so the read above
+    // answers nothing because of the name and not because this table
+    // is never read.
+    drop(view);
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            "printer.lan",
+            Ipv4Addr::new(192, 168, 1, 2),
+        )
+        .await
+        .expect("a forwarded name");
+    let view = fixture.store.read().await.unwrap();
+    let found = view
+        .forward_name(ALPHA, "PRINTER.lan", Ipv4Addr::new(192, 168, 1, 2))
+        .await
+        .unwrap()
+        .expect("the row, under the name in whatever case it was asked for");
+    assert_eq!(found.name, "printer.lan");
 }
 
 #[tokio::test]
@@ -6805,7 +8208,7 @@ async fn a_name_outside_every_zone_and_a_name_that_is_not_one_are_answered_with_
             .unwrap()
             .expect("the label is the client's");
         assert_eq!(held.origin, NameOrigin::Lease);
-        assert_eq!(held.addresses, vec![address]);
+        assert_eq!(held.addresses(), vec![address]);
 
         // And a question that is not a name at all is answered with
         // nothing held rather than refused, because the question
@@ -6933,7 +8336,7 @@ async fn an_address_reverses_to_the_name_of_the_network_it_was_asked_in() {
         // The forward answer comes back with it, which is what makes
         // this one probe rather than two rules: the addresses in the
         // answer are the addresses the *name* answers with.
-        assert_eq!(found.addresses, vec![ALPHA_ADDRESS]);
+        assert_eq!(found.addresses(), vec![ALPHA_ADDRESS]);
     }
 
     // And an address neither network holds is nobody's rather than the
@@ -6976,7 +8379,7 @@ async fn a_reservations_address_reverses_to_the_name_an_operator_gave_it() {
             .expect("the reservation's name");
         assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
         assert_eq!(found.origin, NameOrigin::Binding);
-        assert_eq!(found.addresses, vec![address]);
+        assert_eq!(found.addresses(), vec![address]);
 
         // The other network's reservation is on the other address, and
         // this network does not answer for it.
@@ -7005,7 +8408,7 @@ async fn a_leased_address_reverses_to_the_name_the_client_asked_for() {
             .expect("the client's own name");
         assert_eq!(found.name, CLIENT_NAME_IN_ZONE);
         assert_eq!(found.origin, NameOrigin::Lease);
-        assert_eq!(found.addresses, vec![address]);
+        assert_eq!(found.addresses(), vec![address]);
     }
 
     // The lease lapses, and with it the name: a row nothing holds the
@@ -7167,7 +8570,7 @@ async fn a_label_published_in_two_zones_reverses_to_the_deeper_one() {
             .await
             .unwrap()
             .expect("the label is published under both zones");
-        assert_eq!(shallow.addresses, vec![address]);
+        assert_eq!(shallow.addresses(), vec![address]);
     }
 }
 
@@ -7194,4 +8597,730 @@ async fn the_reverse_read_of_a_reservation_uses_the_index_and_not_a_table_walk()
         plan.contains("binding_by_address"),
         "the reverse read of a binding is planned as {plan}"
     );
+}
+
+// ---------------------------------------------------------------------
+// The option values a network answers with.
+//
+// Every test here configures the same code in both of the fixture's
+// networks with different values, which is the shape this store's
+// central property needs: two networks legitimately advertise
+// different routers and different resolvers over the same addresses,
+// and one network's option value reaching the other's client is a host
+// sending its traffic to somebody else's gateway.
+//
+// A value arrives as the text an operator wrote and is parsed here,
+// according to its code, so most of these tests are about what is
+// refused. That is deliberate and it is the whole of what this table
+// buys: the function that writes an answer's bytes is infallible, so
+// everything it could not have written has to be refused where an
+// operator is standing.
+// ---------------------------------------------------------------------
+
+/// The resolvers the first network advertises -- neither of them its
+/// own address, which is the configuration the derived answer cannot
+/// express.
+const ALPHA_RESOLVERS: &str = "192.168.1.8,192.168.1.9";
+/// The one the second network advertises, so that a value read out of
+/// the wrong network is a failed comparison rather than a thing a
+/// reader has to notice.
+const BETA_RESOLVERS: &str = "192.168.2.8";
+
+/// The search list the home LAN really carries, with both names
+/// written out.
+const SEARCH_LIST: &str = "home.stillhq.com,stillhq.com";
+
+/// The default route the home LAN really carries: a prefix of zero,
+/// which contributes no destination octets at all.
+const DEFAULT_ROUTE: &str = "0,0.0.0.0,192.168.1.3";
+
+/// Configure a code and read back what the network now holds for it.
+async fn set_option(
+    fixture: &TwoNetworks,
+    network: &str,
+    code: DhcpOptionCode,
+    value: &str,
+) -> DhcpOption {
+    fixture
+        .store
+        .set_dhcp_option(&OPERATOR, network, code, value, None)
+        .await
+        .unwrap_or_else(|error| panic!("the option {code} in {network}: {error}"));
+
+    held_option(fixture, network, code)
+        .await
+        .expect("the value that was just configured")
+}
+
+/// What a network holds for one code, read through the collection,
+/// which is the only read this resource has.
+async fn held_option(
+    fixture: &TwoNetworks,
+    network: &str,
+    code: DhcpOptionCode,
+) -> Option<DhcpOption> {
+    let view = fixture.store.read().await.unwrap();
+
+    view.dhcp_options(network)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|option| option.code == code)
+}
+
+#[tokio::test]
+async fn two_networks_answer_the_same_code_with_their_own_value() {
+    let fixture = TwoNetworks::new("options-two-networks").await;
+
+    // A network with nothing configured answers every code as the
+    // front-end derives it, and the absence of these rows is the whole
+    // of that configuration rather than a flag beside it.
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert!(view.dhcp_options(network).await.unwrap().is_empty());
+    }
+    drop(view);
+
+    let configured = [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)];
+    for (network, value) in configured {
+        let option = set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await;
+
+        assert_eq!(option.network, network);
+        assert_eq!(option.code, DhcpOptionCode::DomainNameServer);
+        assert_eq!(option.value.rendered(), value);
+        assert_eq!(option.written_by, OPERATOR.as_recorded());
+    }
+
+    // And each network reads back its own and only its own, which is
+    // what one network's value reaching the other's client would look
+    // like here.
+    let view = fixture.store.read().await.unwrap();
+    for (network, value) in configured {
+        let held = view.dhcp_options(network).await.unwrap();
+
+        assert_eq!(held.len(), 1, "one configured code in {network}");
+        assert_eq!(held[0].value.rendered(), value, "in {network}");
+        assert_eq!(
+            held[0].value,
+            DhcpOptionValue::Addresses(
+                value
+                    .split(',')
+                    .map(|address| address.parse().unwrap())
+                    .collect()
+            ),
+            "in {network}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_configured_code_is_changed_rather_than_configured_twice() {
+    let fixture = TwoNetworks::new("options-change").await;
+
+    for (network, value) in [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)] {
+        let first = set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await;
+
+        // A second write with no position is a conflict naming the
+        // value that is already there, rather than an overwrite: a
+        // caller that had not read the network is told rather than
+        // silently replacing somebody else's answer.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.1",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, Error::Conflict { kind, id, held_by }
+                     if *kind == "DHCP option" && id == "6" && held_by.contains(value)),
+            "{refusal:?}"
+        );
+
+        // From the position it was read at, the value changes -- and
+        // the code keeps answering throughout, which a removal and a
+        // write would not.
+        fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.1",
+                Some(&first.cursor),
+            )
+            .await
+            .expect("a change from the position it was read at");
+
+        let changed = held_option(&fixture, network, DhcpOptionCode::DomainNameServer)
+            .await
+            .expect("the value after the change");
+        assert_eq!(changed.value.rendered(), "10.0.0.1");
+        assert_ne!(changed.cursor, first.cursor);
+
+        // And the stale position is refused, which is the whole reason
+        // the position is a parameter.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::DomainNameServer,
+                "10.0.0.2",
+                Some(&first.cursor),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refusal, Error::Changed { .. }), "{refusal:?}");
+
+        // A position for a code with no value is not found rather than
+        // written: the caller read something this network does not
+        // have.
+        let refusal = fixture
+            .store
+            .set_dhcp_option(
+                &OPERATOR,
+                network,
+                DhcpOptionCode::Router,
+                "10.0.0.3",
+                Some(&changed.cursor),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, Error::NotFound { kind, .. } if *kind == "DHCP option"),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_a_value_leaves_the_code_to_the_front_end_in_one_network_only() {
+    let fixture = TwoNetworks::new("options-remove").await;
+
+    let mut held = Vec::new();
+    for (network, value) in [(ALPHA, ALPHA_RESOLVERS), (BETA, BETA_RESOLVERS)] {
+        held.push(set_option(&fixture, network, DhcpOptionCode::DomainNameServer, value).await);
+    }
+
+    // Removed in one network, which leaves that code to whatever the
+    // front-end derives -- and leaves the other network's value
+    // exactly where it was.
+    let alpha = &held[0];
+    fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .expect("the removal of a configured value");
+
+    let view = fixture.store.read().await.unwrap();
+    assert!(view.dhcp_options(ALPHA).await.unwrap().is_empty());
+    assert_eq!(
+        view.dhcp_options(BETA)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|option| option.value.rendered())
+            .collect::<Vec<String>>(),
+        vec![BETA_RESOLVERS.to_owned()]
+    );
+    drop(view);
+
+    // And the same removal again is not found rather than quietly
+    // doing nothing.
+    let refusal = fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            ALPHA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, Error::NotFound { kind, .. } if *kind == "DHCP option"),
+        "{refusal:?}"
+    );
+
+    // A removal of the other network's value from the position this
+    // one was read at is refused too, which is the position doing its
+    // work across networks rather than within one.
+    let refusal = fixture
+        .store
+        .delete_dhcp_option(
+            &OPERATOR,
+            BETA,
+            DhcpOptionCode::DomainNameServer,
+            &alpha.cursor,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refusal, Error::Changed { .. }), "{refusal:?}");
+}
+
+#[tokio::test]
+async fn a_value_is_stored_in_one_rendering_however_it_was_written() {
+    let fixture = TwoNetworks::new("options-canonical").await;
+
+    // Each of these is written twice over, in a spelling a person
+    // would use and in the one the store keeps. The column's equality
+    // is what makes a value one configuration rather than two, so a
+    // value that went in with spaces, upper case or a trailing dot has
+    // to come back as the one rendering of itself.
+    let written = [
+        (
+            DhcpOptionCode::DomainNameServer,
+            " 192.168.1.8 ,  192.168.1.9 ",
+            "192.168.1.8,192.168.1.9",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            "Home.StillHQ.com., stillhq.com.",
+            SEARCH_LIST,
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "0, 0.0.0.0, 192.168.1.3 ; 24, 10.0.0.0, 192.168.1.4",
+            "0,0.0.0.0,192.168.1.3;24,10.0.0.0,192.168.1.4",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, typed, canonical) in written {
+            let option = set_option(&fixture, network, code, typed).await;
+
+            assert_eq!(option.value.rendered(), canonical, "{code} in {network}");
+        }
+    }
+
+    // And the canonical form of a value is itself, which is what
+    // "canonical" has to mean for the column's equality to be sound.
+    for network in [ALPHA, BETA] {
+        for (code, _, canonical) in written {
+            let held = held_option(&fixture, network, code)
+                .await
+                .expect("a configured value");
+
+            fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, code, canonical, Some(&held.cursor))
+                .await
+                .expect("the canonical form of a value it already holds");
+
+            assert_eq!(
+                held_option(&fixture, network, code)
+                    .await
+                    .expect("a configured value")
+                    .value
+                    .rendered(),
+                canonical,
+                "{code} in {network}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_code_refuses_a_value_it_could_not_encode() {
+    let fixture = TwoNetworks::new("options-refused").await;
+
+    // One refusal per code, because the parsing is per code and a
+    // table that took a value under one code and refused it under
+    // another would be a value configured and never written into an
+    // answer. Each refusal names the code and says what was wrong,
+    // which is what an operator reading it has to act on.
+    let refused = [
+        (DhcpOptionCode::Router, "192.168.1", "not an IPv4 address"),
+        (DhcpOptionCode::TimeServer, "", "empty"),
+        (
+            DhcpOptionCode::DomainNameServer,
+            "192.168.1.8,,192.168.1.9",
+            "empty entry",
+        ),
+        (DhcpOptionCode::NtpServer, "ntp.lan", "not an IPv4 address"),
+        (
+            DhcpOptionCode::NetbiosNameServer,
+            "192.168.1.8;192.168.1.9",
+            "not an IPv4 address",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            "home.stillhq.com,192.168.1.8/24",
+            "letters, digits",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "0.0.0.0/0,192.168.1.3",
+            "prefix length, a destination and a router",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, says) in refused {
+            let refusal = fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, code, value, None)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&refusal, Error::Invalid { what, .. } if *what == "DHCP option value"),
+                "{code} in {network}: {refusal:?}"
+            );
+
+            let message = refusal.to_string();
+            assert!(
+                message.contains(code.as_str()) && message.contains(says),
+                "{code} in {network} was refused as {message}"
+            );
+        }
+
+        // And nothing was written for any of them. A refused write
+        // emits no event either, the event and the row being one
+        // transaction, which the history assertion below is about.
+        let view = fixture.store.read().await.unwrap();
+        assert!(view.dhcp_options(network).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_bounds_of_an_option_value_are_refused_one_octet_past_what_fits() {
+    let fixture = TwoNetworks::new("options-bounds").await;
+
+    // Each of these is the largest value its shape can carry and the
+    // smallest one it cannot, so what is asserted is the boundary
+    // rather than that something somewhere is refused. The length is
+    // the option's value alone: the code and the length octet are not
+    // in it, and the length travels in one octet, so 255 is the last
+    // value the format can describe.
+    let sixty_three = (1..=63)
+        .map(|last| format!("10.0.0.{last}"))
+        .collect::<Vec<String>>()
+        .join(",");
+    let sixty_four = format!("{sixty_three},10.0.1.1");
+
+    // A label of sixty-three octets is the longest a name can hold,
+    // the two high bits of a length octet being reserved for the
+    // compression pointer.
+    let longest_label = "a".repeat(63);
+    let too_long_label = "a".repeat(64);
+
+    // A name of two hundred and fifty-five octets on the wire is the
+    // longest there is, and it is also the longest a search list can
+    // be, so the two bounds meet at one value here. Four labels, each
+    // costing its own length octet, so the text is four characters
+    // shorter than the octets it occupies: 63, 63, 62 and 62 make
+    // 250 characters and 255 octets.
+    let name_of = |labels: [usize; 4]| {
+        labels
+            .iter()
+            .map(|label| "a".repeat(*label))
+            .collect::<Vec<String>>()
+            .join(".")
+    };
+    let longest_name = name_of([63, 63, 62, 62]);
+    let over_long_name = name_of([63, 63, 63, 62]);
+
+    let accepted = [
+        (DhcpOptionCode::DomainNameServer, sixty_three.clone(), 252),
+        (DhcpOptionCode::DomainSearch, longest_label.clone(), 65),
+        (DhcpOptionCode::DomainSearch, longest_name.clone(), 255),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            DEFAULT_ROUTE.to_owned(),
+            5,
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "32,10.0.0.1,192.168.1.3".to_owned(),
+            9,
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, octets) in &accepted {
+            let held = held_option(&fixture, network, *code).await;
+            let expected = held.as_ref().map(|option| option.cursor.clone());
+
+            fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, *code, value, expected.as_ref())
+                .await
+                .unwrap_or_else(|error| panic!("{octets} octets under {code}: {error}"));
+
+            assert_eq!(
+                held_option(&fixture, network, *code)
+                    .await
+                    .expect("the value just configured")
+                    .value
+                    .encoded_len(),
+                *octets,
+                "{code} in {network}"
+            );
+        }
+    }
+
+    // And one octet past each of them, refused. The prefix length and
+    // the host bits are in the same list because they are the other
+    // two bounds the wire format imposes rather than this store's
+    // opinion: a prefix longer than the address has nothing to
+    // describe, and a destination's bits below its prefix have nowhere
+    // to travel.
+    let refused = [
+        (DhcpOptionCode::DomainNameServer, sixty_four, "256 octets"),
+        (
+            DhcpOptionCode::DomainSearch,
+            format!("{too_long_label}.lan"),
+            "cannot exceed 63",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            over_long_name,
+            "cannot exceed 255",
+        ),
+        (
+            DhcpOptionCode::DomainSearch,
+            format!("{longest_name},lan"),
+            "260 octets",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "33,10.0.0.0,192.168.1.3".to_owned(),
+            "longer than the 32 bits",
+        ),
+        (
+            DhcpOptionCode::ClasslessStaticRoute,
+            "24,10.0.0.1,192.168.1.3".to_owned(),
+            "bits set below its /24",
+        ),
+    ];
+
+    for network in [ALPHA, BETA] {
+        for (code, value, says) in &refused {
+            let held = held_option(&fixture, network, *code).await;
+            let expected = held.as_ref().map(|option| option.cursor.clone());
+
+            let refusal = fixture
+                .store
+                .set_dhcp_option(&OPERATOR, network, *code, value, expected.as_ref())
+                .await
+                .unwrap_err();
+
+            let message = refusal.to_string();
+            assert!(
+                matches!(&refusal, Error::Invalid { what, .. } if *what == "DHCP option value")
+                    && message.contains(says),
+                "{code} in {network} was refused as {message}"
+            );
+
+            // And the value the network was already answering with is
+            // untouched, which is what makes a refused change safe to
+            // retry rather than a configuration half applied.
+            assert_eq!(
+                held_option(&fixture, network, *code)
+                    .await
+                    .map(|option| option.value.rendered()),
+                held.map(|option| option.value.rendered()),
+                "{code} in {network}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_octets_a_value_is_refused_at_are_the_octets_the_wire_format_writes() {
+    // The arithmetic the 255-octet refusal is made against, against
+    // the figures the specifications give, so that the number the
+    // store refuses at is checkable without an encoder. The encoder
+    // lands in a later commit and has to agree with this: it may write
+    // *fewer* octets than these for a search list, because a name may
+    // point at a suffix already written, and it may never write more.
+    //
+    // The home LAN's real values, which are the ones worth pinning:
+    // its two search domains and its default route.
+    let search = DhcpOptionValue::Names(vec![
+        "home.stillhq.com".to_owned(),
+        "stillhq.com".to_owned(),
+    ]);
+    // Eighteen octets for the first name -- a length octet and four
+    // for `home`, one and seven for `stillhq`, one and three for
+    // `com`, and the root's zero -- and thirteen for the second.
+    assert_eq!(search.encoded_len(), 31);
+
+    // Five for the default route: one prefix-length octet, no
+    // destination octets at all, and four of router. The reference
+    // implementation was measured writing exactly this, and a /0 that
+    // wrote four octets of zero would be the shape most likely to be
+    // got wrong.
+    let default_route = DhcpOptionValue::Routes(vec![ClasslessRoute {
+        prefix_length: 0,
+        destination: Ipv4Addr::UNSPECIFIED,
+        router: Ipv4Addr::new(192, 168, 1, 3),
+    }]);
+    assert_eq!(default_route.encoded_len(), 5);
+    assert_eq!(default_route.rendered(), DEFAULT_ROUTE);
+
+    // And a /25, whose significant octets round up to four, so that
+    // the rounding is asserted rather than assumed from the two cases
+    // either side of it.
+    let host_route = DhcpOptionValue::Routes(vec![ClasslessRoute {
+        prefix_length: 25,
+        destination: Ipv4Addr::new(10, 0, 0, 128),
+        router: Ipv4Addr::new(192, 168, 1, 4),
+    }]);
+    assert_eq!(host_route.encoded_len(), 9);
+
+    // Four octets per address, which is what every one of the five
+    // list-of-addresses codes says in the same words.
+    let resolvers = DhcpOptionValue::Addresses(vec![
+        Ipv4Addr::new(192, 168, 1, 8),
+        Ipv4Addr::new(192, 168, 1, 9),
+    ]);
+    assert_eq!(resolvers.encoded_len(), 8);
+    assert_eq!(resolvers.rendered(), ALPHA_RESOLVERS);
+}
+
+#[tokio::test]
+async fn the_table_takes_every_code_the_code_knows() {
+    let fixture = TwoNetworks::new("options-codes").await;
+
+    // The constrained column and the enum are two lists of the same
+    // thing, and this is what notices if they come apart. Written with
+    // the engine directly, because the point is the constraint rather
+    // than the interface: a code the code knows and the table refuses
+    // is a value an operator could configure through a build that then
+    // could not store it.
+    let connection = fixture.behind_the_store();
+    for code in DhcpOptionCode::ALL {
+        for network in [ALPHA, BETA] {
+            connection
+                .execute(
+                    "INSERT INTO dhcp_option
+                         (network, code, value, cursor_seq, written_by)
+                     VALUES (?1, ?2, '10.0.0.5', 0, 'peer:0')",
+                    rusqlite::params![network, code.number()],
+                )
+                .unwrap_or_else(|error| {
+                    panic!("the table refused the code {code} in {network}: {error}")
+                });
+        }
+    }
+
+    // And a code the code does not know is refused by the table, which
+    // is the other half: the list is a list and not a comment. 249 is
+    // the one worth naming -- Microsoft's spelling of the classless
+    // static routes, defined in the configuration this daemon replaces
+    // and never set in it.
+    let refusal = connection
+        .execute(
+            "INSERT INTO dhcp_option
+                 (network, code, value, cursor_seq, written_by)
+             VALUES (?1, 249, '0,0.0.0.0,192.168.1.3', 0, 'peer:0')",
+            rusqlite::params![ALPHA],
+        )
+        .unwrap_err();
+
+    match refusal {
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            assert_eq!(failure.code, ErrorCode::ConstraintViolation);
+        }
+        other => panic!("the database accepted a code nothing encodes: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_configured_value_is_in_the_history_and_the_digest() {
+    let fixture = TwoNetworks::new("options-history").await;
+
+    let view = fixture.store.read().await.unwrap();
+    let before = view.digest(ALPHA).await.unwrap();
+    let elsewhere = view.digest(BETA).await.unwrap();
+    drop(view);
+
+    set_option(&fixture, ALPHA, DhcpOptionCode::DomainSearch, SEARCH_LIST).await;
+
+    let view = fixture.store.read().await.unwrap();
+
+    // The digest covers what an operator configured, and an option
+    // value is that: a mirror that had missed the resolver a network
+    // advertises and was told its copy was still correct would be
+    // worse off than one with no digest at all.
+    assert_ne!(view.digest(ALPHA).await.unwrap(), before);
+    assert_eq!(
+        view.digest(BETA).await.unwrap(),
+        elsewhere,
+        "a change in one network does not move another's digest"
+    );
+
+    // And the value is in the snapshot and in the history, under the
+    // identity its kind renders -- the code's number, which is what an
+    // operator writes.
+    let snapshot = view.snapshot(ALPHA).await.unwrap();
+    let (events, _) = resumed(view.history(ALPHA, &start(&fixture)).await.unwrap());
+    for found in [&snapshot.events, &events] {
+        assert_eq!(occurrences(found, ALPHA, "119"), 1);
+        assert!(
+            found.iter().any(|event| event.kind == EventKind::DhcpOption
+                && event.resource_id == "119"
+                && event
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| state.contains(SEARCH_LIST))),
+            "no configured value in {found:?}"
+        );
+    }
+
+    // And the other network has none, although the code is the same
+    // code and so the same identity inside its own network.
+    assert_eq!(occurrences(&snapshot.events, BETA, "119"), 0);
+}
+
+#[tokio::test]
+async fn a_network_that_answers_a_configured_option_refuses_to_be_deleted() {
+    let fixture = TwoNetworks::new("options-restrict").await;
+
+    for network in [ALPHA, BETA] {
+        set_option(&fixture, network, DhcpOptionCode::Router, "192.168.1.3").await;
+    }
+
+    // Every child table in this schema refuses the delete rather than
+    // being quietly discarded with its parent, and this one is no
+    // exception: an option value dropped with its network would be a
+    // client answered with a derived router where an operator had
+    // configured a different one, and the symptom would be a host that
+    // cannot reach its own gateway.
+    let view = fixture.store.read().await.unwrap();
+    let mut networks = Vec::new();
+    for network in [ALPHA, BETA] {
+        networks.push(view.network(network).await.unwrap().unwrap());
+    }
+    drop(view);
+
+    for network in &networks {
+        let refusal = fixture
+            .store
+            .delete_network(&OPERATOR, &network.name, &network.cursor)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&refusal, Error::Conflict { kind, .. } if *kind == "network"),
+            "{refusal:?}"
+        );
+    }
+
+    let view = fixture.store.read().await.unwrap();
+    for network in [ALPHA, BETA] {
+        assert_eq!(view.dhcp_options(network).await.unwrap().len(), 1);
+    }
 }

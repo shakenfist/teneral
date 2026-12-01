@@ -57,6 +57,18 @@ and each of them has already been decided:
   about it. A test that touches names uses two networks publishing
   the same suffix *and* the same name, which is the same property on
   the axis names travel on.
+- **There is no single name validator: pick the entry point that fits
+  the name.** In `teneral-store/src/ops.rs`, `canonical_record_name` is
+  for a record's or a forwarded name's whole owner name and allows an
+  underscore; `canonical_host_name` is for a name that will be published
+  as a host's -- a zone suffix, a domain search entry -- may hold
+  several labels and does not; `canonical_client_name` is one host-name
+  label, for a client's or a binding's. Three entry points over two
+  label grammars, and a caller that reaches for the wrong one gets the
+  wrong rule silently. A fourth site is the read: `dns_name_read` puts
+  a *query* name through the record grammar, deliberately, because the
+  names a query has to look up are the names the store was allowed to
+  hold -- a host-name rule there would silently undo the relaxation.
 - **A name derived from a binding or a lease is a projection, never
   a row.** It is computed when a query asks for it, so it has no
   table, no write operation, no resource kind and no event of its
@@ -64,6 +76,14 @@ and each of them has already been decided:
   from. Adding any of those would let an operator state a fact about
   a client that the client's own binding is the source of, and would
   offer a consumer a subscription that never delivers anything.
+  Two labels are published for no projection at all: `ns` and
+  `hostmaster`, which every zone derives a name from. They are
+  reserved in `client_name_holder` and nowhere else, because the
+  forward and the reverse read both pass through it and a
+  reservation made in a front-end would close one direction only.
+  `DERIVED_LABELS` is the list the reservation and the room a zone
+  suffix has to leave are both computed from, so a name a zone
+  comes to derive is added there.
 - **No test binds a listening socket in a test process that also
   starts child processes.** Tests are threads of one process and
   `Command::spawn` forks and execs inside one call, so for the

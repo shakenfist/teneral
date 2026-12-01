@@ -58,6 +58,23 @@ pub enum Error {
         detail: String,
     },
 
+    /// A record an operator configured cannot be carried on the wire.
+    ///
+    /// Configuration rather than traffic, and a case the store's own
+    /// write path is meant to have made impossible: it refuses a name
+    /// the wire format cannot carry and bounds a text record's strings
+    /// to what a character-string can hold. What is left for this
+    /// variant is a row that reached the column some other way, and a
+    /// query for it answers SERVFAIL with this sentence in the log --
+    /// which is the only place an operator could find out that a
+    /// record they configured is not being answered.
+    Record {
+        /// The owner name of the record that would not go on the wire.
+        name: String,
+        /// What about it would not, and why.
+        detail: String,
+    },
+
     /// A forwarder could not be built from a network's upstream
     /// resolvers.
     ///
@@ -70,6 +87,29 @@ pub enum Error {
         network: String,
         /// How many of them there are, because the usual cause is the
         /// shape of the list rather than one entry in it.
+        resolvers: usize,
+        /// What the library said.
+        detail: String,
+    },
+
+    /// A forwarder could not be built for one name an operator
+    /// excepted from its own zone.
+    ///
+    /// The same case as [`Error::Forwarder`] one name further in, and
+    /// a variant of its own because the name is the thing to report:
+    /// a network may have several of these and they are configured
+    /// one at a time, so a message naming only the network would not
+    /// say which row to look at. Failing the whole catalog rather than
+    /// leaving the name out is deliberate -- a name an operator asked
+    /// to be sent upstream that was quietly answered from the zone
+    /// instead is the silent wrong answer this exception exists to
+    /// prevent.
+    ForwardedName {
+        /// The network the exception was configured in.
+        network: String,
+        /// The name it covers.
+        name: String,
+        /// How many resolvers were configured for it.
         resolvers: usize,
         /// What the library said.
         detail: String,
@@ -92,6 +132,10 @@ impl fmt::Display for Error {
                 f,
                 "the prefix {address}/{length} cannot be served, because {detail}"
             ),
+            Error::Record { name, detail } => write!(
+                f,
+                "the record configured at {name:?} cannot be answered, because {detail}"
+            ),
             Error::Forwarder {
                 network,
                 resolvers,
@@ -100,6 +144,16 @@ impl fmt::Display for Error {
                 f,
                 "the {resolvers} upstream resolver(s) configured on the network {network:?} \
                  cannot be forwarded to, because {detail}"
+            ),
+            Error::ForwardedName {
+                network,
+                name,
+                resolvers,
+                detail,
+            } => write!(
+                f,
+                "the {resolvers} resolver(s) configured for the name {name:?} in the network \
+                 {network:?} cannot be forwarded to, because {detail}"
             ),
         }
     }
@@ -112,7 +166,11 @@ impl std::error::Error for Error {
             // Each of these carries what it was told as text rather
             // than as a source, because what it was told came from a
             // library whose error type is not this crate's to expose.
-            Error::Suffix { .. } | Error::Prefix { .. } | Error::Forwarder { .. } => None,
+            Error::Suffix { .. }
+            | Error::Prefix { .. }
+            | Error::Record { .. }
+            | Error::Forwarder { .. }
+            | Error::ForwardedName { .. } => None,
         }
     }
 }

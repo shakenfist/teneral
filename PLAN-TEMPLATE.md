@@ -325,9 +325,9 @@ directly follows.
 <!-- shared-block-end -->
 
 **In this repository.** The plan index is `docs/plans/index.md`.
-Review tracking is not set up yet, so the `REVIEWS.md` rule above
-is inert until it is; the phase that adopts the `review-tracking`
-template from shakenfist/development is what makes it live.
+Review tracking is set up: `REVIEWS.md` is generated, and
+`prune-reviews.yml` retires a mark whose file has changed, so the
+`REVIEWS.md` rule above applies.
 
 ## Agent guidance
 

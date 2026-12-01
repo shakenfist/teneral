@@ -64,7 +64,8 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teneral_store::{
-    AddressRange, Binding, BindingStore, ClientIdentity, Error as StoreError, NameOrigin, Network,
+    AddressRange, Binding, BindingStore, ClientIdentity, DhcpOption, Error as StoreError,
+    NameOrigin, Network, Zone, is_derived_label,
 };
 
 use crate::decide::ACTOR;
@@ -72,9 +73,10 @@ use crate::decide::domain::domain_choice;
 use crate::decide::egress::{Egress, Reply};
 use crate::decide::error::{Error, Result};
 use crate::decide::identity;
+use crate::decide::options::configured_options;
 use crate::decide::outcome::{Decided, Note, Outcome, Silence};
 use crate::wire::{
-    Answer, ClientName, DomainName, LeaseSeconds, Request, RequestKind, ServerFacts,
+    Answer, ClientName, LeaseSeconds, NetworkFacts, Request, RequestKind, ServerFacts,
 };
 
 /// How many relays the log suppression remembers.
@@ -109,7 +111,7 @@ pub struct Arrival<'a> {
 }
 
 /// An address a network is about to give a client, for how long, what
-/// the client asked to be called and what domain it is in.
+/// the client asked to be called and what its network configures.
 ///
 /// The first two travel together because neither is an answer without
 /// the other: a lease written for one duration and announced with
@@ -132,9 +134,10 @@ struct Grant {
     /// to be told only where this network answers with it for the
     /// address being granted.
     name: Option<String>,
-    /// The suffix of the one zone this network publishes, where it
-    /// publishes exactly one, which is option 15.
-    domain: Option<DomainName>,
+    /// What this network's own rows say an answer carries: the suffix
+    /// of the one zone it publishes, where it publishes exactly one,
+    /// and a value for every option code it configures.
+    facts: NetworkFacts,
 }
 
 /// The front-end's decisions, over one store.
@@ -268,16 +271,22 @@ impl<E: Egress> Decider<E> {
             RequestKind::Inform => {
                 let view = self.store.read().await?;
                 // Read per request like every other option, and
-                // decided by `domain_choice`, which carries the
-                // suffix rather than a yes so that nothing can send
-                // one it did not approve.
-                let domain = domain_choice(&view.zones(network).await?).domain();
+                // decided before it gets here: the suffix comes from
+                // `domain_choice`, which carries the name rather than
+                // a yes so that nothing can send one it did not
+                // approve, and each option's value is already encoded
+                // so that building the bytes cannot fail.
+                let facts = network_facts(
+                    &view.zones(network).await?,
+                    &view.dhcp_options(network).await?,
+                    &mut notes,
+                );
                 drop(view);
 
                 self.send(
                     arrival,
                     request,
-                    &Answer::inform(request, arrival.server, domain),
+                    &Answer::inform(request, arrival.server, facts),
                 )?
             }
         };
@@ -298,7 +307,11 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
-        let domain = domain_choice(&view.zones(network).await?).domain();
+        let facts = network_facts(
+            &view.zones(network).await?,
+            &view.dhcp_options(network).await?,
+            notes,
+        );
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
@@ -373,7 +386,7 @@ impl<E: Egress> Decider<E> {
         self.send(
             arrival,
             request,
-            &Answer::offer(request, arrival.server, offered, lease, domain),
+            &Answer::offer(request, arrival.server, offered, lease, facts),
         )
     }
 
@@ -410,7 +423,11 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
-        let domain = domain_choice(&view.zones(network).await?).domain();
+        let facts = network_facts(
+            &view.zones(network).await?,
+            &view.dhcp_options(network).await?,
+            notes,
+        );
         let reserved = view
             .lookup_binding_on_interface(network, arrival.namespace, arrival.ifname, client)
             .await?;
@@ -452,7 +469,7 @@ impl<E: Egress> Decider<E> {
                 address: wanted,
                 lease,
                 name: asked_to_be_called(request, network, accepts_names, notes),
-                domain,
+                facts,
             },
             notes,
         )
@@ -480,7 +497,7 @@ impl<E: Egress> Decider<E> {
             address,
             lease,
             name,
-            domain,
+            facts,
         } = grant;
 
         match self
@@ -503,7 +520,7 @@ impl<E: Egress> Decider<E> {
                 self.send(
                     arrival,
                     request,
-                    &Answer::acknowledge(request, arrival.server, address, lease, domain, echoed),
+                    &Answer::acknowledge(request, arrival.server, address, lease, facts, echoed),
                 )
             }
             // Another client holds it in this network. The client is
@@ -559,7 +576,11 @@ impl<E: Egress> Decider<E> {
         let configured = view.network(network).await?;
         let accepts_names = accepts_client_names(&configured);
         let lease = lease_time(network, configured)?;
-        let domain = domain_choice(&view.zones(network).await?).domain();
+        let facts = network_facts(
+            &view.zones(network).await?,
+            &view.dhcp_options(network).await?,
+            notes,
+        );
         drop(view);
 
         let asked = asked_to_be_called(request, network, accepts_names, notes);
@@ -590,7 +611,7 @@ impl<E: Egress> Decider<E> {
                 self.send(
                     arrival,
                     request,
-                    &Answer::acknowledge(request, arrival.server, address, lease, domain, echoed),
+                    &Answer::acknowledge(request, arrival.server, address, lease, facts, echoed),
                 )
             }
             // The two refusals an identity can decide: no live lease,
@@ -626,7 +647,7 @@ impl<E: Egress> Decider<E> {
                                 address,
                                 lease,
                                 name: asked,
-                                domain,
+                                facts,
                             },
                             notes,
                         )
@@ -695,22 +716,37 @@ impl<E: Egress> Decider<E> {
         drop(view);
 
         let held_here = holder.as_ref().is_some_and(|holder| {
-            holder.origin == NameOrigin::Lease && holder.addresses == [address]
+            holder.origin == NameOrigin::Lease && holder.addresses() == [address]
         });
         if !held_here {
             notes.push(Note::ClientNameNotGiven {
                 network: network.to_owned(),
                 name: asked.to_owned(),
                 detail: match &holder {
+                    // The records and not the addresses: a label an
+                    // operator took with an alias or a text record
+                    // holds no address, and a note that said "at "
+                    // with nothing after it would be a note that told
+                    // an operator less than the store knew.
                     Some(holder) => format!(
-                        "this network answers with it from a {} at {}",
+                        "this network answers with it from a {}, holding {}",
                         holder.origin,
                         holder
-                            .addresses
+                            .records
                             .iter()
-                            .map(ToString::to_string)
+                            .map(|record| format!("{} {}", record.record_type(), record.rdata()))
                             .collect::<Vec<_>>()
                             .join(", ")
+                    ),
+                    // A label every zone this network publishes
+                    // derives a name from. The store holds it back
+                    // from every projection rather than answering
+                    // with one, so saying nobody holds it would be
+                    // true and would leave an operator looking for a
+                    // collision that is not there.
+                    None if is_derived_label(asked) => format!(
+                        "every zone of this network derives {asked}.<suffix> itself, so no \
+                         client is given the label"
                     ),
                     // Nobody holds it and this client was not given
                     // it either, which is what a network that stopped
@@ -989,6 +1025,30 @@ fn lease_time(network: &str, configured: Option<Network>) -> Result<LeaseSeconds
     })?;
 
     Ok(LeaseSeconds::new(found.lease_seconds)?)
+}
+
+/// What `network`'s own rows say an answer from it carries.
+///
+/// One function because the two parts are carried together on every
+/// answer that describes a configuration, and because an answer built
+/// from one network's zones and another's option values would be an
+/// answer nobody could reconstruct afterwards.
+///
+/// Both lists are read per request, like every other option, and
+/// through one view so that the suffix and the option values come
+/// from one position in the store's order rather than from two.
+/// Nothing is remembered between packets, which is what keeps this
+/// front-end free of per-network state of its own.
+///
+/// A function of the two lists rather than of the view, because a
+/// `ReadHandle` is `Send` and not `Sync`: a borrow of one cannot
+/// cross the await points of a task the daemon spawns, and the rows
+/// can.
+fn network_facts(zones: &[Zone], options: &[DhcpOption], notes: &mut Vec<Note>) -> NetworkFacts {
+    NetworkFacts::new(
+        domain_choice(zones).domain(),
+        configured_options(options, notes),
+    )
 }
 
 /// Why `wanted` is not an address this network may hand a client that

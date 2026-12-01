@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// above it is refused. Adding a migration raises this, in the same
 /// commit, and the test at the foot of this file is what notices if
 /// only one of the two happened.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// One step from the version below it to its own.
 struct Migration {
@@ -87,6 +87,18 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: include_str!("migrations/0012_reverse_names.sql"),
+    },
+    Migration {
+        version: 13,
+        sql: include_str!("migrations/0013_dhcp_options.sql"),
+    },
+    Migration {
+        version: 14,
+        sql: include_str!("migrations/0014_record_types.sql"),
+    },
+    Migration {
+        version: 15,
+        sql: include_str!("migrations/0015_forward_names.sql"),
     },
 ];
 
@@ -356,13 +368,27 @@ mod tests {
             .unwrap();
         assert_eq!(hostname, None);
 
-        // And each of them publishes no names, which is what a
-        // database written before zones existed honestly reads as:
-        // the tables are there, so a read of them answers rather than
-        // failing, and an operator who wants a zone writes one. A
-        // migration that invented a zone for an existing network would
-        // be a migration publishing a name space nobody asked for.
-        for table in ["zone", "static_record", "upstream_resolver"] {
+        // And each of them publishes no names, configures no option
+        // values and forwards none of its own names, which is what a
+        // database written before any of those existed honestly reads
+        // as: the tables are there, so a read of them answers rather
+        // than failing, and an operator who wants a zone, an option or
+        // an exception writes one. A migration that invented a zone for
+        // an existing network would be a migration publishing a name
+        // space nobody asked for; one that invented an option value
+        // would be answering clients with a router or a resolver nobody
+        // configured, while the derived answer those two codes already
+        // had is the right one wherever the gateway is the server; and
+        // one that invented a forwarded name would be sending a name
+        // out of a network that had been told it was authoritative for
+        // it.
+        for table in [
+            "zone",
+            "static_record",
+            "upstream_resolver",
+            "dhcp_option",
+            "forward_name",
+        ] {
             let rows: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                     row.get(0)
@@ -380,11 +406,12 @@ mod tests {
         // because that is how a snapshot and an event of one write are
         // compared, and a key has to sit where the writer puts it
         // rather than merely be present. The last migration that
-        // rewrote these states is three versions back now, and this
-        // version's rewrites nothing at all -- it adds an index -- so
-        // what these two assertions say is that the states came through
-        // the upgrade exactly as they were written. The test below
-        // starts from before the rewrites and is about those.
+        // rewrote these states is five versions back now, and this
+        // version rewrites a *table* rather than anything in the log
+        // -- so what these two assertions say is that the states came
+        // through the upgrade exactly as they were written. The test
+        // below starts from before the rewrites and is about those,
+        // and the one after it is about the table rebuild.
         let states: Vec<Option<String>> = connection
             .prepare("SELECT state FROM event_log WHERE kind = 'network' ORDER BY seq")
             .unwrap()
@@ -424,6 +451,372 @@ mod tests {
             Some(
                 r#"{"network":"alpha","address":167772170,"holder_kind":"mac","holder_value":"aa:bb:cc:dd:ee:ff","lease_id":0,"acquired_at":1700000000,"expires_at":1700043200,"hostname":null,"written_by":"peer:0"}"#
             )
+        );
+    }
+
+    #[test]
+    fn the_records_a_table_rebuild_found_are_the_records_it_left() {
+        // The one migration here that rebuilds a table rather than
+        // adding one, because SQLite cannot alter a CHECK. A rebuild
+        // is the step where rows go missing, come back with the wrong
+        // bookkeeping, or lose the index that was dropped with the
+        // table, and none of those would fail any other test: the
+        // widened column would work perfectly for records written
+        // afterwards.
+        //
+        // Two networks holding the same name at different addresses,
+        // which is this suite's standing shape and the one where a
+        // rebuild that joined the rows wrongly would be visible.
+        let store = TempStore::new("record-types");
+        // The version before the rebuild, pinned rather than relative
+        // to the declared one. `SCHEMA_VERSION - 1` was right while
+        // the rebuild was the last migration, and the next migration
+        // after it would have quietly made this test apply the rebuild
+        // itself with the engine and then assert that opening the
+        // database changed nothing -- a test that passes without
+        // exercising what it is named for.
+        let previous = 13;
+
+        {
+            let connection = Connection::open(store.path()).unwrap();
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .unwrap();
+
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= previous) {
+                connection.execute_batch(migration.sql).unwrap();
+            }
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {previous};"))
+                .unwrap();
+
+            connection
+                .execute_batch(
+                    "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
+                     INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+                     VALUES ('alpha', 'lan', 600, 0, 'peer:0'),
+                            ('beta', 'lan', 600, 0, 'peer:0');
+                     INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 3, 'peer:1000'),
+                            ('alpha', 'printer.lan', 'a', '10.0.0.6', 4, 'peer:1000'),
+                            ('beta', 'printer.lan', 'a', '10.0.0.7', 5, 'peer:1001');",
+                )
+                .unwrap();
+        }
+
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let connection = Connection::open(store.path()).unwrap();
+
+        // Every row, with its bookkeeping: the position it was written
+        // at and who wrote it are columns a copy could silently drop
+        // or shift, and a record whose cursor moved would move its
+        // zone's serial with it.
+        let rows: Vec<(String, String, String, i64, String)> = connection
+            .prepare(
+                "SELECT network, name, rdata, cursor_seq, written_by FROM static_record
+                 ORDER BY network, rdata",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "alpha".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.5".to_owned(),
+                    3,
+                    "peer:1000".to_owned()
+                ),
+                (
+                    "alpha".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.6".to_owned(),
+                    4,
+                    "peer:1000".to_owned()
+                ),
+                (
+                    "beta".to_owned(),
+                    "printer.lan".to_owned(),
+                    "10.0.0.7".to_owned(),
+                    5,
+                    "peer:1001".to_owned()
+                ),
+            ]
+        );
+
+        // The index the drop took with it is back. Named rather than
+        // counted, because a reverse query that fell back to a scan
+        // would answer correctly and only slowly -- which is exactly
+        // the kind of regression no other test would notice.
+        let index: Option<String> = connection
+            .query_row(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'static_record' AND name = ?1",
+                ["static_record_by_rdata"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index.as_deref(), Some("static_record_by_rdata"));
+
+        // The widened constraint is the point of the rebuild, and the
+        // narrowing it kept is the other half: three types in and a
+        // fourth refused.
+        for (kind, rdata) in [("cname", "host.lan"), ("txt", "\"hello\"")] {
+            connection
+                .execute(
+                    "INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'www.lan', ?1, ?2, 6, 'peer:1000')",
+                    rusqlite::params![kind, rdata],
+                )
+                .unwrap_or_else(|error| panic!("the rebuilt table refused {kind}: {error}"));
+        }
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'www.lan', 'aaaa', '::1', 7, 'peer:1000')",
+                    [],
+                )
+                .is_err(),
+            "the rebuilt table accepted a type nothing answers"
+        );
+
+        // And the child relationship survived: a network whose records
+        // are configured still refuses to be deleted, rather than
+        // taking a name space with it.
+        assert!(
+            connection
+                .execute("DELETE FROM network WHERE name = 'alpha'", [])
+                .is_err(),
+            "the rebuilt table lost its foreign key"
+        );
+    }
+
+    /// One row in every table that carries a foreign key, with the
+    /// parents they need.
+    ///
+    /// Hand written rather than driven through the store's own writes,
+    /// because what is under test is the schema the migrations leave
+    /// and not the operations: a row inserted with SQL reaches the
+    /// table whatever the code above it believes about it.
+    const ONE_ROW_EACH: &str = "
+        INSERT INTO network (name, cursor_seq) VALUES ('alpha', 1);
+        INSERT INTO token (id, name, secret_sha256, all_networks, minted_by, minted_at)
+        VALUES ('token', 'a token', 'sha', 1, 'operator', 1700000000);
+
+        INSERT INTO attachment (namespace, ifname, network, cursor_seq)
+        VALUES ('default', 'eth0', 'alpha', 2);
+        INSERT INTO address_range (network, name, first_address, last_address, cursor_seq)
+        VALUES ('alpha', 'pool', 167772160, 167772170, 3);
+        INSERT INTO binding
+            (network, selector_kind, selector_value, address, hostname, cursor_seq)
+        VALUES ('alpha', 'mac', 'aa:bb:cc:dd:ee:ff', 167772161, 'kettle', 4);
+        INSERT INTO lease
+            (network, address, holder_kind, holder_value, lease_id, acquired_at,
+             expires_at, cursor_seq)
+        VALUES ('alpha', 167772162, 'mac', 'aa:bb:cc:dd:ee:00', 1, 1700000000, 1700043200, 5);
+        INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+        VALUES ('alpha', 'lan', 600, 6, 'peer:0');
+        INSERT INTO static_record (network, name, type, rdata, cursor_seq, written_by)
+        VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 7, 'peer:0');
+        INSERT INTO upstream_resolver (network, address, cursor_seq, written_by)
+        VALUES ('alpha', 134744072, 8, 'peer:0');
+        INSERT INTO dhcp_option (network, code, value, cursor_seq, written_by)
+        VALUES ('alpha', 6, '10.0.0.1', 9, 'peer:0');
+        INSERT INTO forward_name (network, name, address, cursor_seq, written_by)
+        VALUES ('alpha', 'printer.lan', 134744072, 10, 'peer:0');
+        INSERT INTO token_network (token, network) VALUES ('token', 'alpha');
+        INSERT INTO token_capability (token, capability) VALUES ('token', 'read');
+    ";
+
+    #[test]
+    fn every_foreign_key_the_chain_leaves_points_at_the_table_it_names() {
+        // The guard for the hazard 0014's comment warns about, which
+        // nothing else here would catch. SQLite cannot drop a CHECK,
+        // so a migration that changes one rebuilds the table, and
+        // step two of the documented procedure -- `PRAGMA
+        // foreign_keys=OFF` -- is one the applier cannot take: the
+        // pragma is a no-op inside a transaction. With enforcement
+        // left on, `ALTER TABLE ... RENAME` rewrites the REFERENCES
+        // clauses that name the table being renamed, in every other
+        // table, to name its new name. A rebuild that renames the old
+        // table out of the way therefore leaves every child of it
+        // referencing a table that is about to be dropped, and
+        // nothing says so: the schema is wrong and every existing
+        // test still passes, because the tables are correct for as
+        // long as nobody writes to them.
+        //
+        // Which is why this populates rather than only checks. A
+        // child table with no rows is reported clean by
+        // `foreign_key_check` even when its parent does not exist, so
+        // an empty database would assert nothing. With a row in each,
+        // the two shapes the mistake takes are both caught: a
+        // reference to a table that is gone fails the insert itself,
+        // and a reference to one that exists and is wrong -- a `_new`
+        // table left in place -- fails the check.
+        //
+        // The list of tables is read out of the schema and asserted
+        // non-empty row by row, so that a table added with a foreign
+        // key and not added to `ONE_ROW_EACH` fails here rather than
+        // being a table this guard silently stops covering.
+        let store = TempStore::new("foreign-keys");
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(database);
+
+        let connection = Connection::open(store.path()).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        connection.execute_batch(ONE_ROW_EACH).unwrap();
+
+        // Table and parent, which is the pair that names the mistake.
+        // The row id between them is not read: a table without one
+        // reports it as null.
+        let mut statement = connection.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "a foreign key does not point at the table it names: {violations:?}"
+        );
+        drop(statement);
+
+        let mut statement = connection
+            .prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'table'
+                    AND EXISTS (SELECT 1 FROM pragma_foreign_key_list(name))
+                  ORDER BY name",
+            )
+            .unwrap();
+        let children: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(statement);
+
+        assert!(
+            !children.is_empty(),
+            "no table carries a foreign key, so the check above asserted nothing"
+        );
+        for table in &children {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(
+                rows > 0,
+                "{table} carries a foreign key and holds no row, so the check above says \
+                 nothing about it -- give it one in ONE_ROW_EACH"
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_from_before_a_home_lan_opens_with_both_of_its_tables_empty() {
+        // Twelve is the schema a build before any of this work would
+        // have left: zones and records and reverse names, and nothing
+        // about a DHCP option value or a name sent upstream from
+        // inside a zone. What has to be true of such a database is
+        // that it opens, that the two tables added since answer a
+        // read rather than failing one, and that nothing in it had to
+        // be written by an operator to get there -- a daemon upgraded
+        // in place serves exactly what it served before.
+        //
+        // Pinned to twelve rather than written relative to the
+        // declared version, because that is the claim: this is the
+        // database a release made, and it stays the one worth opening
+        // however many migrations land afterwards.
+        let store = TempStore::new("before-a-home-lan");
+        let before = 12;
+
+        {
+            let connection = Connection::open(store.path()).unwrap();
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .unwrap();
+
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= before) {
+                connection.execute_batch(migration.sql).unwrap();
+            }
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {before};"))
+                .unwrap();
+
+            // Two networks publishing the same name at different
+            // addresses, which is this suite's standing shape: the
+            // rebuild between then and now runs over these rows.
+            connection
+                .execute_batch(
+                    "INSERT INTO network (name, cursor_seq) VALUES ('alpha', 0), ('beta', 0);
+                     INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+                     VALUES ('alpha', 'lan', 600, 1, 'peer:0'),
+                            ('beta', 'lan', 600, 2, 'peer:0');
+                     INSERT INTO static_record
+                         (network, name, type, rdata, cursor_seq, written_by)
+                     VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 3, 'peer:1000'),
+                            ('beta', 'printer.lan', 'a', '10.0.0.6', 4, 'peer:1000');",
+                )
+                .unwrap();
+        }
+
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let connection = Connection::open(store.path()).unwrap();
+
+        // Both of the tables added since are there and empty. An
+        // option value invented here would answer a client with a
+        // router nobody configured, and a forwarded name invented here
+        // would send a name out of a network that had been told it was
+        // authoritative for it.
+        for table in ["dhcp_option", "forward_name"] {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or_else(|error| panic!("reading {table}: {error}"));
+            assert_eq!(rows, 0, "{table}");
+        }
+
+        // And what the database already held is still exactly what it
+        // held, each row with the position it was written at.
+        let records: Vec<(String, String, i64)> = connection
+            .prepare("SELECT network, rdata, cursor_seq FROM static_record ORDER BY network, rdata")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            records,
+            vec![
+                ("alpha".to_owned(), "10.0.0.5".to_owned(), 3),
+                ("beta".to_owned(), "10.0.0.6".to_owned(), 4),
+            ]
         );
     }
 

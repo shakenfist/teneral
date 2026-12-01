@@ -118,6 +118,13 @@ pub(crate) const BETA_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 12);
 /// The lease time either network gives out.
 pub(crate) const LEASE_SECONDS: i64 = 43200;
 
+/// The address the interface either network is served on carries, and
+/// so what `ns.lan` answers with in both.
+///
+/// The same address in both, like everything else about these two
+/// networks: what tells them apart is which socket a query arrived on.
+pub(crate) const SERVER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
 /// The prefix the interface either network is served on carries.
 ///
 /// The same prefix in both, which is the point: the two networks are
@@ -125,7 +132,7 @@ pub(crate) const LEASE_SECONDS: i64 = 43200;
 /// them apart. `10.0.0.11` reverses to the same name in both, and the
 /// answer must differ.
 pub(crate) fn prefix() -> Prefix {
-    Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("a /24 in the test's own text")
+    Prefix::new(SERVER_ADDRESS, 24).expect("a /24 in the test's own text")
 }
 
 /// A name no zone here publishes, used for everything about forwarding.
@@ -280,6 +287,32 @@ impl Lab {
             .expect("a static record");
     }
 
+    /// Write an alias an operator configured.
+    pub(crate) async fn alias(&self, network: &str, name: &str, target: &str) {
+        self.store
+            .create_static_record(
+                &operator(),
+                network,
+                name,
+                &RecordData::Cname(target.to_owned()),
+            )
+            .await
+            .expect("an alias");
+    }
+
+    /// Write a text record an operator configured.
+    pub(crate) async fn text(&self, network: &str, name: &str, strings: &[&str]) {
+        self.store
+            .create_static_record(
+                &operator(),
+                network,
+                name,
+                &RecordData::Txt(strings.iter().map(|string| (*string).to_owned()).collect()),
+            )
+            .await
+            .expect("a text record");
+    }
+
     /// Give a client in `network` a reservation carrying a host name.
     pub(crate) async fn binding(
         &self,
@@ -350,6 +383,15 @@ impl Lab {
             .expect("an upstream resolver");
     }
 
+    /// Have `network` send `name`, and everything beneath it, to the
+    /// resolver at `address` instead of answering it out of its zone.
+    pub(crate) async fn forward(&self, network: &str, name: &str, address: Ipv4Addr) {
+        self.store
+            .create_forward_name(&operator(), network, name, address)
+            .await
+            .expect("a forwarded name");
+    }
+
     /// Both networks served at once, each on a socket of its own.
     ///
     /// One catalog and one server per network, which is the arrangement
@@ -359,13 +401,13 @@ impl Lab {
     pub(crate) async fn serve(&self) -> Served {
         Served {
             alpha: Listener::new(
-                catalog_for(&self.store(), ALPHA, prefix())
+                catalog_for(&self.store(), ALPHA, SERVER_ADDRESS, prefix())
                     .await
                     .expect("a catalog"),
             )
             .await,
             beta: Listener::new(
-                catalog_for(&self.store(), BETA, prefix())
+                catalog_for(&self.store(), BETA, SERVER_ADDRESS, prefix())
                     .await
                     .expect("a catalog"),
             )
@@ -518,6 +560,53 @@ impl Reply {
     /// The time to live the authority section's SOA carries.
     pub(crate) fn authority_ttl(&self) -> u32 {
         self.message.authorities[0].ttl
+    }
+
+    /// The owner names in the answer section, in order.
+    ///
+    /// In order and not sorted, because the order is what a chase
+    /// asserts: a client following a chain reads the records in the
+    /// order they arrive.
+    pub(crate) fn answer_names(&self) -> Vec<String> {
+        self.message
+            .answers
+            .iter()
+            .map(|record| record.name.to_ascii())
+            .collect()
+    }
+
+    /// The targets of the answer section's alias records, in order.
+    pub(crate) fn cname_targets(&self) -> Vec<String> {
+        self.message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::CNAME(target) => Some(target.to_ascii()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The character-strings of the answer section's text records,
+    /// one list per record.
+    ///
+    /// A list of lists and not a flat list, because one record holding
+    /// two strings and two records holding one each are different
+    /// answers and this is the distinction the type exists to make.
+    pub(crate) fn txt_strings(&self) -> Vec<Vec<String>> {
+        self.message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::TXT(text) => Some(
+                    text.txt_data
+                        .iter()
+                        .map(|string| String::from_utf8_lossy(string).into_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The time to live every record in the answer section carries,

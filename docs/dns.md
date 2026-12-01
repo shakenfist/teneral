@@ -16,8 +16,9 @@ that network's own resolvers or refuses. It reads the binding store
 and writes nothing at all.
 
 It does not do DNSSEC, AAAA, zone transfer, DNS over TLS or DNS over
-HTTPS, and it answers no record type but the address records a zone
-holds. Each is covered in [the limits](#the-limits) with the reason.
+HTTPS, and it answers three record types in a zone: address records,
+aliases and text records. Each is covered in [the limits](#the-limits)
+with the reason.
 
 ## A query is a store read
 
@@ -100,8 +101,8 @@ is `sock-same-address-port-needs-bindtodevice`, and it was measured in
 the lab rather than here, because the build container has one
 interface.
 
-A catalog holds four kinds of entry, and the order they are registered
-in is the rule for the two that can collide:
+A catalog holds five kinds of entry, and the order they are registered
+in is the rule for the ones that can collide:
 
 1. the reverse name spaces of private, shared and link-local address
    space, denied locally and never forwarded;
@@ -110,29 +111,42 @@ in is the rule for the two that can collide:
    that it wins where the two are the same name, because its answer is
    the specific one and theirs is the catch-all;
 3. one handler per zone the network publishes, at that zone's suffix;
-4. the root: the single-label guard and, behind it, this network's
+4. one forwarder per name the network sends out of its own zones, at
+   that name -- deeper than the zone it sits in, which is what lets the
+   label walk reach it first;
+5. the root: the single-label guard and, behind it, this network's
    forwarder -- and only where the network has upstream resolvers.
 
-**What the catalog reads, and when.** The zone *list* and the upstream
-resolvers, once, when it is built; the records inside those zones
-never, because each handler reads them per query. Two consequences
-follow. A zone whose TTL changed, or which was removed altogether, is
-answered correctly with nothing rebuilt -- the handler reads the row
-per query, and a missing row is a refusal. But a zone *added* after
-the daemon started has no handler until the daemon is restarted,
-because the suffix it would be registered at is the one thing a query
-has to be routed by before any store read can happen. The same bound
-applies to an upstream resolver added or removed: it is the root entry
-that changes, and that entry is routing too.
+**What the catalog reads, and when.** The zone *list*, the upstream
+resolvers and the forwarded names, once, when it is built; the records
+inside those zones never, because each handler reads them per query. Two
+consequences follow. A zone whose TTL changed, or which was removed
+altogether, is answered correctly with nothing rebuilt -- the handler
+reads the row per query, and a missing row is a refusal. But a zone
+*added* after the daemon started has no handler until the daemon is
+restarted, because the suffix it would be registered at is the one thing
+a query has to be routed by before any store read can happen. The same
+bound applies to an upstream resolver added or removed, which is the
+root entry changing, and to a forwarded name added or removed, which is
+which handler a name reaches changing: both are routing too. **A name
+configured to be forwarded while the daemon is running is therefore
+answered out of the zone, as though nothing had been configured, until
+the daemon restarts.** The daemon's startup line names the forwarded
+names it started with, which is how a daemon that knows about one is
+told from a daemon that does not.
 
 ## What is answered, and what is forwarded
 
 | A query for | Answer |
 |-------------|--------|
-| An address record of a name one of the network's zones publishes | The addresses, authoritatively. `ANY` is answered as an address query, an address record being the only type a name below a zone's apex can hold. |
+| An address record of a name one of the network's zones publishes | The addresses, authoritatively. Where the name is an alias, the alias and then what it leads to. See [aliases and text records](#aliases-and-text-records). |
+| A text record of such a name | Its character-strings, authoritatively. |
+| `ANY` at such a name | Every record the name holds, which for an alias is the alias alone. |
 | A type a published name does not hold | NOERROR, an empty answer section, and the zone's SOA in the authority section. See [NODATA against NXDOMAIN](#nodata-against-nxdomain). |
 | A name inside one of the zones that nothing holds | An authoritative NXDOMAIN with the zone's SOA, never forwarded. |
 | The SOA of a zone's apex | The derived SOA. See [the zone](#the-zone-and-what-is-derived-from-it). |
+| The NS of a zone's apex | `ns.` in front of the suffix, and an address query for that name answers the address of the interface the query arrived on. See [the apex NS](#the-apex-ns). |
+| A name an operator configured to be forwarded, or a name beneath one | Forwarded to the resolvers configured for that name, never answered from the zone. See [a name forwarded out of a zone](#a-name-forwarded-out-of-a-zone). |
 | A PTR of an address the arrival interface serves | The name that network calls it, or an authoritative NXDOMAIN. Never forwarded either way. See [reverse queries](#reverse-queries). |
 | A PTR of private, shared or link-local space the interface does not serve | An authoritative NXDOMAIN, nothing sent. |
 | A name of a single label | NXDOMAIN, nothing sent. |
@@ -220,6 +234,7 @@ noticing:
 | What | Derived from |
 |------|--------------|
 | The apex's SOA names | The suffix itself. |
+| The apex's NS, and its address | `ns.` in front of the suffix, and the arrival interface's address. |
 | The SOA's four timers | Fixed values. |
 | The SOA's serial | The store's own order. |
 | Which zone publishes a name | The label walk: the most specific of the network's zones that the name falls inside. |
@@ -257,10 +272,104 @@ observed emitting (`dns-authoritative-zone-soa-fields`), and a
 measured value and an invented one cost the same while only one of
 them has a row.
 
+The SOA's MNAME is the apex and the NS record names `ns.` in front of
+it, which are two names for one server. The reference implementation
+builds both from one configured name, so its MNAME and the NS follow
+each other (`dns-authoritative-apex-ns-follows-the-auth-server-name`,
+which also corrects the reading of the SOA row above as a rule rather
+than as the one configuration it measured). They are deliberately not
+aligned here: nothing consumes MNAME, there being no transfer, no
+secondary and no notify, and the SOA's shape is itself a measured
+comparison.
+
 Nothing secondary exists to consume a refresh or a retry, so these are
 the fields of a record that has to be well-formed rather than
 parameters anybody tunes. A zone that one day needs them tunable gains
 columns then, driven by the consumer that asked.
+
+### The apex NS
+
+A zone's apex answers NS with `ns.<suffix>`, and an address query for
+that name answers the address of the interface the query arrived on --
+the same address option 3 and option 6 default to. Nothing is
+configured and nothing can disagree: there is one host answering a
+teneral zone, the daemon the query reached. A SOA answer carries the NS
+in its authority section, which is the shape the reference was
+measured emitting. The apex's own NS cannot be overridden, the store
+holding no NS type.
+
+The address is another matter, because `ns.<suffix>` is a name inside
+the zone and four things can stand at a name. What answers there is
+what decides whether the delegation this zone publishes leads back to
+a server or nowhere, so the precedence is worth stating in full.
+
+A **static record holding an address** wins, as it does for every
+other name in the zone: a record an operator configured and no query
+is answered from is the silent drop this project's premises start
+from. A record holding **no** address does not remove the derived one
+-- a text record at `ns.<suffix>` is answered for TXT and the derived
+address is answered for A -- because an all-or-nothing precedence
+there answers NODATA for the address while the apex goes on naming the
+name, which is the lame delegation the derived record exists to avoid.
+An **alias** is the one shape left alone: RFC 1034 section 3.6.2
+allows nothing beside a CNAME, so the chase answers it and nothing is
+added. An NS record pointing at an alias is forbidden by RFC 2181
+section 10.3, and a teneral zone whose `ns.<suffix>` is an alias is
+that configuration; the daemon answers it as written rather than
+correcting it.
+
+A **binding's or a client's projected name** never stands there. The
+store publishes no projection at a label a zone derives a name from --
+`ns` and `hostmaster`, in every zone a network publishes -- which
+matters most for a network that accepts client names, where the label
+arrives in option 12 of an unauthenticated DHCPv4 packet: a client
+called `ns` would otherwise answer under the name the zone publishes
+as its name server, and a resolver that followed the delegation would
+reach the client. It is decided in the store rather than here because
+a projected name is answered forwards and backwards out of one
+precedence, and a front-end that held the name back only forwards
+would still have handed the client the name in a PTR. The lease or
+binding row still records the name the client asked for; what the
+reservation changes is what is answered with, which is why it applies
+to a zone published after the row was written.
+
+A **forwarded name** at `ns.<suffix>`, and a **zone** published at it,
+both take the name -- the catalog's walk reaching either in front of
+the zone that derives it -- and neither write path can refuse one: the
+derived name is not a row, so there is nothing for the collision rules
+below to compare against. An operator who forwards or re-delegates
+that name has taken the zone's own name server out of its zone, and
+the delegation is lame until they stop.
+
+The NS record itself compares with the reference implementation: a
+declared zone's apex NS follows the configured server name, and a
+domain it merely serves locally has no apex NS at all
+(`dns-local-domain-has-no-apex-ns`). **The address does not.** The
+reference publishes an apex NS naming a host inside its own zone and
+then answers NXDOMAIN for that host
+(`dns-authoritative-zone-does-not-answer-for-its-own-ns`), so its
+delegation is lame by construction. Answering for `ns.<suffix>` is a
+deliberate improvement rather than a reproduction, and the rig
+compares the NS record while declaring the address divergent.
+
+**The improvement is one-directional.** The reverse probe answers out
+of what the store holds, and this name is derived from a suffix rather
+than written, so a PTR for the interface's own address is an
+authoritative denial unless a row happens to hold that address under
+some other name. The two views of this one name disagree on purpose: a
+network publishing both `lan` and `guest.lan` derives two such hosts
+with an equal claim on the one address, and there is no row to break
+the tie with -- which is the same thing the forward side resolves by
+publishing a label under *every* zone, an answer a single reverse name
+cannot give. A resolver checking a delegation forward finds the
+address it needs; one checking it in reverse finds nothing. It is in
+[the limits](#the-limits).
+
+**Both reverse zones answer the apex SOA and NS with nothing.** There
+is no configured suffix to derive a name from, a name borrowed from one
+of the network's forward zones would be a claim nobody made, and an NS
+would put an authority record in every reverse denial, where the empty
+authority section is a measured comparison.
 
 ### The serial, and the way it is wrong
 
@@ -311,6 +420,8 @@ this project is arranged against expressed as configuration.
 
 ```
 teneral create-static-record lab printer.lan a 10.0.0.31
+teneral create-static-record lab print.lan cname printer.lan
+teneral create-static-record lab note.lan txt "hello"
 ```
 
 **A projected record is computed when a query asks for it and is never
@@ -330,6 +441,197 @@ The front-end's view of the store is read-only, which makes that
 structural rather than a rule somebody remembers: a query never
 creates a record, never extends a lease and never writes an event. A
 write method called from `teneral-dns` does not compile.
+
+### Aliases and text records
+
+A static record has one of three types, and the canonical form of its
+data is what the store keeps, so one record cannot be written as two
+rows.
+
+An address record's data is the dotted quad. An alias's is a target
+name, lower case with no trailing dot, which is deliberately **not**
+required to be inside any of the network's zones: a target outside them
+is the case a chase stops at. A text record's is RFC 1035 section 5.1's
+presentation form of its character-strings -- each quoted, separated by
+one space, with `\` and `"` the two escapes -- so `hello`, `"hello"`
+and `  hello  ` are one record, `"one" "two"` is one record holding two
+strings, and `"one two"` is one holding a space
+(`dns-txt-rdata-is-character-strings`). A string over 255 octets is
+refused naming the bound, a record with no string is refused, and a
+control character anywhere is refused rather than escaped, since a
+newline in a record is how one log line becomes two.
+
+**A name that holds an alias holds nothing else.** RFC 1034 section
+3.6.2 allows no other data at a node with a CNAME, so the write path
+refuses an alias at a name holding a record of another type, a record
+of another type at a name holding an alias, and a second alias, each
+refusal citing the section and naming the type already held. An alias
+at a zone's own apex is refused by the same sentence and not by the
+same read: the apex answers the two records nobody wrote, so the
+collision is with the derived SOA and NS rather than with a row, and
+what the write path compares against there is the suffix. An address
+record or a text record at an apex is ordinary. The
+precedence between sources is the other half: an alias is an operator's
+record, so it wins over a binding's name and a lease's name at the same
+label exactly as an address record does, and the projection is not
+answered. A label an operator took with an alias or a text record is a
+label a client is not told it holds.
+
+**The chase.** A query for an address, or for any type but `CNAME` and
+`ANY`, at a name holding an alias is answered with the alias and then
+what it leads to, in one answer with `aa` set, with or without
+recursion requested. The reference implementation does the same within
+the names it holds (`dns-cname-chased-within-held-names`). Three rules
+bound it:
+
+- **Within one network's zones.** The chase reads each hop through the
+  network's own probe, so a target in the other network's zone is a
+  target this network does not hold, and a target on the public
+  internet is the forwarder's business. Where the target is not held
+  the alias comes back alone, NOERROR, not NXDOMAIN and not forwarded,
+  and the resolver asks again for the target
+  (`dns-cname-to-a-name-not-held-answered-alone`).
+- **At most eight aliases.** A chain longer than that is answered with
+  its first eight and logged naming the network, the zone, the alias,
+  the target and the bound. The number is teneral's own choice: the
+  reference has no small bound, chasing thirteen hops into a
+  fourteen-record answer, so this is a narrowing and the corpus case
+  declares it divergent so that moving the bound fails it. Eight is far
+  above any real configuration, and each hop is a store read, which is
+  what the bound limits.
+- **A loop is answered, not refused.** The chain up to the name that
+  closes it comes back with NOERROR and a log line. The reference never
+  answers a loop, because a configured loop stops it starting at all
+  (`dns-cname-loop-refused-at-startup`); teneral's records arrive one
+  at a time over an API, so there is no moment at which the whole graph
+  is in front of a validator. A truncated chain tells an operator where
+  the mistake is and SERVFAIL tells them nothing.
+
+An explicit `CNAME` query returns the alias alone and chases nothing.
+An address query for a name holding only a text record is NODATA, with
+the SOA in the authority section (`dns-txt-only-name-a-query-is-nodata`).
+A record the store accepted that the wire cannot carry is answered
+SERVFAIL with a sentence rather than left out of an answer silently.
+
+The cost was measured and is the argument for the design. On one
+worker, a static address record answered 3054 queries a second, a chase
+of one hop 3085, two hops 2838 and a chase cut at the bound of eight
+1817, against 1440 for a name inside a zone that nothing holds. So the
+worst case the bound permits is cheaper than the authoritative NXDOMAIN
+this front-end already ships. The processor was slower than the one the
+figures above were taken on, which is why the comparison that means
+something is between those rows and not against that table.
+
+### A name forwarded out of a zone
+
+Every miss inside a zone is an authoritative denial and is never
+forwarded, which is the correct default and the opposite of what one
+real shape needs: a certificate's challenge record is written into the
+public DNS at a name *inside* a suffix the network serves locally, so a
+renewal that cannot see its own challenge fails. A forwarded name is
+the exception.
+
+```
+teneral create-forward-name lab _acme-challenge.lan 1.1.1.1
+```
+
+The name, and every name beneath it at label boundaries, is sent to the
+resolvers configured for it instead of being answered from the zone.
+One name sent to two resolvers is two rows and reaches both. The
+deepest configured name covering a query wins, which is the library's
+own label walk and not a matcher this front-end wrote, and a name no
+row covers is denied exactly as before. It is a table beside the
+upstream resolvers rather than a nullable column on them, because a
+network's resolvers are where everything it is not authoritative for
+goes, and a named exception that beats a zone's authority is a
+different fact. Like a resolver it has no port, so the address is
+reached on port 53.
+
+What a row does *not* cover is as important. `_acme-challenge.<host>.<zone>`
+is not beneath `_acme-challenge.<zone>` -- it is the same first label
+under a different parent -- and is answered from the zone, so a
+per-host challenge name needs a row of its own. A name that merely ends
+in the same labels is not covered either
+(`dns-forward-override-matches-at-label-boundaries`).
+
+**Four names are refused on the write path**, and they are the whole
+of what "an exception carved out of a zone's authority" has to mean
+once a catalog routes by name.
+
+A name inside none of the network's zones: this table's job is to
+carve an exception out of a zone's authority, and which resolver a
+name outside every zone goes to is a different question the table
+does not answer. A name that *is* one of the zones' suffixes, which
+would cover the zone entire and leave every record in it unanswerable
+with nothing saying so; the refusal names the zone, because the remedy
+is to stop publishing the zone. A name a record of this network
+already stands at or beneath, since the forwarder is the deeper entry
+and is reached in front of the zone that record is answered from. And
+a name a zone of this network is published at or beneath, which is the
+same walk reaching the other kind of entry: a zone deeper than the
+forwarded name takes that subtree back from the forwarder, leaving the
+row naming a resolver no query for those names goes to -- the renewal
+this feature exists for, quietly failing for one host.
+
+At or beneath, in both of the last two, because a forwarder takes
+everything under its name and not only the name itself. Each of the
+four has a mirror on the other row's own write path, or the same pair
+of rows is reachable by writing them in the other order and the
+refusal protects nothing; the store's own page has the matrix. With
+all of them a forwarded name is strictly deeper than every zone this
+network publishes and has nothing of the network's beneath it, so it
+cannot collide with another catalog entry whichever order an operator
+writes in. A zone published *above* an existing forwarded name is
+accepted, and has to be: that is where an exception lives, and the row
+goes on being the deepest entry.
+
+A forwarded name reaches more than rows, and the write refusals above
+only cover rows. A name one label deeper than the suffix --
+`kettle.lan` under zone `lan` -- is exactly the shape a binding's or
+a client's name projects, and the catalog routes to the forwarder
+before any store read happens: that host's name leaves the box
+instead of being answered out of the zone. The forwarder winning is the same precedence a record has
+over a projection, explicit configuration beating a name computed per
+query, and it is the same collision the write path cannot refuse for
+the same reason -- the set of projected names changes with every lease,
+with nothing written in the record table. An operator who wants a label
+answered locally should not forward it; the derived labels above are
+the two where that choice is already made.
+
+**This is the one place a name from inside a zone leaves the box, so it
+is the one with the isolation argument.** A forwarded name configured
+in one network does not leave in the other, even where both publish the
+same suffix: the table leads with the network, the catalog is the
+socket's and each network has its own forwarder and its own cache. The
+test that holds it,
+`a_name_forwarded_in_one_network_is_not_forwarded_in_the_other`, gives
+two networks one suffix, puts the row in one only and a recording stub
+upstream behind each, and gives the second network the stub as an
+ordinary upstream resolver so that its denial cannot be mistaken for
+having nowhere to send. What it asserts is that the second stub was
+asked nothing. The first test of the set asserts the first stub's list
+of names by equality with exactly the configured name and a name
+beneath it, so a third name leaving fails it, and that a sibling, the
+same-first-label name under a different parent and a name the zone
+holds do not.
+
+**There is no reference behaviour to compare this against.** The
+reference's per-name override beat a domain it served merely locally
+and was not consulted at all once the suffix was declared a zone: the
+name answered with an authoritative NXDOMAIN and the zone's SOA while
+nothing reached the resolver
+(`dns-forward-override-ignored-in-a-declared-zone`). A teneral zone is
+a declared zone, so the evidence is the stub's record of which names it
+was asked, an assertion about the datagram that left and not about the
+answer that came back. In the lab the stub's list was exactly three
+names and the other network's stub was asked nothing.
+
+**A forwarded name added while the daemon runs has no handler until it
+restarts**, the bound zones and resolvers already have; see [what the
+catalog reads](#one-catalog-per-network-and-the-socket-is-what-picks-it).
+The operation says so in its own help, and the startup line names the
+forwarded names, printing an empty list rather than omitting it so that
+"none" is distinguishable from an older daemon.
 
 ### The lifetimes
 
@@ -508,7 +810,7 @@ reply, flags word `0x8180`, counts `0/0/1` whose one additional is the
 query's own EDNS OPT, and nothing forwarded
 (`dns-aaaa-for-a-only-is-nodata`). A zone's apex is answered the same
 way for a type it does not carry, because the apex exists whatever
-else the zone holds -- it holds the SOA.
+else the zone holds -- it holds the SOA and the NS.
 
 A name *inside* a zone that nothing holds is an **authoritative
 NXDOMAIN** with the zone's SOA, and it is never forwarded. There is
@@ -647,16 +949,44 @@ reading, from costing a task and a buffer indefinitely.
 At startup the daemon logs one line per served interface, naming the
 network that claimed it, the namespace, the address and prefix derived
 from it, the zone suffixes it publishes, how many upstream resolvers it
-forwards to, whether client names are accepted, and the port. That line
+forwards to, the names it forwards out of its own zones, whether client
+names are accepted, and the port. That line
 is the whole of where an answer comes from, made visible, and it is the
 first thing to read when a query was answered with something nobody
 expected. Everything in it is read when it is logged rather than
 remembered.
 
-Note that a zone or a resolver added while the daemon runs needs a
-restart to be served, where a record inside an existing zone does not;
+Note that a zone, a resolver or a forwarded name added while the daemon
+runs needs a restart to be served, where a record inside an existing zone does not;
 [one catalog per network](#one-catalog-per-network-and-the-socket-is-what-picks-it)
 says why.
+
+### When a server stops by itself
+
+Each served interface is two servers, one for its UDP socket and one
+for its TCP listener, each awaited by a task of its own. The library
+reports a dead socket only to whoever awaits the server, and a server's
+wait ends only when every socket it owns has ended, so one server
+holding both would leave a dead UDP socket unnoticed while the listener
+lived. A server that ends when nobody asked it to stop is a failure and
+stops the daemon, with a message naming the transport, the interface
+and the network, as a dead DHCPv4 socket does: a daemon that keeps
+handing out leases naming itself as the resolver while no resolver is
+running is worse than one that stopped. An ordinary `SIGTERM` is
+unchanged and silent about sockets.
+
+**The failure is noticed at the next read of the socket, not when it
+dies.** A socket destroyed from outside the process keeps its address
+and loses its interface binding, and reports nothing by itself; the
+error reaches the server on its next read. In the lab, with both UDP
+sockets destroyed by `ss -K`, the daemon was still running sixty
+seconds later with nothing sent to it and stopped one second after the
+next query. On a network where clients ask constantly that is prompt;
+on an idle one the window is bounded by whatever next asks a question.
+Closing it would mean polling a socket nobody is using, a cost on every
+served interface for a failure nothing yet notices, so it is not done,
+and a reader of the log should date the failure to the destroy and not
+to the line.
 
 ### What a running daemon reports
 
@@ -665,7 +995,9 @@ Four counters on the `diagnostics` operation
 queries forwarded, queries refused, and answers given authoritatively
 for a name outside the serving network's own name space. The first
 three partition every answer, so they add up to the queries that
-reached a socket. The fourth should always be zero, and one non-zero
+reached a socket. A forwarded name's answer counts as forwarded, and
+an answer to a query of one label as answered locally. The fourth
+should always be zero, and one non-zero
 reading is a defect in teneral rather than a misconfiguration.
 
 That last counter is weaker than the DHCPv4 counter it is named after,
@@ -688,12 +1020,11 @@ costs.
 | **AAAA and `ip6.arpa`** | IPv6 is out of this project, and the follow-on is its own plan. Note this is not the same as ignoring the type: an AAAA query for a name a zone holds is answered NODATA and not NXDOMAIN, which is the whole of [that section](#nodata-against-nxdomain). |
 | **Zone transfer, in either direction** | REFUSED rather than NOTIMP, because the server does implement the question and has been configured not to answer it, which is what a policy refusal is. There is no secondary and no notify, so a serial has no consumer. A transfer that worked would hand one network's whole name space to whoever asked. The reference refuses one too (`dns-zone-transfer-refused`). |
 | **DNS over TLS, DNS over HTTPS, QUIC, and any listener but port 53** | Each brings a TLS stack and its crypto provider into a tree that has none, for a transport no consumer has asked for. The absence is the supply-chain argument, and `cargo tree --workspace -e normal` is what proves it. |
-| **Any record type but an address record** | A static record's type is `a`, which is the only type a query here can be answered for. A record of a type nothing answers would be a configured answer that is silently never given. Adding one means adding it in three places in one commit -- the store's constraint, its record type and this front-end's answer -- and the first consumer to ask for CNAME, TXT or SRV is what should drive it. Related: a record name is letters, digits and hyphens, so an underscore label such as `_tcp` is refused, which SRV would need. |
-| **An apex NS record** | A zone's apex holds its SOA and nothing else, so an NS query at the apex is NODATA. The reference's declared authoritative zone was measured emitting one, so this is a divergence; it is tolerable only because nothing here delegates or transfers. |
+| **Any record type but an address record, an alias and a text record** | SRV and MX are not served, nor is anything else. A record of a type nothing answers would be a configured answer that is silently never given, so a type arrives in the same commit as its answer: the store's constraint, its record type and this front-end's answer. The first consumer to ask for SRV or MX is what should drive it. AAAA is missing for a different reason and has its own row. A record name may hold an underscore in any label, so the `_tcp` of an SRV name can be written; it is the type that is missing. A host name -- a binding's, a client's -- and a zone's suffix may not, because RFC 1123 section 2.1 restricts a host name entire, and a suffix that held one would make every host name the zone publishes one that cannot be a host name. |
 | **An upstream resolver with a port or a preference** | A resolver is keyed by network and address, so a network cannot forward to two resolvers at one address on different ports and cannot say which to prefer. Port 53 is what a deployment uses and no consumer has asked for another. It costs the tests something today: a stub upstream has to bind a distinct loopback address on port 53 rather than an ephemeral port. |
 | **An Extended DNS Error on a refusal** | The reference's REFUSED carries an EDNS Extended DNS Error of 14, "Not Ready", which tells a client *why* it was refused. Teneral sends the bare REFUSED, and the reason is the library rather than the choice: its EDNS option type has no variant for an extended error, and the response's EDNS record is assembled inside its own request handling where a zone handler cannot reach. A refusal is therefore not diagnosable from the wire. |
 | **The recursion-available bit on an authoritative answer** | RFC 1035 section 4.1.1 defines `ra` as denoting whether recursive query support is available *in the name server*, which is a property of the server and not of the answer. Teneral sets it only on an answer its forwarder produced, so a network that really will recurse still clears the bit on every answer out of its own zone, which is untrue -- and a stub resolver entitled to believe it could stop asking teneral for any name outside the zone. **This is a defect and not a choice.** It is blocked on the same thing the Extended DNS Error is: the library builds the response header inside its own request handling, and a zone handler returns a lookup result and never sees it. One piece of work would close both. The differential corpus keeps `ra` in its divergent list, so the day it becomes settable a case fails and says so. |
-| **Noticing that a DNS socket has died** | A DHCPv4 socket that fails is fatal and says so. A DNS socket that fails is reported only when the daemon stops, through the error from the graceful shutdown, so a daemon whose DNS server has died keeps running and keeps handing out leases that name it as the resolver -- the configuration this front-end exists to make honest, broken again and quietly. The library reports a dead socket only to whoever awaits the server, so detecting it needs a task and a cancellation handle per served network. Until then the counter of queries answered authoritatively is the field signal: a daemon that has stopped answering stops moving it. |
+| **A reverse answer for the apex NS host** | `ns.<suffix>` is answered forward, from the arrival interface's address, and has no PTR of its own: the reverse side reads rows and this name is not one. A network publishing two zones derives two of these hosts for one address with nothing to choose between them, so the alternative is a reverse answer naming a host nobody configured. Costs a resolver that validates a delegation by reverse lookup the confirmation it was after; the forward answer, which is what following an NS record needs, is there. |
 | **A network namespace** | Every served interface is in no namespace, attached under `root`. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- so the variation changes where a socket is made and nothing else. |
 
 ## Where this was measured

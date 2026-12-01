@@ -189,6 +189,23 @@ pub enum Error {
         prefix_length: u8,
     },
 
+    /// A classless static route whose destination carries bits its
+    /// prefix length does not make significant.
+    ///
+    /// RFC 3442 section 2 sends only the significant octets of a
+    /// destination, so such a route would travel as a different route
+    /// from the one configured. Refused rather than masked, for the
+    /// reason a prefix is refused rather than clamped: a client would
+    /// carry the wrong route for the life of its lease and nothing
+    /// would say so. The store refuses it from an operator who types
+    /// one; this refuses one that reached the column some other way.
+    DestinationBelowItsPrefix {
+        /// The destination as it was configured.
+        destination: std::net::Ipv4Addr,
+        /// The prefix length it was configured with.
+        prefix_length: u8,
+    },
+
     /// A lease time no lease time option can carry.
     ///
     /// The store holds the configured value as a signed 64-bit count
@@ -287,6 +304,14 @@ impl fmt::Display for Error {
             Error::PrefixTooLong { prefix_length } => write!(
                 formatter,
                 "a prefix of {prefix_length} bits is longer than an IPv4 address"
+            ),
+            Error::DestinationBelowItsPrefix {
+                destination,
+                prefix_length,
+            } => write!(
+                formatter,
+                "the route to {destination}/{prefix_length} sets bits its prefix length does \
+                 not make significant, and only the significant octets travel"
             ),
             Error::LeaseTimeNotRepresentable { seconds } => write!(
                 formatter,

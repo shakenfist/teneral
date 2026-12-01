@@ -110,10 +110,14 @@ pub use error::{Error, Result};
 pub use history::{Digest, Event, EventKind, History, Retention, Snapshot};
 pub use identity::{Epoch, StoreIdentity};
 pub use model::{
-    AddressRange, Attachment, Binding, Explanation, Lease, NameAnswer, NameOrigin, Network,
-    RecordData, RecordType, StaticRecord, UpstreamResolver, Zone,
+    AddressRange, Attachment, Binding, ClasslessRoute, DhcpOption, DhcpOptionCode, DhcpOptionValue,
+    Explanation, ForwardName, Lease, NameAnswer, NameOrigin, Network, RecordData, RecordType,
+    StaticRecord, UpstreamResolver, Zone,
 };
-pub use ops::client_name;
+pub use ops::{
+    DERIVED_LABELS, DERIVED_NAME_OCTETS, HOSTMASTER_LABEL, NAMESERVER_LABEL, client_name,
+    is_derived_label,
+};
 pub use schema::SCHEMA_VERSION;
 pub use selector::{ClientIdentity, Selector, SelectorKind};
 pub use sqlite::{SnapshotView, SqliteStore};

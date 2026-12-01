@@ -15,15 +15,16 @@ mod support;
 
 use prost::Message;
 use support::{
-    ALPHA, BETA, BOUND, CLIENT, Daemon, FREE, LEASED, RECORD, RESOLVER, SUFFIX, TempDirectory,
-    actor, address, binding_in, collection_count, every_interface_request, every_name_read,
-    every_name_write, every_scoped_request, lease_in, mac, namespace, presenting, refusal_in,
-    resource_in, wire_address, wire_cursor,
+    ALPHA, BETA, BOUND, CLIENT, Daemon, FORWARDED, FREE, LEASED, RECORD, RESOLVER, ROUTER, SUFFIX,
+    TempDirectory, actor, address, binding_in, collection_count, every_interface_request,
+    every_name_read, every_name_write, every_option_read, every_option_write, every_scoped_request,
+    lease_in, mac, namespace, presenting, refusal_in, resource_in, wire_address, wire_cursor,
 };
 use teneral_api::proto::{self, RefusalCode, request, response};
 use teneral_api::{named_network, resource, wire};
 use teneral_store::{
-    BindingStore, Capability, EventKind, RecordData, Selector, SelectorKind, TokenScope,
+    BindingStore, Capability, DhcpOptionCode, EventKind, RecordData, Selector, SelectorKind,
+    TokenScope,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -562,7 +563,7 @@ async fn a_credential_scoped_to_one_network_is_refused_on_the_other_for_every_op
     // this checks against.
     assert_eq!(
         requests.len(),
-        38,
+        47,
         "the operations that name a network have changed, and this list has not"
     );
     for kind in &requests {
@@ -1224,11 +1225,13 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
     daemon.lease(ALPHA, LEASED, "11:11:11:11:11:11").await;
     daemon.lease(BETA, LEASED, "22:22:22:22:22:22").await;
 
-    // The names each network publishes, which are the three kinds the
-    // fixture above does not write. Both networks get the same suffix
-    // and the same record name at different addresses, so a state read
-    // out of the wrong network would be a failed comparison rather
-    // than a thing a reader has to notice.
+    // The names each network publishes, the option value each answers
+    // with and the name each sends upstream, which are the five kinds
+    // the fixture above does not write. Both networks get the same
+    // suffix, the same record name, the same option code and the same
+    // forwarded name at different addresses, so a state read out of
+    // the wrong network would be a failed comparison rather than a
+    // thing a reader has to notice.
     let store = daemon.store();
     for network in [ALPHA, BETA] {
         store
@@ -1248,6 +1251,25 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
             .create_upstream_resolver(&actor(), network, address(RESOLVER))
             .await
             .expect("an upstream resolver");
+        store
+            .set_dhcp_option(
+                &actor(),
+                network,
+                DhcpOptionCode::Router,
+                if network == ALPHA { BOUND } else { FREE },
+                None,
+            )
+            .await
+            .expect("a configured option value");
+        store
+            .create_forward_name(
+                &actor(),
+                network,
+                FORWARDED,
+                address(if network == ALPHA { BOUND } else { FREE }),
+            )
+            .await
+            .expect("a forwarded name");
     }
 
     // Read through the store rather than over the socket, because what
@@ -1335,6 +1357,22 @@ async fn the_message_a_read_answers_with_is_the_message_an_event_carries() {
                     .expect("the resolver the snapshot named");
                 resource::of_upstream_resolver(&found)
             }
+            EventKind::DhcpOption => {
+                let found = view
+                    .dhcp_option(ALPHA, DhcpOptionCode::Router)
+                    .await
+                    .expect("a configured option value")
+                    .expect("the option value the snapshot named");
+                resource::of_dhcp_option(&found)
+            }
+            EventKind::ForwardName => {
+                let found = view
+                    .forward_name(ALPHA, FORWARDED, address(BOUND))
+                    .await
+                    .expect("a forwarded name")
+                    .expect("the forwarded name the snapshot named");
+                resource::of_forward_name(&found)
+            }
         };
 
         // Byte for byte after encoding, because that is what a
@@ -1412,7 +1450,7 @@ async fn the_diagnostics_say_what_the_daemon_is_and_the_counter_is_zero() {
 }
 
 #[tokio::test]
-async fn a_name_operation_is_refused_to_a_credential_without_the_capability_it_needs() {
+async fn a_name_or_option_operation_is_refused_to_a_credential_without_the_capability_it_needs() {
     let directory = TempDirectory::new("name-capabilities");
     let daemon = Daemon::owned(&directory).await;
     daemon.two_networks().await;
@@ -1447,6 +1485,16 @@ async fn a_name_operation_is_refused_to_a_credential_without_the_capability_it_n
         (
             &writer.secret,
             every_name_read(ALPHA),
+            proto::Capability::Read,
+        ),
+        (
+            &reader.secret,
+            every_option_write(ALPHA),
+            proto::Capability::Write,
+        ),
+        (
+            &writer.secret,
+            every_option_read(ALPHA),
             proto::Capability::Read,
         ),
     ] {
@@ -1528,12 +1576,12 @@ async fn an_operation_that_would_write_a_projected_record_is_refused_as_unknown(
     // A projected record -- the forward or reverse name a binding or a
     // lease produces -- is computed per query from the row it derives
     // from. There is no row for one, so there is no operation that
-    // writes one, and the schema holds the numbers 82 onwards for the
+    // writes one, and the schema holds the numbers 96 onwards for the
     // content blobs instead.
     //
     // So this is what a consumer built against a vocabulary this
     // daemon does not have gets: the request is written by hand,
-    // carrying field 82 where such an operation would sit, because
+    // carrying field 96 where such an operation would sit, because
     // there is no generated type for an operation that does not exist.
     // The field is unknown to the decoder and skipped, which leaves a
     // request with no operation set, and that is refused as an unknown
@@ -1548,10 +1596,17 @@ async fn an_operation_that_would_write_a_projected_record_is_refused_as_unknown(
     let connection = daemon.connect(None).await;
     let (mut stream, _) = connection.into_parts();
 
-    // Field 82, length-delimited: the tag is (82 << 3) | 2, as two
+    // Field 96, length-delimited: the tag is (96 << 3) | 2, as two
     // varint octets, and then an empty body. The frame's own length
-    // prefix comes first, this wire being length-delimited.
-    let frame = [0x03, 0x92, 0x05, 0x00];
+    // prefix comes first, this wire being length-delimited. The
+    // number moves whenever the schema grows into it, which is what
+    // the assertion below is for: a field the schema now carries would
+    // make this test assert that a real operation is unknown.
+    let frame = [0x03, 0x82, 0x06, 0x00];
+    assert!(
+        SCHEMA.contains("// 96 onwards is held"),
+        "the schema no longer holds field 96, so the frame below may name an operation it serves"
+    );
     stream
         .write_all(&frame)
         .await
@@ -1589,6 +1644,626 @@ async fn an_operation_that_would_write_a_projected_record_is_refused_as_unknown(
 
     drop(stream);
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_option_value_is_configured_changed_and_removed_per_network() {
+    let directory = TempDirectory::new("dhcp-options");
+    let daemon = Daemon::owned(&directory).await;
+    daemon.two_networks().await;
+
+    let mut connection = daemon.connect(None).await;
+
+    // The same code in both networks, with different values, which is
+    // the ordinary case rather than a conflict: a household's router
+    // and a tenant network's are two different hosts and both are
+    // option 3.
+    let mut configured = Vec::new();
+    for network in [ALPHA, BETA] {
+        let answer = connection
+            .request(request::Kind::CreateDhcpOption(
+                proto::CreateDhcpOptionRequest {
+                    network: network.to_owned(),
+                    code: proto::DhcpOptionCode::Router as i32,
+                    value: option_value(network).to_owned(),
+                },
+            ))
+            .await
+            .expect("a write is confirmed");
+        assert_eq!(network_of(&answer), network);
+        configured.push(position_of(&answer));
+    }
+
+    for (index, network) in [ALPHA, BETA].into_iter().enumerate() {
+        // The listing, which is one message per option and then the
+        // marker.
+        let answers = connection
+            .request_collection(request::Kind::ListDhcpOptions(
+                proto::ListDhcpOptionsRequest {
+                    network: network.to_owned(),
+                },
+            ))
+            .await
+            .expect("a collection is answered");
+        assert_eq!(collection_count(&answers), 1);
+        assert_eq!(network_of(&answers[0]), network);
+        assert_eq!(option_in(&answers[0]).value, option_value(network));
+
+        // And the read of the one code, which is where the position a
+        // change is made against comes from.
+        let answer = connection
+            .request(request::Kind::GetDhcpOption(proto::GetDhcpOptionRequest {
+                network: network.to_owned(),
+                code: proto::DhcpOptionCode::Router as i32,
+            }))
+            .await
+            .expect("an option is answered");
+        assert_eq!(network_of(&answer), network);
+        let found = option_in(&answer);
+        assert_eq!(found.network, network);
+        assert_eq!(
+            found.value,
+            option_value(network),
+            "an option read answered from the other network"
+        );
+        assert_eq!(found.cursor.as_ref(), Some(&configured[index]));
+    }
+
+    // A code the network already answers for is a conflict naming the
+    // value it answers with, rather than an overwrite: configuring is
+    // the compare-and-set against there being nothing here.
+    let answer = connection
+        .request(request::Kind::CreateDhcpOption(
+            proto::CreateDhcpOptionRequest {
+                network: ALPHA.to_owned(),
+                code: proto::DhcpOptionCode::Router as i32,
+                value: "10.0.0.1".to_owned(),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(refusal_in(&answer).code, RefusalCode::Conflict as i32);
+
+    // A change from a stale position is refused, as every other
+    // change on this wire is.
+    let answer = connection
+        .request(request::Kind::UpdateDhcpOption(
+            proto::UpdateDhcpOptionRequest {
+                network: ALPHA.to_owned(),
+                code: proto::DhcpOptionCode::Router as i32,
+                value: "10.0.0.1".to_owned(),
+                expected: Some(configured[1].clone()),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(refusal_in(&answer).code, RefusalCode::Changed as i32);
+
+    // And from the position it was read at, it is confirmed and the
+    // other network is untouched.
+    let answer = connection
+        .request(request::Kind::UpdateDhcpOption(
+            proto::UpdateDhcpOptionRequest {
+                network: ALPHA.to_owned(),
+                code: proto::DhcpOptionCode::Router as i32,
+                value: "10.0.0.1".to_owned(),
+                expected: Some(configured[0].clone()),
+            },
+        ))
+        .await
+        .expect("a write is confirmed");
+    assert_eq!(network_of(&answer), ALPHA);
+    let changed = position_of(&answer);
+
+    let answer = connection
+        .request(request::Kind::GetDhcpOption(proto::GetDhcpOptionRequest {
+            network: BETA.to_owned(),
+            code: proto::DhcpOptionCode::Router as i32,
+        }))
+        .await
+        .expect("an option is answered");
+    assert_eq!(
+        option_in(&answer).value,
+        option_value(BETA),
+        "a change in one network moved the other network's option"
+    );
+
+    // A value this daemon cannot encode for its code is refused on
+    // the write path, naming what was wrong with it, rather than
+    // reaching a client as an option nobody can read.
+    let answer = connection
+        .request(request::Kind::CreateDhcpOption(
+            proto::CreateDhcpOptionRequest {
+                network: ALPHA.to_owned(),
+                code: proto::DhcpOptionCode::ClasslessStaticRoute as i32,
+                value: "24,10.0.0.5,10.0.0.1".to_owned(),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a route whose destination has host bits set was accepted"
+    );
+
+    // A code nobody set is not a code. It is the same refusal as a
+    // code this build does not serve, for the reason an unset record
+    // type is: a value stored under a guessed code would be an option
+    // an operator configured and no client was ever given.
+    let answer = connection
+        .request(request::Kind::GetDhcpOption(proto::GetDhcpOptionRequest {
+            network: ALPHA.to_owned(),
+            code: proto::DhcpOptionCode::Unspecified as i32,
+        }))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a request naming no option code was answered"
+    );
+
+    // A code the network configures nothing for is no such resource:
+    // what a client is told for it is the daemon's own derivation,
+    // which is not a resource and has no position to answer with.
+    let answer = connection
+        .request(request::Kind::GetDhcpOption(proto::GetDhcpOptionRequest {
+            network: ALPHA.to_owned(),
+            code: proto::DhcpOptionCode::DomainSearch as i32,
+        }))
+        .await
+        .expect("a request is answered");
+    assert_eq!(refusal_in(&answer).code, RefusalCode::NoSuchResource as i32);
+
+    // Removed, and then absent, which is the configuration that
+    // derives the value from the arrival interface again.
+    let answer = connection
+        .request(request::Kind::DeleteDhcpOption(
+            proto::DeleteDhcpOptionRequest {
+                network: ALPHA.to_owned(),
+                code: proto::DhcpOptionCode::Router as i32,
+                expected: Some(changed),
+            },
+        ))
+        .await
+        .expect("a write is confirmed");
+    assert_eq!(network_of(&answer), ALPHA);
+
+    let answers = connection
+        .request_collection(request::Kind::ListDhcpOptions(
+            proto::ListDhcpOptionsRequest {
+                network: ALPHA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(
+        collection_count(&answers),
+        0,
+        "an option removed in one network is still configured in it"
+    );
+
+    let answers = connection
+        .request_collection(request::Kind::ListDhcpOptions(
+            proto::ListDhcpOptionsRequest {
+                network: BETA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(
+        collection_count(&answers),
+        1,
+        "a removal in one network removed the other network's option"
+    );
+
+    drop(connection);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_forwarded_name_is_configured_in_one_network_and_refused_outside_its_zones() {
+    let directory = TempDirectory::new("forward-names");
+    let daemon = Daemon::owned(&directory).await;
+    daemon.two_networks().await;
+
+    // Both networks publish the same suffix, which is the axis a name
+    // travels on: a row in one of them must not make the name leave
+    // the other.
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+    }
+
+    let mut connection = daemon.connect(None).await;
+
+    let answer = connection
+        .request(request::Kind::CreateForwardName(
+            proto::CreateForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a write is confirmed");
+    assert_eq!(network_of(&answer), ALPHA);
+    let configured = position_of(&answer);
+
+    let answer = connection
+        .request(request::Kind::GetForwardName(
+            proto::GetForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a forwarded name is answered");
+    assert_eq!(network_of(&answer), ALPHA);
+    let found = forward_name_in(&answer);
+    assert_eq!(found.network, ALPHA);
+    assert_eq!(found.name, FORWARDED);
+    assert_eq!(found.address, wire_address(RESOLVER));
+    assert_eq!(found.cursor.as_ref(), Some(&configured));
+
+    // And the other network, which publishes the same suffix and
+    // excepts nothing from it. This is the assertion the whole
+    // exception rests on: beta's name does not leave the box because
+    // beta has no row, however alpha is configured.
+    let answer = connection
+        .request(request::Kind::GetForwardName(
+            proto::GetForwardNameRequest {
+                network: BETA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::NoSuchResource as i32,
+        "a name forwarded in one network was found in the other"
+    );
+
+    let answers = connection
+        .request_collection(request::Kind::ListForwardNames(
+            proto::ListForwardNamesRequest {
+                network: BETA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(
+        collection_count(&answers),
+        0,
+        "a row written in one network reached the other's collection"
+    );
+
+    // The same name sent to a second resolver is a second row rather
+    // than a conflict: one name may legitimately be asked of two
+    // places.
+    let answer = connection
+        .request(request::Kind::CreateForwardName(
+            proto::CreateForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address("192.168.1.2"),
+            },
+        ))
+        .await
+        .expect("a write is confirmed");
+    assert_eq!(network_of(&answer), ALPHA);
+
+    let answers = connection
+        .request_collection(request::Kind::ListForwardNames(
+            proto::ListForwardNamesRequest {
+                network: ALPHA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(collection_count(&answers), 2);
+
+    // The same pair twice is a conflict, which is what makes the
+    // address part of the identity rather than a field beside it.
+    let answer = connection
+        .request(request::Kind::CreateForwardName(
+            proto::CreateForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(refusal_in(&answer).code, RefusalCode::Conflict as i32);
+
+    // A name inside none of the network's zones is refused, because
+    // this says which names are excepted from a zone's authority and
+    // not which resolver an unanswered name goes to.
+    let answer = connection
+        .request(request::Kind::CreateForwardName(
+            proto::CreateForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: "_acme-challenge.example.com".to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a name inside none of the network's zones was accepted"
+    );
+
+    // And so is the zone's own suffix, which would cover the zone
+    // entire and leave every record in it unanswered.
+    let answer = connection
+        .request(request::Kind::CreateForwardName(
+            proto::CreateForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: SUFFIX.to_owned(),
+                address: wire_address(RESOLVER),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a zone's own suffix was accepted as a forwarded name"
+    );
+
+    // Removed from the position it was read at, which gives the name
+    // back to the zone that publishes it.
+    let answer = connection
+        .request(request::Kind::DeleteForwardName(
+            proto::DeleteForwardNameRequest {
+                network: ALPHA.to_owned(),
+                name: FORWARDED.to_owned(),
+                address: wire_address(RESOLVER),
+                expected: Some(configured),
+            },
+        ))
+        .await
+        .expect("a write is confirmed");
+    assert_eq!(network_of(&answer), ALPHA);
+
+    let answers = connection
+        .request_collection(request::Kind::ListForwardNames(
+            proto::ListForwardNamesRequest {
+                network: ALPHA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(collection_count(&answers), 1);
+
+    drop(connection);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_record_operation_accepts_every_type_a_zone_publishes_and_refuses_a_collision() {
+    let directory = TempDirectory::new("record-types");
+    let daemon = Daemon::owned(&directory).await;
+    daemon.two_networks().await;
+
+    let store = daemon.store();
+    for network in [ALPHA, BETA] {
+        store
+            .create_zone(&actor(), network, SUFFIX, 600)
+            .await
+            .expect("a zone");
+    }
+
+    let mut connection = daemon.connect(None).await;
+
+    // One record of each type a zone publishes, written over this
+    // wire with its data in presentation form. The alias deliberately
+    // points outside the zone, which is the case a chase stops at,
+    // and the text record carries two character-strings, which is one
+    // record rather than two.
+    for (what, record_type, rdata, canonical) in [
+        ("an address", proto::RecordType::A, BOUND, BOUND),
+        (
+            "an alias",
+            proto::RecordType::Cname,
+            "WWW.example.com.",
+            "www.example.com",
+        ),
+        (
+            "a text record",
+            proto::RecordType::Txt,
+            "\"one\" \"two\"",
+            "\"one\" \"two\"",
+        ),
+    ] {
+        let answer = connection
+            .request(request::Kind::CreateStaticRecord(
+                proto::CreateStaticRecordRequest {
+                    network: ALPHA.to_owned(),
+                    name: record_name(record_type),
+                    r#type: record_type as i32,
+                    rdata: rdata.to_owned(),
+                },
+            ))
+            .await
+            .expect("a write is confirmed");
+        assert_eq!(network_of(&answer), ALPHA, "{what} named another network");
+
+        // Read back by the spelling that was typed, and answered with
+        // the one spelling the store keeps: the data is part of the
+        // record's identity, so a record with two spellings would be
+        // two records.
+        let answer = connection
+            .request(request::Kind::GetStaticRecord(
+                proto::GetStaticRecordRequest {
+                    network: ALPHA.to_owned(),
+                    name: record_name(record_type),
+                    r#type: record_type as i32,
+                    rdata: rdata.to_owned(),
+                },
+            ))
+            .await
+            .expect("a record is answered");
+        let found = match resource_in(&answer).state {
+            Some(proto::resource::State::StaticRecord(record)) => record,
+            other => panic!("{what} read answered with {other:?}"),
+        };
+        assert_eq!(found.network, ALPHA);
+        assert_eq!(found.r#type, record_type as i32);
+        assert_eq!(found.rdata, canonical, "{what} came back respelled");
+    }
+
+    // The collision rule, in both directions. An alias may not share
+    // a name with any other record (RFC 1034 section 3.6.2), so the
+    // name that holds an address refuses an alias, and the name that
+    // holds an alias refuses an address.
+    for (what, name, record_type, rdata) in [
+        (
+            "an alias where a name already holds an address",
+            record_name(proto::RecordType::A),
+            proto::RecordType::Cname,
+            "elsewhere.example.com",
+        ),
+        (
+            "an address where a name already holds an alias",
+            record_name(proto::RecordType::Cname),
+            proto::RecordType::A,
+            FREE,
+        ),
+        (
+            "a second alias at one name",
+            record_name(proto::RecordType::Cname),
+            proto::RecordType::Cname,
+            "elsewhere.example.com",
+        ),
+    ] {
+        let answer = connection
+            .request(request::Kind::CreateStaticRecord(
+                proto::CreateStaticRecordRequest {
+                    network: ALPHA.to_owned(),
+                    name,
+                    r#type: record_type as i32,
+                    rdata: rdata.to_owned(),
+                },
+            ))
+            .await
+            .expect("a request is answered");
+        assert_eq!(
+            refusal_in(&answer).code,
+            RefusalCode::Conflict as i32,
+            "{what} was accepted"
+        );
+    }
+
+    // A type this build does not serve is refused rather than stored,
+    // and so is a type nobody set: a record stored under a guessed
+    // type would be an answer no query would ever reach.
+    let answer = connection
+        .request(request::Kind::CreateStaticRecord(
+            proto::CreateStaticRecordRequest {
+                network: ALPHA.to_owned(),
+                name: RECORD.to_owned(),
+                r#type: proto::RecordType::Unspecified as i32,
+                rdata: BOUND.to_owned(),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a record naming no type was accepted"
+    );
+
+    // And the data this build will not store for a type it does
+    // serve: a character-string over its own bound, which the store
+    // refuses naming the bound rather than truncating.
+    let answer = connection
+        .request(request::Kind::CreateStaticRecord(
+            proto::CreateStaticRecordRequest {
+                network: ALPHA.to_owned(),
+                name: RECORD.to_owned(),
+                r#type: proto::RecordType::Txt as i32,
+                rdata: "x".repeat(256),
+            },
+        ))
+        .await
+        .expect("a request is answered");
+    assert_eq!(
+        refusal_in(&answer).code,
+        RefusalCode::InvalidRequest as i32,
+        "a character-string over its bound was accepted"
+    );
+
+    // The other network holds none of it, the two publishing the same
+    // suffix: a record written in one network is not a record in the
+    // other.
+    let answers = connection
+        .request_collection(request::Kind::ListStaticRecords(
+            proto::ListStaticRecordsRequest {
+                network: BETA.to_owned(),
+            },
+        ))
+        .await
+        .expect("a collection is answered");
+    assert_eq!(
+        collection_count(&answers),
+        0,
+        "records written in one network reached the other"
+    );
+
+    drop(connection);
+    daemon.stop().await;
+}
+
+/// The value each network answers option 3 with, which differs
+/// between them so that an answer out of the wrong one is a failed
+/// comparison rather than something a reader has to notice.
+fn option_value(network: &str) -> &'static str {
+    if network == ALPHA {
+        ROUTER
+    } else {
+        "192.168.1.4"
+    }
+}
+
+/// A name inside the shared zone for each record type, so that the
+/// three records written below do not collide with each other.
+fn record_name(record_type: proto::RecordType) -> String {
+    match record_type {
+        proto::RecordType::A => RECORD.to_owned(),
+        proto::RecordType::Cname => format!("alias.{SUFFIX}"),
+        proto::RecordType::Txt => format!("_acme-challenge.{SUFFIX}"),
+        proto::RecordType::Unspecified => panic!("no name belongs to a type nobody set"),
+    }
+}
+
+/// The configured option an answer carries, or a panic naming what it
+/// carried instead.
+fn option_in(response: &proto::Response) -> proto::DhcpOption {
+    match resource_in(response).state {
+        Some(proto::resource::State::DhcpOption(option)) => option,
+        other => panic!("that answer carried {other:?} rather than a DHCP option"),
+    }
+}
+
+/// The forwarded name an answer carries, or a panic naming what it
+/// carried instead.
+fn forward_name_in(response: &proto::Response) -> proto::ForwardName {
+    match resource_in(response).state {
+        Some(proto::resource::State::ForwardName(forwarded)) => forwarded,
+        other => panic!("that answer carried {other:?} rather than a forwarded name"),
+    }
 }
 
 /// The schema, read at compile time, so that a claim about what it

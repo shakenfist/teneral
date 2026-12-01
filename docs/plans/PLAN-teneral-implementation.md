@@ -356,14 +356,15 @@ by the time it was executed.
 | 3. The binding store | [PLAN-teneral-implementation-phase-03-binding-store.md](PLAN-teneral-implementation-phase-03-binding-store.md) | Complete | teneral `a6189fc..190425f` |
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
 | 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
-| 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | In progress | |
-| 7. Home IPAM v1 | PLAN-teneral-implementation-phase-07-home-ipam.md | Proposed | |
+| 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | Complete | teneral `2ad0f29 (#7)`, `homelab-deployments-lfs 3b94326 (!13)` |
+| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | In progress | |
+| 7b. Home IPAM v1 (`skep`) | PLAN-teneral-implementation-phase-07b-skep.md | Proposed | |
 | 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
 | 10. Generic content front-ends | PLAN-teneral-implementation-phase-10-content.md | Proposed | |
 | 11. Push audit | - | Proposed | |
 
-Phases 1 to 5 are complete. The first two said that they were the
+Phases 1 to 6 are complete. The first two said that they were the
 only ones that would be scheduled, because the operator had other
 projects in flight and had said this one should not proceed past
 the prototype until those were further along; he resumed it on
@@ -375,13 +376,20 @@ recorded that -- the `Merged` cell holds the commit that landed the
 phase, which nothing inside the phase can name. Phase 6 was planned
 on 2026-11-29; its survey found that the store holds no zones, that
 nobody has measured the reference implementation's DNS side, and
-that the name a DHCP client asks for is parsed and discarded.
-Phases 7 to 11 remain `Proposed` rather than `Not started`, which
-is the honest status and should not be promoted to make the table
-look busier.
+that the name a DHCP client asks for is parsed and discarded. It
+merged on 2026-11-30 as `2ad0f29`, with the lab measurements it
+rests on landing separately as `homelab-deployments-lfs` `3b94326`;
+both are in its `Merged` cell for the reason phase 1's are, which
+is that a phase whose measurements live in another repository is
+not recorded by the commit in this one alone.
+Phase 7 was split into 7a and 7b on 2026-11-30, for the reason
+7a's own file gives in full. Phases 7b to 11 remain `Proposed`
+rather than `Not started`, which is the honest status and should
+not be promoted to make the table look busier.
 
 Phases 2, 3 and 4 all landed on `develop` without a pull request,
-because there is still no remote, so their `Merged` cells carry a
+because the repository did not yet exist on GitHub when they ran -- it
+was pushed on 2026-11-27, after phase 4 -- so their `Merged` cells carry a
 `first..last` range rather than a pull request number. Phase 3's
 range was left open-ended by its documentation step, which could not
 name the commit it was itself about to become, and is closed here at
@@ -449,8 +457,8 @@ the Docker build image and the `Makefile` that is the only way
 scheduled supply-chain lane, CodeQL, the
 `release-automation-rust` and `review-tracking` templates, and the
 differential rig skeleton. Three things it did not do, each for a
-stated reason: the GitHub side of either template, which needs a
-repository that does not exist; a crate split, which would
+stated reason: the GitHub side of either template, which needed a
+repository that did not yet exist; a crate split, which would
 prejudge phases 3 and 4; and any dnsmasq run by the rig, because
 the lab is the only lawful place dnsmasq runs and phase 5
 redeploys it.
@@ -597,6 +605,55 @@ redeploys it.
   Per open question 3 as amended, this phase lands in the IPAM's
   own repository rather than here, and what lands here is whatever
   it needed from the libraries and could not get.
+
+  **Split into 7a and 7b on 2026-11-30, because the survey found
+  that this sketch is two phases in two repositories and that the
+  second cannot start until the first lands.** The clause above
+  about "whatever it needed from the libraries and could not get"
+  was written as an afterthought and is most of the work: the
+  survey read the operator's real configuration rather than
+  guessing at it, and teneral cannot serve that LAN at all today.
+
+  The correction that matters is that **the reference
+  implementation on the operator's own network is not dnsmasq.**
+  This plan's whole provenance discipline is built around dnsmasq
+  because that is what Shaken Fist runs and what the lab can
+  lawfully measure. The home LAN runs bind9 and isc-dhcp-server as
+  host packages, with Pi-hole v6 in docker in front of bind, the
+  two sharing port 53 on one host by listen address. dnsmasq
+  remains the measured reference -- what to serve is read from the
+  LAN's configuration, how to serve it is still cited to an RFC or
+  measured against dnsmasq, and nothing is taken from either ISC
+  package, both being MPL-2.0 in an Apache-2.0 tree.
+
+  What the survey found missing is specific. The DHCPv4 front-end
+  derives option 3 and option 6 from the arrival interface, which
+  was right for Shaken Fist, where the gateway is the server, and
+  is false on a LAN whose router, resolver and DHCP server are
+  three different hosts; and five option codes the LAN sets have no
+  encoder. The DNS front-end holds `a` records only, where the
+  LAN's main zone carries eleven CNAMEs and six TXT records; it
+  refuses an underscore in a record name, where `_acme-challenge`
+  is both a record and a zone; it emits no apex NS, which is a
+  divergence `docs/dns.md` calls tolerable only while nothing
+  delegates; and it has no way at all to forward one name out of a
+  zone it is authoritative for, which is what a certificate
+  renewal needs. None of that reopens phase 6's schema: the zones
+  migration's own comments anticipate a second record type and a
+  file beside it, which is what 7a writes.
+
+  **7a**, here, closes those gaps and proves them in the lab
+  against a replica of the LAN's configuration. **7b**, in a new
+  repository named `skep` -- chosen on 2026-11-30, open question 3
+  having left the name unsettled -- is the product: the web
+  interface, the proxy, the systemd unit, packaging, and the
+  cutover of the real LAN, which waits for an interface that can
+  show an operator the store's belief before they commit to it.
+  One library gap is deliberately left to 7b rather than guessed
+  at here: how an authenticated identity maps to a scope, which
+  `docs/api-design.md` says wants deciding against a real
+  authentik configuration rather than on paper. It is library work
+  and lands here, as phase 9's lands in `shakenfist`.
 - **Phase 8: Namespace datapath.** `setns` and one process over
   many networks, per 1c. The consolidation payoff, and the phase
   that tests whether phase 3's storage trait survives contact
@@ -752,13 +809,12 @@ command in it is written against `origin/develop...HEAD` via
 `AUDIT_RANGE`: a stale local `develop` silently widens the audit to
 unrelated history, so `git fetch origin` before starting.
 
-As of 2026-11-21 there is no `origin`. `shakenfist/teneral` does
-not exist on GitHub and this clone has no remote, although
-`docs/development.md` documents the GitHub settings as though it
-did. Until the repository is created, a phase here cannot land as
-a pull request, its `Merged` cell records a `first..last` range
-on `develop`, and `AUDIT_RANGE` has to be set explicitly because
-its default will not resolve.
+`shakenfist/teneral` has existed on GitHub since 2026-11-27 and
+`origin` resolves, so a phase lands as a pull request and its `Merged`
+cell records the merge commit with the number, as phase 5's does.
+Phases 2 to 4 predate the repository and landed as `first..last`
+ranges on `develop`; those cells stay as they are, and `AUDIT_RANGE`
+needs setting explicitly only for a range of that kind.
 
 One wrinkle is specific to this project. Some phases land in
 **other** repositories -- the research spikes add a playbook to
@@ -845,9 +901,9 @@ directly follows.
 <!-- shared-block-end -->
 
 **In this repository.** The plan index is `docs/plans/index.md`.
-Review tracking is not set up yet, so the `REVIEWS.md` rule above
-is inert until it is; the phase that adopts the `review-tracking`
-template from shakenfist/development is what makes it live.
+Review tracking is set up: `REVIEWS.md` is generated and
+`prune-reviews.yml` has run and pushed, so the `REVIEWS.md` rule above
+applies.
 
 ## Agent guidance
 
@@ -1164,6 +1220,28 @@ chosen to defer to here, so that we do not forget them.
   default configuration that nobody had looked for. Nothing came back
   unmeasured. What the lab still cannot show is what it boots no guest
   for, which is PXE and the boot options.
+* **Done: what a home LAN asks of the server is measured, and a replica
+  of it was served.** Phase 7a took twenty-two measurements of dnsmasq on
+  2026-11-30, before building anything, and five of its decisions met
+  evidence that did not match them: the reference does not split a long
+  option; its per-name forward does not work inside a declared zone at
+  all, which is why the lab's stub upstream is the whole of the evidence
+  for that feature here; its apex NS names a host it then answers
+  NXDOMAIN for; its order for a configured option is its configuration
+  reversed; and it accepts an underscore from a client where teneral
+  refuses one, on RFC 1123. A second deployment then served a replica of
+  the LAN -- seven option values, a zone with aliases and text records,
+  a forwarded `_acme-challenge` name and sixty-five reservations, beside
+  a second network configured differently throughout -- driven by the
+  debugging client alone, and the stub's list of names it was asked came
+  out exactly the three configured and none from the other network. The
+  real cutover is 7b's: sixty-four reservations and 175 records entered
+  by hand through a command line is a worse configuration system than a
+  file in git, and the IPAM is what makes the database the better place.
+  The first measurement on a slower processor also showed that DNS
+  throughput figures do not travel: 3054 queries a second for a static
+  record there against 5025 in phase 6's lab, with the ratios between
+  shapes reproducing.
 * **A network namespace holding more than one interface was
   never tested.** Phase 1c found `SO_BINDTODEVICE` and
   `IP_PKTINFO` unnecessary on the receive path, but only because
@@ -1248,18 +1326,29 @@ chosen to defer to here, so that we do not forget them.
   `Makefile` assignment, with `datasource: docker` and
   `depName: rust`. Until then the toolchain only moves when
   somebody edits that line by hand, and nothing says so.
-* **The GitHub side of the build and review arrangement is not
-  set up, and cannot be until the repository exists.** Seven
-  steps, in order, with their exact commands and the reason each
-  detail matters: see *GitHub-side adoption* in the execution
-  notes of
-  [the foundations phase file](PLAN-teneral-implementation-phase-02-foundations.md).
-  They cover the `develop` ruleset, the `review-marks` environment
-  and its branch policy, the review-marks App and key, the merge
-  queue, and the `release` environment and tag ruleset. None of
-  them is ticked, worked around or disabled. Whoever creates
-  `shakenfist/teneral` does them; `docs/development.md` summarises
-  what is waiting for a reader who never sees this plan.
+* **Part of the GitHub side of the build and review arrangement is
+  not set up.** The repository exists, and the lanes run: `ci.yml`,
+  CodeQL, the secret scan, the supply-chain lane, the settings export,
+  the reviewer and `prune-reviews.yml` have all run, and the last two
+  have pushed. What is outstanding is the seven steps in *GitHub-side
+  adoption* in the execution notes of [phase 2's plan
+  file](PLAN-teneral-implementation-phase-02-foundations.md),
+  as checked against GitHub on 2026-11-30: **done** is the
+  `review-marks` environment, which exists but carries no
+  deployment-branch policy, so step 2's own test -- one `develop`
+  policy and nothing else -- is not met and a key added to it would be
+  readable from any branch; **outstanding** are the ruleset on
+  `develop` (no ruleset exists, and branch protection answers 404),
+  the merge queue that ruleset makes work, the `release` environment
+  with required reviewers, and the tag ruleset on `v*`. The App and
+  key of step 3 are needed only once the ruleset requires a pull
+  request, so they are not yet owed, and the push uses
+  `GITHUB_TOKEN` in the meantime. The registration in the fleet's
+  table (step 4) is cross-repository work and was not verified from
+  here. No tag has been pushed, so `release.yml` has never run.
+  None of the outstanding steps is ticked, worked around or disabled,
+  and `docs/development.md` summarises them for a reader who never
+  sees this plan.
 * **Teneral is not registered in the fleet's own records.** Two
   changes to shakenfist/development that this phase could not make
   from here: a row for teneral in the "Projects using these
@@ -1278,7 +1367,7 @@ chosen to defer to here, so that we do not forget them.
   builds `make release` and uploads the binary; there is no `.deb`,
   no `.rpm`, no tarball and no registry, because teneral has
   nothing worth installing yet and choosing a package format in a
-  workflow is a decision made by the wrong person. Phase 7 is where
+  workflow is a decision made by the wrong person. Phase 7b is where
   packaging is actually decided, and it should revisit the release
   artefact at the same time.
 * **The epoch does not cover a restore of the same database file;
@@ -1353,7 +1442,12 @@ chosen to defer to here, so that we do not forget them.
   that guessed would hand one client another's address wherever the
   guess was wrong. The behaviour, its cause and its consequence are
   now in `docs/dhcpv4.md` and `docs/binding-store.md`. Revisit only
-  with a consumer that can say two identities are one machine.
+  with a consumer that can say two identities are one machine. Phase
+  7a's lab met it from outside: a reservation keyed on a hardware
+  address does not cover a client presenting an identifier and one
+  presenting none at the same time while a lease is live, the second
+  being refused with the holder named until `revoke-lease` freed the
+  address, which is the identity model behaving as designed.
 * **There is no `update_binding_revoking_lease`.** The store offers
   "configure this binding, taking the lease on the address away
   from its holder in the same operation" and has no matching form
@@ -1394,12 +1488,31 @@ chosen to defer to here, so that we do not forget them.
   capability, because a blob holds credentials, and it arrives with
   the blobs in phase 10. Capabilities are rows of text rather than a
   schema, so adding it is an insert and not a migration.
-* **How an authenticated identity maps to a scope is undecided.**
-  Phase 4 built tokens, their scopes and who may mint one. Mapping a
-  human arriving from an authenticating proxy to the networks they
-  may touch wants a real authentik configuration to be designed
-  against, and should be decided with the home IPAM, whose binary
-  sits behind that proxy.
+* **How an authenticated identity maps to a scope is undecided, and 7b
+  cannot decide it from another repository.** Phase 4 built tokens, their
+  scopes and who may mint one: a scope is a set of network names and a
+  set of capabilities, held as rows, enforced in the store and in one
+  exhaustive `match` in `teneral-api`. What does not exist is the step
+  before it. The home IPAM's binary sits behind an authenticating
+  reverse proxy that forwards the authenticated user as request
+  headers, and those headers are evidence only because the proxy is the
+  only thing that can reach that listener. Something has to turn
+  "this user, in these groups" into the networks that person may touch
+  and the capabilities they hold, and `ARCHITECTURE.md`'s rule is that
+  it is teneral that does it, because teneral is the only component
+  that knows what a network is. 7b needs three things from these
+  libraries, each of which lands here: a way to state the mapping that
+  the daemon keeps as store state and not in a file, this project
+  having no configuration file; a function that takes an identity as
+  the proxy presents it and returns a scope the existing token model
+  can enforce, so that the IPAM binary links a library and never reads
+  the store; and a decision about what an identity with no mapping
+  gets, which has to be nothing and has to be stated, since the
+  silent-wrong-answer failure here is a stranger who can see a network.
+  `docs/api-design.md` says the design wants a real authentik
+  configuration in front of it rather than a paper one, which is why
+  7a declined it and why 7b's planning starts here. `plan-blockers`
+  carries it as a note on the phase 7a plan.
 * **The daemon has no logging framework.** It writes one line per
   message to standard error, for a unit file to capture into the
   journal, which supplies the timestamps and the filtering. Whether
@@ -1424,21 +1537,22 @@ chosen to defer to here, so that we do not forget them.
   server's response handler, which is one piece of work that would
   close both. The corpus keeps `ra` in its divergent list so that the
   day it becomes settable, the case fails and says so.
-* **A DNS socket that dies does not stop the daemon, where a DHCP
-  one does.** A DHCP socket failing is fatal and says so. A DNS
-  socket failing is reported only when the daemon stops, through the
-  error from the graceful shutdown, so a daemon whose DNS server has
-  died keeps running and keeps handing out leases that name it as the
-  resolver -- which is the configuration this phase existed to make
-  honest, broken again and silently. hickory reports a dead socket
-  only to whoever awaits the server, so detecting it needs a task and
-  a cancellation handle per served network, which is more than the
-  phase that introduced the socket should bolt on at the end. What
-  partly covers it meanwhile is the diagnostics: a daemon that has
-  stopped answering stops moving `dns_queries_answered_
-  authoritatively`, so the counter is the field signal until the
-  watch exists. Worth fixing in the phase that adds the namespace
-  datapath, which has to hold a handle per network anyway.
+* **Done: a DNS socket that dies stops the daemon, where a DHCP one
+  does, and it is noticed at the next read of the socket rather than
+  when it dies.** Phase 7a made each served interface two servers, one
+  per socket, because the library's wait ends only when every socket a
+  server owns has ended, and a server that ends unasked stops the daemon
+  with a message naming the transport, the interface and the network.
+  The lab destroyed both UDP sockets of a running daemon with `ss -K`
+  and measured the bound: the daemon was still running sixty seconds
+  later with nothing asked of it, and stopped one second after the next
+  query. A socket destroyed from outside keeps its address and loses
+  its interface binding, and nothing reports it until something reads.
+  Closing the gap would mean polling a socket nobody is using, a cost on
+  every served interface for a failure nothing yet notices, so it was
+  left; revisit it if an idle network ever matters, and until then read
+  the log's time as the next query's and not the failure's. A household
+  asks constantly.
 * **A refusal carries no Extended DNS Error, so it is not
   diagnosable.** A network with no upstream resolver answers REFUSED
   for a name outside its zones, which is what the reference
@@ -1533,47 +1647,102 @@ chosen to defer to here, so that we do not forget them.
   compiles. The fix, when that day comes, is an advisory ignore
   naming the crate and this reason -- not an `exceptions` entry,
   which is about licences.
-* **A static record can only be an address record.** The store's
-  `static_record` table CHECKs its type against a list that holds
-  `a` and nothing else, so the alias to something off-network that
-  `docs/api-design.md` gives as the example of a static record
-  cannot be written yet. The reason is the project's own: a record
-  of a type the DNS front-end cannot answer would be a configured
-  answer that is silently never given, which is the failure mode
-  this repository is organised against. Adding a type means adding
-  it in three places in one commit -- the CHECK, the `RecordData`
-  enum and the front-end's answer -- and the first consumer to ask
-  for CNAME, TXT or SRV is what should drive it. Related: a record
-  name is letters, digits and hyphens only, so an underscore label
-  such as `_tcp` is refused, which SRV would need.
+* **Done in part: a static record may now be an address, an alias or a
+  text record, and the types still missing are SRV, MX, AAAA and NS.**
+  Phase 7a rebuilt `static_record` to widen the CHECK -- SQLite cannot
+  alter one -- and added the types together with the answers that serve
+  them, which is the rule: a type nothing answers would be a configured
+  answer that is silently never given. An underscore is allowed in a
+  record name and not in a host name or a zone suffix. What is missing
+  is specific. **SRV** is the first consumer's to ask for, its name
+  being the reason an underscore was needed, and it wants a record whose
+  data is four fields rather than one. **MX** likewise, and nothing in
+  the household has asked. **AAAA** is missing for a different reason:
+  IPv6 is out of this project, and a name held with an address record
+  and asked for AAAA is correctly NODATA. **NS** at anywhere but the
+  apex is a delegation, which nothing here does, and the apex NS is
+  derived and cannot be overridden. A type is added in three places in
+  one commit -- the store's constraint, its record type and the
+  front-end's answer -- and the first consumer to ask is what drives
+  it.
 * **An upstream resolver has no port and no preference.** It is
   keyed `(network, address)`, so a network cannot forward to two
   resolvers at one address on different ports, and cannot say which
   of its resolvers to prefer. Port 53 is what a home deployment
-  uses and no consumer has asked for another, which is the same
-  discipline the deferred option table is deferred under. It does
+  uses and no consumer has asked for another, which is the discipline
+  the option table was built under. A forwarded name has no port for the
+  same reason. It does
   have one cost today rather than later: a test with a stub
   upstream must bind a distinct loopback address on port 53 rather
   than an ephemeral port, which works because `127.0.0.0/8` is all
   local and the build container's unprivileged ports start at zero.
   Adding a port means the key grows a column.
-* **There is no table of options, so a DHCPv4 answer carries
-  exactly nine.** The store holds none, and phase 5 derived what it
-  could -- the server identifier, mask, broadcast address, router and
-  name server from the arrival interface, the times from the lease
-  time -- rather than build a configuration surface. So an operator
-  cannot give a network a router or name server that is not this
-  machine, a domain name, an MTU, or anything outside those nine, and
-  cannot override one per client. The shape to build when a consumer
-  names an option it needs is a row of an option code, a scope of a
-  network or a binding, and bytes, with the front-end looking it up
-  beside the derived values and the derived values as the defaults.
-  Decide it from that consumer rather than from dnsmasq's directives:
-  the option grammar is the thing this project was able to delete.
-  The encoder writes one call per option in a sequence a reader can
-  reorder, so nothing there needs undoing first. Where an option's
-  value is operator-supplied, `docs/provenance.md` will want a row for
-  any order or presence it makes visible.
+* **Done in part: a network's DHCPv4 options are a table, and seven
+  codes are configurable.** Phase 7a added `dhcp_option`, keyed
+  `(network, code)`, with codes 3, 4, 6, 42, 44, 119 and 121; a value
+  for 3 or 6 replaces the derived one and no row leaves it alone. What
+  is not done is deliberate. **Options 249 and 150 were excluded**:
+  both are defined and neither is set in the LAN's configuration, 249
+  being the Microsoft spelling of option 121 and 150 a TFTP server
+  address. A code nothing serves would be a configured answer that is
+  silently never given, and the column's constraint lists exactly the
+  codes there is an encoder for, so the next code arrives in one change
+  with its encoder. **Options 1, 28, 51, 53, 54, 58 and 59 are not
+  configurable and will not be**: a mask, a broadcast address, the lease
+  timers and the server identifier are facts about the interface and
+  the lease. The scope is a network and not a binding, so a value
+  cannot be overridden for one client, and nothing has asked; the
+  shape is the same row with a scope column. An MTU and the boot options
+  wait for phase 10. The order of the five codes with no derived value
+  is teneral's own choice -- ascending, after option 15 -- because the
+  reference's order is its configuration reversed and is not a protocol
+  fact; see `docs/dhcpv4.md`.
+* **Declined: RFC 3396 splitting of an option above 255 octets.** An
+  option whose value exceeds 255 octets is refused on the write path,
+  naming its length, and never split across several instances of its
+  code. The reason is that `Answer::encode` is infallible, which is why
+  there is no error path through the function that builds the bytes a
+  hostile client reads. Splitting would put a second encoding and a
+  length computation inside it; refusing keeps the fallible part where
+  an operator is standing. The reference implementation was measured
+  refusing the same configuration at the same limit and declining to
+  start, and never splitting, so this is a match; the premise the plan
+  was first written on, that it splits, was false. What it costs is
+  that a search list or a route table that does not fit in one option
+  cannot be configured: the household's are 20 octets after compression
+  and 5, against 255. The length checked is the uncompressed one, an
+  upper bound on what any conforming encoder writes. Revisit only with
+  a configuration that does not fit, and then split at the write path's
+  boundary and not in `encode`.
+* **The total size of a reply carrying several configured options is
+  unbounded, and this is a defect and not a divergence.** The store
+  refuses a value above 255 octets, one code at a time, and `encode`
+  sends an answer whole. Seven codes at that bound, with a suffix and a
+  client's name, make a DHCP message of 2,386 octets where RFC 2131
+  section 2 obliges a client to be prepared for 548 of them -- 576 of
+  IP datagram -- and on the link this deployment uses that is two IP
+  fragments. Three findings bound what can be said. RFC 2131 does not
+  oblige a server to honour the client's stated maximum: section 3.5
+  says a client SHOULD send option 57 and the only server-side rule is
+  that a reply MUST NOT carry one. RFC 2132 section 9.10 sets that
+  option's minimum legal value at 576, so a client sending it is asking
+  for more and not for less. And **teneral does not read option 57 at
+  all**, so it has nothing to budget against. The reference accepts a
+  value too large for the reply, drops it and logs `no space left in
+  packet` (`dhcp-option-without-room-is-dropped-silently`), and **which
+  option it drops was not measured**, so there is no drop policy to
+  copy. A bound on the write path cannot be made honestly because the
+  store does not know the suffix a network publishes, the client's own
+  name or what the client can accept. So a fix needs three things: the
+  parser reading option 57, with the measurement that is its own;
+  a budget computed per reply, from what the client said, against the
+  per-answer length the encoder already computes; and a decision, with
+  something to measure it against, about which option is dropped first.
+  Until then the household's configuration is 59 octets of options in a
+  reply of 412 against the 548 a client must accept, a test asserts
+  both, and a test asserts that the worst case exceeds the bound, so
+  that bounding it without saying so fails. Nothing here comes near the
+  limit; the exposure is an operator who configures several long values.
 * **A DECLINE is revoked and logged, and the address may be offered
   again.** A DECLINE says the address teneral handed out is already
   in use by something the store does not know about. Phase 5 revokes
@@ -1693,6 +1862,52 @@ chosen to defer to here, so that we do not forget them.
   refusal with no provenance row behind it. Measure what dnsmasq does
   with that message and then either fall through to the renewing path
   or keep the NAK with the row that justifies it.
+
+* **A cut or looping alias chain logs a line per query, and the
+  write path could refuse the loop instead.** `chase` warns each
+  time a chain loops or hits the eight-hop bound, and both are
+  persistent misconfigurations, so the journal grows at whatever rate
+  clients ask. The DHCPv4 relay path solves this shape with a
+  remembered set, but that path owns a mutable decider where a zone
+  handler is shared behind an `Arc` and answers from `&self`, so the
+  same fix would put a lock on the busiest read there is for a
+  misconfiguration that should not exist. The better fix is at the
+  write path: every name holds at most one alias, so the alias graph
+  is functional and a bounded walk from a new edge's target either
+  terminates or returns to the name being written, which makes a loop
+  completely detectable where the operator is standing. That is an
+  API behaviour change -- a write that is accepted today -- so it
+  wants its own change rather than a review round's. The depth bound
+  is not symmetrical: adding an edge can lengthen a chain whose head
+  is an unbounded fan-in away, so the eight-hop warning stays.
+
+* **One resolver, cache and connection pool per forwarded name per
+  network.** `forwarder_for_name` builds a whole
+  `ForwardZoneHandler` for each distinct forwarded name and the
+  catalog does it per network, where the whole-network forwarder
+  costs one per network. The isolation argument is why nothing is
+  shared across networks and it is not in question; what is unmeasured
+  is the per-handler footprint. For the household this was built for
+  the count is one or two. For the cloud consumer phase 9 names it
+  could be thousands in one process, so the footprint wants measuring
+  before that phase commits to the shape, and if it matters the
+  sharing that preserves the property is one resolver per distinct
+  resolver *set* within a network.
+
+* **An alias at the name a zone's apex NS gives is accepted, and
+  RFC 2181 forbids what it makes.** `ns.<suffix>` answers an address
+  the front-end derives, and a record an operator writes there wins
+  over it. Where that record is a CNAME, the zone publishes an NS
+  pointing at an alias, which RFC 2181 section 10.3 forbids; and the
+  derived address cannot simply be added beside it, RFC 1034 section
+  3.6.2 allowing nothing beside a CNAME. So the daemon answers the
+  alias as written and `docs/dns.md` says what the operator has
+  made. The fix is a refusal on the write path -- a CNAME at the
+  name a zone of the network derives its name server from -- which
+  is an API behaviour change on a write accepted today, and it wants
+  the same treatment as the alias-loop refusal above: one change,
+  not a review round's. The store already holds the labels
+  (`DERIVED_LABELS`), so it has what the refusal needs.
 
 * **The retained captures have one copy, on a path named for not
   being backed up.** Every observed row added in phase 5 cites a pcap

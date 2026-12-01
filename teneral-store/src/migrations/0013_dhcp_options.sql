@@ -1,0 +1,149 @@
+-- The DHCPv4 option values a network answers with, where they are not
+-- derived from the interface the request arrived on.
+--
+-- Applied to a database that already carries every resource, the
+-- tokens, the actor columns, the network's lease time, its zones, the
+-- name a client asks to be called and the reverse index. As with every
+-- migration here, this file is never edited once it has been released:
+-- a change to the shape of this table is a new file beside it, because
+-- an edit here describes a database that only a fresh install has ever
+-- had.
+--
+-- One table, STRICT like every other in this schema, and a child of
+-- `network` with `ON DELETE RESTRICT`: a network whose options are
+-- configured refuses to be deleted rather than quietly discarding
+-- them, and the refusal names what is in the way. An option silently
+-- dropped with its network would be a client answered with a derived
+-- router address where an operator had configured a different one, and
+-- the first symptom would be a host that cannot reach its own default
+-- gateway.
+
+-- An option value: a code, under a network, and the value to answer
+-- with.
+--
+-- A row per code rather than a column per option, and that is the
+-- shape the configuration grammars this replaces already have --
+-- `dhcp-option=<code>,<value>` in one, `option <name> <value>` against
+-- a code definition in the other. Both say the same thing: an option
+-- is a code with a value. A server that modelled it as a column would
+-- have to migrate its schema to learn the next one, which is the cost
+-- this table exists to avoid, and the alternative considered and
+-- declined was widening the type the front-end derives its answer from
+-- by a field per option -- which puts the answer's shape in the type
+-- system and makes the next code a schema change.
+--
+-- The primary key is `(network, code)`, which is the whole of the
+-- resource's identity, with the network leading it as every key in
+-- this schema does. One network answers one value for one code: two
+-- rows for a code would be two configured answers to one question with
+-- nothing saying which a client would get. The same code in two
+-- networks is the ordinary case rather than a conflict -- a home
+-- network's router and a tenant network's are different hosts -- which
+-- is why the code is not an identity on its own and there is no table
+-- in which it is one.
+--
+-- `value` is the only column outside the key, so it is the only thing
+-- about one of these that can change. That is deliberate and it is the
+-- difference from `static_record`, whose data is in its key because one
+-- name legitimately holds several records: a code holds one value, and
+-- an operator changing which resolver a network advertises is changing
+-- this row rather than removing one and writing another. A removal and
+-- a write would also leave a window in which the network advertised no
+-- resolver at all.
+--
+-- `code` is constrained to the codes the front-end knows how to
+-- encode. The CHECK duplicates a list that also exists in the code,
+-- exactly as `selector_kind` does in `0003_bindings.sql` and
+-- `static_record`'s `type` does in `0010_zones.sql`, and for the same
+-- reason: a code the front-end cannot write would be a value an
+-- operator configured, that the store stored, and that no client would
+-- ever be answered with -- a configured answer that is silently never
+-- given. The two lists are held together by a test that writes every
+-- code the code knows through the engine directly and asserts the
+-- table takes them all. A further code arrives in the same commit as
+-- the encoder that writes it, which is the discipline that keeps the
+-- column honest.
+--
+-- The seven are the ones a consumer has asked for, and each is a list
+-- of something. 3 is the routers a client should use (RFC 2132 section
+-- 3.5), 4 the time servers (3.6), 6 the domain name servers (3.8), 42
+-- the NTP servers (RFC 2132 section 8.3) and 44 the NetBIOS name
+-- servers (8.5) -- all five lists of IPv4 addresses. 119 is the domain
+-- search list (RFC 3397), a list of names. 121 is the classless static
+-- routes (RFC 3442), a list of destination-and-router pairs. Codes 3
+-- and 6 are the two the front-end already derives from the arrival
+-- interface, and a row here replaces that derivation rather than
+-- adding to it; the rest have no derived value to replace.
+--
+-- What is deliberately *not* here is any code describing the interface
+-- or the lease: the subnet mask, the broadcast address and the lease
+-- timers are facts the kernel and the network already hold, and a
+-- configured value for one of them could only contradict the fact. A
+-- server that let an operator state a mask disagreeing with the one on
+-- the interface would have built a way to be silently wrong, so those
+-- codes are absent from the CHECK and there is nowhere to write one.
+--
+-- `value` is TEXT holding the canonical rendering of whatever the
+-- code's type is, for the reason `static_record.rdata` is: the only
+-- question ever asked of it is equality, and the column has to be able
+-- to hold whatever the next code's value looks like. What keeps the
+-- equality sound is that the text is canonical -- the layer above
+-- parses the value according to its code and writes back the one
+-- rendering of it, so `192.168.1.1, 192.168.1.2` and
+-- `192.168.1.1,192.168.1.2` cannot become two spellings of one
+-- configuration, and a name in the search list is held lower case and
+-- without the root's trailing dot like every other name in this
+-- schema.
+--
+-- Parsing is also where a value the encoder could not write is
+-- refused, at the moment an operator is present to be told which code
+-- was wrong and why, rather than being stored and discovered by
+-- whatever tried to build a packet out of it. Two bounds are part of
+-- that refusal and are worth stating here because the column cannot
+-- carry them. A route's prefix length is 0 to 32 and its destination's
+-- host bits are zero, because the wire format carries only the
+-- significant octets of a destination and there is nowhere for the
+-- rest to go. And an option whose value would exceed 255 octets is
+-- refused outright: the length travels in one octet, so a longer value
+-- is one the format cannot describe.
+--
+-- RFC 3396 defines how to split a long value across several instances
+-- of one code, and this store will not. That is a narrowing with a
+-- cost -- a search list or a route table too long for one option
+-- cannot be configured at all -- and it buys the one property that
+-- matters more: the function that writes an answer's bytes stays
+-- infallible, because everything it will be handed was refused here if
+-- it could not be written. The reference implementation was measured
+-- refusing the same configuration at the same limit and declining to
+-- start, so the refusal is a match rather than a divergence.
+--
+-- The 255 octets are counted from the canonical value as the format
+-- writes it out in full, which is an upper bound on what any encoder
+-- will produce rather than a prediction of one. It matters only for
+-- the search list, where the format permits a name's shared suffix to
+-- be written once and pointed at, and the reference was measured doing
+-- so: a bound computed without that compression can only refuse a
+-- value a compressing encoder would have fitted, never accept one it
+-- could not write. The asymmetry is the whole reason for choosing it
+-- in that direction. A real configuration is nowhere near either
+-- number -- two search domains cost about thirty octets and a default
+-- route five -- so no operator meets the difference.
+CREATE TABLE dhcp_option (
+    network TEXT NOT NULL REFERENCES network(name) ON DELETE RESTRICT,
+    code INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    cursor_seq INTEGER NOT NULL,
+    written_by TEXT NOT NULL,
+    PRIMARY KEY (network, code),
+    CHECK (code IN (3, 4, 6, 42, 44, 119, 121))
+) STRICT;
+
+-- No index beside the primary key. The only question asked of this
+-- table is "every option this network sets", which is the key's
+-- leading column, answered in the order the key already holds the
+-- codes in -- and that is the question the front-end asks once per
+-- answer it builds. An index on the code alone would answer which
+-- networks configure a given code, which nothing should be asking and
+-- which is the same shape of leak `0010_zones.sql` warns about above
+-- its own tables: a lookup that can be answered without naming a
+-- network is the shape that serves one network's answer to another.
