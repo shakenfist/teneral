@@ -290,8 +290,8 @@ mod tests {
 
     use super::{
         Answerable, Cost, FAILURES_BEFORE_THE_SOCKET_IS_BLAMED, ReceiveFailure, after, answerable,
-        wait_for_failure,
     };
+    use crate::serve::wait_for_failure;
 
     /// Long enough to be sure a future that was going to resolve has,
     /// and short enough that four of them are not felt.
@@ -440,33 +440,6 @@ fn after(failure: &ReceiveFailure, consecutive: u32) -> Cost {
         Cost::TheDatagram
     } else {
         Cost::TheSocket
-    }
-}
-
-/// Wait for a served socket to fail, or forever when none is served.
-///
-/// `None` is the daemon that was not asked to serve DHCP at all, and
-/// it waits forever so that the caller can select on this without
-/// knowing which daemon it is.
-pub async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
-    let Some(mut watcher) = watcher else {
-        std::future::pending::<()>().await;
-
-        return;
-    };
-
-    loop {
-        if *watcher.borrow_and_update() {
-            return;
-        }
-
-        // Every sender gone means the service was dropped, which
-        // happens when the daemon is already stopping. That is not a
-        // failure to report, so this waits out whatever else is
-        // stopping the daemon rather than claiming one.
-        if watcher.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
     }
 }
 

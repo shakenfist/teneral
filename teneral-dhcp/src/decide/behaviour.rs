@@ -1798,6 +1798,50 @@ async fn a_name_an_operator_configured_is_not_handed_to_a_client_that_asks_for_i
     }
 }
 
+#[tokio::test]
+async fn a_client_asking_for_a_label_a_zone_derives_is_told_why_it_has_none() {
+    // The label every zone derives a name from, asked for from the
+    // wire. The store answers with it for nobody, so the client is
+    // given an address and told no name -- and the note says which of
+    // the two reasons it was, because "this network answers with it
+    // for nobody" would send an operator looking for a collision that
+    // is not there.
+    let lab = Lab::new("name-a-zone-derives").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+
+    for ifname in [ALPHA_IF, BETA_IF] {
+        let decided = lab
+            .decider
+            .answer(&Lab::arrival(ifname), &discover_named(b"ns"))
+            .await
+            .expect("an offer");
+        let offered = lab.sent().only().offered_address();
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Offer));
+        lab.sent().clear();
+
+        let decided = lab
+            .decider
+            .answer(
+                &Lab::arrival(ifname),
+                &selecting_named(SERVER_ADDRESS, offered, b"ns"),
+            )
+            .await
+            .expect("an acknowledgement");
+        assert_eq!(decided.outcome, Outcome::Sent(AnswerKind::Acknowledgement));
+        assert_eq!(lab.sent().only().option(HOST_NAME), None);
+        lab.sent().clear();
+
+        match decided.notes.as_slice() {
+            [Note::ClientNameNotGiven { detail, .. }] => {
+                assert!(detail.contains("derives ns.<suffix>"), "{detail}");
+            }
+            other => panic!("expected one note about the name, got {other:?}"),
+        }
+    }
+}
+
 /// Option 15, the domain name.
 const DOMAIN_NAME: u8 = 15;
 

@@ -264,6 +264,41 @@ const DNS_NAME_LIMIT: usize = 255;
 /// has six bits and a longer label has nowhere to say how long it is.
 const DNS_LABEL_LIMIT: usize = 63;
 
+/// The label a zone's handler puts in front of the suffix to make the
+/// mail box its SOA names.
+pub const HOSTMASTER_LABEL: &str = "hostmaster";
+
+/// The label a zone's handler puts in front of the suffix to make the
+/// name of the server that answers for it.
+///
+/// `ns` is the conventional label, and the one the reference
+/// implementation was given when its apex NS was measured.
+pub const NAMESERVER_LABEL: &str = "ns";
+
+/// The labels a zone derives a name from, inside every zone a network
+/// publishes.
+///
+/// Spelled in this crate rather than in the front-end that builds the
+/// names out of them, because what makes them reserved is what this
+/// store does about them: it leaves room for the longest in front of
+/// every suffix it accepts ([`DERIVED_NAME_OCTETS`]), and it publishes
+/// no projected name at any of them ([`client_name_holder`]). Both of
+/// those are derived from this one list, so a third derived name is
+/// added here and the room and the reservation follow it.
+pub const DERIVED_LABELS: [&str; 2] = [HOSTMASTER_LABEL, NAMESERVER_LABEL];
+
+/// Whether `label` is one a zone derives a name from.
+///
+/// Case-insensitively, because the callers are not all holding a
+/// canonical name: the DHCPv4 front-end asks with the label as the
+/// client sent it, so that it can tell an operator why a client was
+/// not given the name it asked for.
+pub fn is_derived_label(label: &str) -> bool {
+    DERIVED_LABELS
+        .iter()
+        .any(|derived| derived.eq_ignore_ascii_case(label))
+}
+
 /// How many octets the longest name a zone's own handler derives puts
 /// in front of that zone's suffix.
 ///
@@ -271,6 +306,13 @@ const DNS_LABEL_LIMIT: usize = 63;
 /// length octet and ten for the label. The apex NS's `ns` is shorter
 /// and the apex itself adds nothing, so this one number is the whole
 /// of the room those names need.
+///
+/// Computed from [`DERIVED_LABELS`] rather than written down, so that
+/// a derived name added to that list widens the room a suffix has to
+/// leave without anybody doing the arithmetic again. The store's
+/// `a_zone_suffix_with_no_room_for_the_names_it_derives_is_refused`
+/// holds the arithmetic itself to eleven, which is what would notice a
+/// change to this expression.
 ///
 /// It is subtracted from [`DNS_NAME_LIMIT`] on the zone's write path
 /// because the alternative is a zone the API took and the DNS
@@ -285,9 +327,30 @@ const DNS_LABEL_LIMIT: usize = 63;
 /// Stated here and held to it there. The front-end's
 /// `the_names_a_zone_derives_fit_the_room_the_store_leaves` asserts
 /// every prefix it puts in front of a suffix is within this, so a
-/// third derived name longer than `hostmaster` fails that test rather
-/// than making this number quietly not enough.
-pub const DERIVED_NAME_OCTETS: usize = 11;
+/// derived name longer than `hostmaster` fails that test rather than
+/// making this number quietly not enough.
+pub const DERIVED_NAME_OCTETS: usize = longest_derived_label() + 1;
+
+/// The longest of [`DERIVED_LABELS`], in characters.
+///
+/// A `const fn` and a loop rather than an iterator, which is what a
+/// constant can be computed with: the length has to be a constant, or
+/// the write path's refusal would be reading it at run time to answer
+/// a question about a schema.
+const fn longest_derived_label() -> usize {
+    let mut longest = 0;
+    let mut index = 0;
+
+    while index < DERIVED_LABELS.len() {
+        let length = DERIVED_LABELS[index].len();
+        if length > longest {
+            longest = length;
+        }
+        index += 1;
+    }
+
+    longest
+}
 
 /// The canonical form of a DNS name, or a sentence saying what is
 /// wrong with it, with the rule about a label's characters supplied by
@@ -2079,6 +2142,39 @@ pub(crate) fn client_name_holder(
         return Ok(None);
     };
 
+    // A label a zone derives a name from is held by nobody, whoever
+    // asked for it and whichever of this network's zones it would be
+    // published under. `ns.<suffix>` is the host the apex NS names, so
+    // a projection answering there is a resolver that follows the
+    // delegation arriving somewhere that is not the daemon -- and on a
+    // network that accepts client names, the name is asked for in an
+    // unauthenticated DHCPv4 packet carrying option 12.
+    //
+    // Refused here, where the precedence is, and not in the front-end
+    // that derives the name. A projected name is answered forwards and
+    // backwards out of this one function, so a front-end that held the
+    // name back on the forward path would still have handed it out as
+    // the reverse of the client's address -- the two answers
+    // disagreeing about who holds a name, which is the thing this
+    // file exists to make impossible.
+    //
+    // Not refused where the name is *written*, for the reason the
+    // whole precedence is applied at a read: a lease's host name
+    // arrives in a packet and cannot be answered with an error, and a
+    // binding's would be an operator refused a label that is a label.
+    // Reserving it at the read is reversible and reserves it in every
+    // zone the network goes on to publish, including the ones written
+    // after the binding.
+    //
+    // `hostmaster` is reserved on the same rule, and the harm there is
+    // smaller: nothing resolves the mail box an SOA names, so what a
+    // projection at it costs is mail to the zone's mail box reaching a
+    // client. One rule for the names a zone derives is worth more than
+    // an exception sized to today's consequence.
+    if is_derived_label(&label) {
+        return Ok(None);
+    }
+
     // An operator's own record, looked for under each of this
     // network's zones, because a record is stored under its whole
     // owner name and a client sends a label. A label held by a record
@@ -2622,7 +2718,15 @@ pub(crate) fn forward_name(
     name: &str,
     address: Ipv4Addr,
 ) -> Result<Option<ForwardName>> {
-    let name = canonical_record_name("forwarded name", name)?;
+    // The read's grammar and not the write's, which is the asymmetry
+    // [`static_record`] has and for the same reason: a caller asking
+    // whether this store holds a row is asking a question a name no
+    // row could carry answers with "no". The two write paths keep
+    // [`canonical_record_name`], where an operator is standing to be
+    // told what is wrong with what they typed.
+    let Some(name) = dns_name_read(name) else {
+        return Ok(None);
+    };
 
     let found: Option<(String, i64, String)> = conn
         .query_row(

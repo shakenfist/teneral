@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use teneral_store::{
     AddressRange, Binding, BindingStore, ClientIdentity, DhcpOption, Error as StoreError,
-    NameOrigin, Network, Zone,
+    NameOrigin, Network, Zone, is_derived_label,
 };
 
 use crate::decide::ACTOR;
@@ -737,6 +737,16 @@ impl<E: Egress> Decider<E> {
                             .map(|record| format!("{} {}", record.record_type(), record.rdata()))
                             .collect::<Vec<_>>()
                             .join(", ")
+                    ),
+                    // A label every zone this network publishes
+                    // derives a name from. The store holds it back
+                    // from every projection rather than answering
+                    // with one, so saying nobody holds it would be
+                    // true and would leave an operator looking for a
+                    // collision that is not there.
+                    None if is_derived_label(asked) => format!(
+                        "every zone of this network derives {asked}.<suffix> itself, so no \
+                         client is given the label"
                     ),
                     // Nobody holds it and this client was not given
                     // it either, which is what a network that stopped

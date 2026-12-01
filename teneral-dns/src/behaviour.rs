@@ -2099,6 +2099,131 @@ async fn a_record_an_operator_wrote_at_the_name_servers_name_wins_over_the_deriv
 }
 
 #[tokio::test]
+async fn a_client_that_asks_for_the_name_servers_label_is_not_answered_with() {
+    // The collision at this name that a stranger can cause. A network
+    // that accepts client names takes the label out of option 12 of an
+    // unauthenticated DHCPv4 packet, and the label `ns` would
+    // otherwise project `ns.lan` on to the client's own address --
+    // under the name this zone publishes as its name server, so a
+    // resolver that followed the delegation would arrive at the
+    // client. The store publishes no projection at a label a zone
+    // derives a name from, forwards or backwards, and this is that
+    // seen from the wire.
+    let lab = Lab::new("apex-ns-client-name").await;
+    for network in [ALPHA, BETA] {
+        lab.accept_client_names(network).await;
+    }
+    lab.lease(ALPHA, ALPHA_MAC, ALPHA_ADDRESS, "ns").await;
+    lab.lease(BETA, BETA_MAC, BETA_ADDRESS, LABEL).await;
+
+    let served = lab.serve().await;
+
+    // The derived address, not the client's.
+    let address = served.alpha.reply("ns.lan", RecordType::A).await;
+    assert_eq!(address.addresses(), vec![SERVER_ADDRESS]);
+    assert!(address.header.authoritative());
+
+    // And nothing backwards either, which is the half a front-end
+    // guarding only the forward path would have left: a PTR naming
+    // the client `ns.lan` is the answer an access-control list reads.
+    let back = served
+        .alpha
+        .reply(&reverse(ALPHA_ADDRESS), RecordType::PTR)
+        .await;
+    assert_eq!(back.header.rcode(), NXDOMAIN);
+    assert!(back.ptr_names().is_empty(), "{:?}", back.ptr_names());
+
+    // Beta's client asked for an ordinary label and has it, both ways
+    // round -- so what is asserted above is this one label and not a
+    // client's name going unanswered.
+    let beta = served.beta.reply(NAME, RecordType::A).await;
+    assert_eq!(beta.addresses(), vec![BETA_ADDRESS]);
+    let beta_back = served
+        .beta
+        .reply(&reverse(BETA_ADDRESS), RecordType::PTR)
+        .await;
+    assert_eq!(beta_back.ptr_names(), vec!["printer.lan."]);
+}
+
+#[tokio::test]
+async fn a_record_that_says_nothing_about_an_address_leaves_the_derived_one() {
+    // The precedence at this name was all or nothing, and a record of
+    // a type that holds no address took it: a text record at `ns.lan`
+    // left an address query answering NODATA while the apex went on
+    // naming `ns.lan` as the zone's name server -- the lame
+    // delegation the derived record exists to avoid, caused by a
+    // record that was not about addresses at all.
+    let lab = Lab::new("apex-ns-text").await;
+    lab.text(ALPHA, "ns.lan", &["a note about the resolver"])
+        .await;
+
+    let served = lab.serve().await;
+
+    // The address is derived as it is where nothing holds the name.
+    let address = served.alpha.reply("ns.lan", RecordType::A).await;
+    assert_eq!(address.addresses(), vec![SERVER_ADDRESS]);
+
+    // And the operator's record still answers its own type, which is
+    // what says the derived address joined the answer rather than
+    // replacing what was there.
+    let text = served.alpha.reply("ns.lan", RecordType::TXT).await;
+    assert_eq!(
+        text.txt_strings(),
+        vec![vec!["a note about the resolver".to_owned()]]
+    );
+
+    // Everything, which for this name is both.
+    let any = served.alpha.reply("ns.lan", RecordType::ANY).await;
+    assert_eq!(any.addresses(), vec![SERVER_ADDRESS]);
+    assert_eq!(any.message.answers.len(), 2);
+
+    // Beta holds no record there and answers the derived address, so
+    // one test says both that the derivation is reached and that the
+    // record above did not remove it.
+    let derived = served.beta.reply("ns.lan", RecordType::A).await;
+    assert_eq!(derived.addresses(), vec![SERVER_ADDRESS]);
+}
+
+#[tokio::test]
+async fn an_alias_at_the_name_servers_name_is_answered_alone() {
+    // The one shape the derived address is not added to. RFC 1034
+    // section 3.6.2 allows nothing beside a CNAME, so an address added
+    // at an aliased name would publish a node no resolver should be
+    // sent to -- and the chase already answers the question, through
+    // the alias, with an address.
+    //
+    // It is a configuration RFC 2181 section 10.3 forbids an NS record
+    // to point at, and this answers it rather than correcting it:
+    // `docs/dns.md` says so, where an operator reads it.
+    let lab = Lab::new("apex-ns-alias").await;
+    lab.record(ALPHA, NAME, ALPHA_ADDRESS).await;
+    lab.alias(ALPHA, "ns.lan", NAME).await;
+
+    let served = lab.serve().await;
+
+    // An address query is chased, and the address it arrives at is the
+    // alias target's rather than this server's.
+    let chased = served.alpha.reply("ns.lan", RecordType::A).await;
+    assert_eq!(chased.answer_names(), vec!["ns.lan.", "printer.lan."]);
+    assert_eq!(chased.addresses(), vec![ALPHA_ADDRESS]);
+
+    // `ANY` is where the node's shape is decided, because an alias is
+    // not chased for it -- RFC 1034 section 3.6.2 makes `ANY` at an
+    // alias node mean the alias. So this is the query that would
+    // publish a CNAME and an address at one name if the derived
+    // address joined an aliased answer, and it is the one an address
+    // query cannot assert: that one returns before this is reached.
+    let any = served.alpha.reply("ns.lan", RecordType::ANY).await;
+    assert_eq!(any.answer_names(), vec!["ns.lan."]);
+    assert_eq!(any.message.answers.len(), 1);
+    assert!(
+        any.addresses().is_empty(),
+        "an address was published beside an alias: {:?}",
+        any.addresses()
+    );
+}
+
+#[tokio::test]
 async fn the_name_the_apex_ns_gives_reverses_to_nothing() {
     // The asymmetry this phase documented, asserted rather than
     // described. The forward side derives `ns.<suffix>` for every zone

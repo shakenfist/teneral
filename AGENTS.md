@@ -76,6 +76,14 @@ and each of them has already been decided:
   from. Adding any of those would let an operator state a fact about
   a client that the client's own binding is the source of, and would
   offer a consumer a subscription that never delivers anything.
+  Two labels are published for no projection at all: `ns` and
+  `hostmaster`, which every zone derives a name from. They are
+  reserved in `client_name_holder` and nowhere else, because the
+  forward and the reverse read both pass through it and a
+  reservation made in a front-end would close one direction only.
+  `DERIVED_LABELS` is the list the reservation and the room a zone
+  suffix has to leave are both computed from, so a name a zone
+  comes to derive is added there.
 - **No test binds a listening socket in a test process that also
   starts child processes.** Tests are threads of one process and
   `Command::spawn` forks and execs inside one call, so for the

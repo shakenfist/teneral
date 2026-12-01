@@ -757,12 +757,18 @@ message Resource {
     ForwardName forward_name = 10;
   }
 
-  // 11-13: held for the resources a later phase designs, the content
+  // 11-18: held for the resources a later phase designs, the content
   // blobs being the one foreseen. Nothing stands in for them here: a
   // message reserved for an interface that has not been designed is a
   // guess a consumer could compile against. A projected record is not
   // among them, for the reason `ResourceKind` gives: it is a view of
   // one of the states above rather than a state of its own.
+  //
+  // The range is eight and not three. Two resources arrived in one
+  // change here, which is what a phase that adds a front-end's worth
+  // of configuration looks like, and a hold narrower than the thing
+  // it is holding for is a hold that has to be widened by whoever
+  // reaches it -- at which point nothing is being held.
 }
 
 // A suffix one network is authoritative for.

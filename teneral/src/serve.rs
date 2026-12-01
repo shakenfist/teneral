@@ -8,6 +8,7 @@ use teneral_api::{DnsCounters, Listener, ServerConfig};
 use teneral_store::{BindingStore, Retention, SqliteStore, SystemClock, TokenStore};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 use crate::cli::ServeArgs;
 use crate::dhcp;
@@ -28,6 +29,42 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// library's own events reach the same place.
 pub(crate) fn log(message: &str) {
     eprintln!("teneral: {message}");
+}
+
+/// Wait for a served front-end's socket to fail, or forever where that
+/// front-end is not served.
+///
+/// `None` is the daemon that was not asked to serve this protocol at
+/// all, and it waits forever so that the select below can hold an arm
+/// for each front-end without knowing which daemon it is.
+///
+/// Here rather than in either front-end, for the reason
+/// [`named_once`] is: both have one of these signals and
+/// the wait is the same wait, so a copy in each would be two, and a
+/// third front-end would copy whichever it read first. The signal
+/// itself is each front-end's own -- what has to have ended for it to
+/// fire differs, a DHCPv4 socket being a socket and a DNS server owning
+/// one -- and this only waits.
+pub(crate) async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
+    let Some(mut watcher) = watcher else {
+        std::future::pending::<()>().await;
+
+        return;
+    };
+
+    loop {
+        if *watcher.borrow_and_update() {
+            return;
+        }
+
+        // Every sender gone means the service was dropped, which
+        // happens when the daemon is already stopping. That is not a
+        // failure to report, so this waits out whatever else is
+        // stopping the daemon rather than claiming one.
+        if watcher.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Refuse a list that names an interface twice.
@@ -153,12 +190,12 @@ async fn serve(
         tokio::select! {
             _ = interrupt.recv() => log("stopping on SIGINT"),
             _ = terminate.recv() => log("stopping on SIGTERM"),
-            _ = dhcp::wait_for_failure(dhcp_failed) => log(
+            _ = wait_for_failure(dhcp_failed) => log(
                 "stopping: a socket DHCPv4 was served on can no longer be read, and a daemon \
                  that holds the protocol's port while answering nothing on it is worse than one \
                  that stopped",
             ),
-            _ = dhcp::wait_for_failure(dns_failed) => log(
+            _ = wait_for_failure(dns_failed) => log(
                 "stopping: a server DNS was served on has ended, and a daemon that goes on \
                  handing out leases naming itself as the resolver while it answers no queries is \
                  worse than one that stopped",

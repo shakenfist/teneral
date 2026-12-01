@@ -70,19 +70,23 @@ const SOA_EXPIRE: i32 = 1_209_600;
 const SOA_MINIMUM: u32 = 600;
 
 /// The label put in front of a zone's suffix to make the mail-box name
-/// in its SOA.
-const HOSTMASTER: &str = "hostmaster";
-
-/// The label put in front of a zone's suffix to make the name of the
-/// server that answers for it.
+/// in its SOA, and the one put in front of it to make the name of the
+/// server that answers for the zone.
 ///
-/// Derived rather than configured, exactly as the SOA's names are, and
-/// for the same reason: there is one host answering a teneral zone --
-/// the daemon the query reached -- so a column for its name would be a
-/// column that could disagree with the only possible answer. `ns` is
-/// the conventional label and the one the reference implementation was
-/// given when its apex NS was measured.
-const NAMESERVER: &str = "ns";
+/// Derived rather than configured, exactly as the SOA's other names
+/// are, and for the same reason: there is one host answering a teneral
+/// zone -- the daemon the query reached -- so a column for its name
+/// would be a column that could disagree with the only possible
+/// answer.
+///
+/// Taken from the store rather than spelled here, because what the
+/// store does with them is what makes them reserved: it leaves room
+/// for them in front of every zone suffix it accepts, and it publishes
+/// no projected name at either label. Two spellings of `ns` would be a
+/// name this zone publishes as its own name server and the store does
+/// not know to hold back.
+const HOSTMASTER: &str = teneral_store::HOSTMASTER_LABEL;
+const NAMESERVER: &str = teneral_store::NAMESERVER_LABEL;
 
 /// How many aliases one answer will follow.
 ///
@@ -309,21 +313,32 @@ impl StoreZoneHandler {
             // to go. Here the NS names the host the query already
             // reached, and saying so costs one derived record.
             //
-            // It is reached only when the store holds nothing at this
-            // name, which is the precedence every other name in the
-            // zone has and the right way round: a record an operator
-            // wrote at `ns.<suffix>` is a record an operator wrote, and
-            // a derived answer that beat it would be a configured
-            // record no query is ever answered from. The apex's own NS
-            // and SOA are not like that -- no operator can write
-            // either, so there is nothing of theirs to lose.
+            // This is the arm for the name nothing holds, which is the
+            // precedence every other name in the zone has and the
+            // right way round: a record an operator wrote at
+            // `ns.<suffix>` is a record an operator wrote, and a
+            // derived answer that beat it would be a configured record
+            // no query is ever answered from. The apex's own NS and
+            // SOA are not like that -- no operator can write either,
+            // so there is nothing of theirs to lose.
+            //
+            // What a *projection* claims at this name is settled
+            // before the read gets here: the store publishes no
+            // binding's and no client's name at a label a zone derives
+            // one from, so this arm is reached for a network that
+            // accepts client names and has a client called `ns` on it.
+            // That belongs there and not here, because a projected
+            // name is answered forwards and backwards out of one
+            // precedence, and a front-end that overrode it one way
+            // round would be a second precedence disagreeing with the
+            // first about who holds the name.
+            //
+            // The one case left to decide below is a record an
+            // operator wrote here that says nothing about where this
+            // host is.
             if name == &self.nameserver_queried {
                 if matches!(rtype, RecordType::A | RecordType::ANY) {
-                    return Ok(answered(vec![Record::from_rdata(
-                        self.nameserver.clone(),
-                        ttl,
-                        RData::A(A::from(self.server)),
-                    )]));
+                    return Ok(answered(vec![self.nameserver_address(ttl)]));
                 }
 
                 // The name exists -- this handler answers an address
@@ -355,7 +370,31 @@ impl StoreZoneHandler {
             ));
         }
 
-        let records = self.records_at(&zones, &answer, rtype)?;
+        let mut records = self.records_at(&zones, &answer, rtype)?;
+
+        // The derived address joins what the store holds at the name
+        // the apex NS gives, where what it holds says nothing about
+        // where that host is. A text record there is the ordinary
+        // case: it takes the name, and an all-or-nothing precedence
+        // would answer NODATA for the address -- the lame delegation
+        // this derived record exists to avoid, brought about by a
+        // record that was not about addresses at all.
+        //
+        // An alias is the one shape left alone. RFC 1034 section 3.6.2
+        // allows nothing beside a CNAME, so an address added there
+        // would publish a node no resolver should be sent; the chase
+        // above has answered it already, and an alias at this name is
+        // a configuration RFC 2181 section 10.3 forbids an NS record
+        // to point at -- which `docs/dns.md` says, rather than this
+        // code quietly correcting the operator.
+        if name == &self.nameserver_queried
+            && matches!(rtype, RecordType::A | RecordType::ANY)
+            && answer.addresses().is_empty()
+            && answer.alias().is_none()
+        {
+            records.push(self.nameserver_address(ttl));
+        }
+
         if records.is_empty() {
             // The name exists and holds no record of this type.
             // NOERROR with an empty answer section -- which the
@@ -549,6 +588,18 @@ impl StoreZoneHandler {
             ttl,
             RData::NS(NS(self.nameserver.clone())),
         )
+    }
+
+    /// The address the name the apex NS gives answers with.
+    ///
+    /// One statement of it for the two places it is reached: the name
+    /// nothing holds, and the name something holds that says nothing
+    /// about where the host is. Two spellings of it could come to
+    /// disagree about this zone's name server's address, which is the
+    /// same reason the NS record and this address are both derived
+    /// from the one suffix rather than configured.
+    fn nameserver_address(&self, ttl: u32) -> Record {
+        Record::from_rdata(self.nameserver.clone(), ttl, RData::A(A::from(self.server)))
     }
 
     /// The zone's SOA, derived.

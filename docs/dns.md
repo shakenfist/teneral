@@ -295,10 +295,51 @@ the same address option 3 and option 6 default to. Nothing is
 configured and nothing can disagree: there is one host answering a
 teneral zone, the daemon the query reached. A SOA answer carries the NS
 in its authority section, which is the shape the reference was
-measured emitting. A static record an operator wrote at `ns.<suffix>`
-wins over the derived address, as it does for every other name in the
-zone; the apex's own NS cannot be overridden, the store holding no NS
-type.
+measured emitting. The apex's own NS cannot be overridden, the store
+holding no NS type.
+
+The address is another matter, because `ns.<suffix>` is a name inside
+the zone and four things can stand at a name. What answers there is
+what decides whether the delegation this zone publishes leads back to
+a server or nowhere, so the precedence is worth stating in full.
+
+A **static record holding an address** wins, as it does for every
+other name in the zone: a record an operator configured and no query
+is answered from is the silent drop this project's premises start
+from. A record holding **no** address does not remove the derived one
+-- a text record at `ns.<suffix>` is answered for TXT and the derived
+address is answered for A -- because an all-or-nothing precedence
+there answers NODATA for the address while the apex goes on naming the
+name, which is the lame delegation the derived record exists to avoid.
+An **alias** is the one shape left alone: RFC 1034 section 3.6.2
+allows nothing beside a CNAME, so the chase answers it and nothing is
+added. An NS record pointing at an alias is forbidden by RFC 2181
+section 10.3, and a teneral zone whose `ns.<suffix>` is an alias is
+that configuration; the daemon answers it as written rather than
+correcting it.
+
+A **binding's or a client's projected name** never stands there. The
+store publishes no projection at a label a zone derives a name from --
+`ns` and `hostmaster`, in every zone a network publishes -- which
+matters most for a network that accepts client names, where the label
+arrives in option 12 of an unauthenticated DHCPv4 packet: a client
+called `ns` would otherwise answer under the name the zone publishes
+as its name server, and a resolver that followed the delegation would
+reach the client. It is decided in the store rather than here because
+a projected name is answered forwards and backwards out of one
+precedence, and a front-end that held the name back only forwards
+would still have handed the client the name in a PTR. The lease or
+binding row still records the name the client asked for; what the
+reservation changes is what is answered with, which is why it applies
+to a zone published after the row was written.
+
+A **forwarded name** at `ns.<suffix>`, and a **zone** published at it,
+both take the name -- the catalog's walk reaching either in front of
+the zone that derives it -- and neither write path can refuse one: the
+derived name is not a row, so there is nothing for the collision rules
+below to compare against. An operator who forwards or re-delegates
+that name has taken the zone's own name server out of its zone, and
+the delegation is lame until they stop.
 
 The NS record itself compares with the reference implementation: a
 declared zone's apex NS follows the configured server name, and a
@@ -543,6 +584,19 @@ cannot collide with another catalog entry whichever order an operator
 writes in. A zone published *above* an existing forwarded name is
 accepted, and has to be: that is where an exception lives, and the row
 goes on being the deepest entry.
+
+A forwarded name reaches more than rows, and the write refusals above
+only cover rows. A name one label deeper than the suffix --
+`kettle.lan` under zone `lan` -- is exactly the shape a binding's or
+a client's name projects, and the catalog routes to the forwarder
+before any store read happens: that host's name leaves the box
+instead of being answered out of the zone. The forwarder winning is the same precedence a record has
+over a projection, explicit configuration beating a name computed per
+query, and it is the same collision the write path cannot refuse for
+the same reason -- the set of projected names changes with every lease,
+with nothing written in the record table. An operator who wants a label
+answered locally should not forward it; the derived labels above are
+the two where that choice is already made.
 
 **This is the one place a name from inside a zone leaves the box, so it
 is the one with the isolation argument.** A forwarded name configured

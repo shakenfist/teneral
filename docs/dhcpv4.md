@@ -512,6 +512,15 @@ truncation -- because a client that silently became `laptop-2` is a
 worse outcome than a client with no name, and because inventing a name
 is inventing a fact about a machine.
 
+Two labels are nobody's whoever asks: `ns` and `hostmaster`, which
+every zone a network publishes derives a name from. A client called
+`ns` would otherwise answer under the name its zone publishes as its
+own name server, which is a takeover an unauthenticated packet reaches;
+the reasoning is in
+[binding-store.md](binding-store.md#which-name-a-network-answers-with).
+A client that asks for one is given its address and told no name, and
+the note says which of the two reasons it was.
+
 The precedence is evaluated where a name is **read** and nowhere else.
 Two things follow, and both are properties an operator can rely on. A
 binding configured after a lease has taken the same name takes the name

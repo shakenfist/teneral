@@ -2169,3 +2169,87 @@ so they escape the underscore. The zone-suffix bound the round
 also added is stated in the store and held to by a test in the
 front-end, which is what stops a third derived name longer than
 `hostmaster.` making the number quietly not enough.
+
+### The third review round
+
+Twelve items on the second round's head: one to fix, one to
+document, five to consider and five informational. None of them
+was about code either earlier round added -- every one was about
+the original change -- and the `fix` item was a class neither
+round had looked at. The first two swept the collisions an
+*operator* can cause by the order they write rows in. This one is
+the collision a **client** can cause: on a network that accepts
+client names, option 12 carrying `ns` projects `ns.<suffix>` on to
+the client's own address, under the name the zone publishes as its
+name server, so a resolver that followed the delegation would
+reach the client. Everything about it is reachable from an
+unauthenticated DHCPv4 packet.
+
+The fix is in the store and not in the front-end that derives the
+name, which is the part worth recording. A projected name is
+answered forwards by `published_name` and backwards by
+`published_address`, and the second is the first asked from the
+other side rather than a second rule -- the property the store's
+own page calls structural. A front-end that discarded the lease's
+answer at that one name would have closed the forward half and
+left the reverse handing the client `ns.lan` as the PTR for its
+address, which is the half that reaches an access-control list.
+So the reservation is in `client_name_holder`, where both
+directions pass through, and it covers a binding's hostname as
+well as a lease's: the two labels a zone derives a name from,
+`ns` and `hostmaster`, are published for nobody.
+
+It is a reservation at the read and not a refusal at the write,
+which is the rule the whole precedence already follows: a lease's
+name arrives in a packet and cannot be answered with an error, a
+binding's would be an operator refused a legal label, and a
+network's first zone is usually published after its bindings are
+written. The row keeps the name that was asked for, and the
+DHCPv4 note now says which of the two reasons a client was given
+none, so an operator is not sent looking for a collision that is
+not there.
+
+The labels moved into the store with it, which made decision 10's
+eleven octets derivable rather than written down:
+`DERIVED_NAME_OCTETS` is now computed from `DERIVED_LABELS`, so a
+third derived name reserves its label and widens the room a zone
+suffix must leave in one edit. The store test that pins the
+arithmetic to eleven is what would notice a change to the
+expression.
+
+One `consider` item in the same place was taken with it, because
+the precedence at that name was all-or-nothing: a text record at
+`ns.<suffix>` took the name and left an address query answering
+NODATA while the apex went on naming it -- the lame delegation the
+derived record exists to avoid, caused by a record that was not
+about addresses at all. The derived address now joins an answer
+that holds no address. An alias there is the one shape left alone:
+RFC 1034 section 3.6.2 allows nothing beside a CNAME, so adding an
+address would publish a node no resolver should be sent to. That
+leaves a teneral zone whose `ns.<suffix>` is an alias as a
+configuration RFC 2181 section 10.3 forbids an NS record to point
+at, answered as written and documented rather than corrected;
+refusing it is an API behaviour change and is in the master plan's
+*Future work*.
+
+Two things the review could not refuse at all are documented
+instead. A forwarded name, and a zone published at `ns.<suffix>`,
+each take that name through the catalog's own walk, and neither
+write path can compare against a derived name because it is not a
+row. The same is true one step out: a forwarded name at any label
+a binding or a lease would project takes that name before a store
+read happens, which is the forwarded half of the collision the
+record case already had a paragraph for.
+
+The remaining three `consider` items were each a one-liner in code
+this change added. The migration applier now runs
+`PRAGMA foreign_key_check` over a populated database, which is the
+guard `0014`'s comment asked a future author to remember: the
+check reports nothing for an empty child table even when its
+parent is gone, so the test populates every table carrying a
+foreign key and asserts it did, and a table added later without a
+row fails there rather than quietly going uncovered.
+`wait_for_failure` moved out of the DHCPv4 module, both front-ends
+awaiting it. And `forward_name`'s single-row read answers nothing
+held for a name no row could carry, as the other single-row reads
+do, rather than refusing it.

@@ -609,6 +609,132 @@ mod tests {
         );
     }
 
+    /// One row in every table that carries a foreign key, with the
+    /// parents they need.
+    ///
+    /// Hand written rather than driven through the store's own writes,
+    /// because what is under test is the schema the migrations leave
+    /// and not the operations: a row inserted with SQL reaches the
+    /// table whatever the code above it believes about it.
+    const ONE_ROW_EACH: &str = "
+        INSERT INTO network (name, cursor_seq) VALUES ('alpha', 1);
+        INSERT INTO token (id, name, secret_sha256, all_networks, minted_by, minted_at)
+        VALUES ('token', 'a token', 'sha', 1, 'operator', 1700000000);
+
+        INSERT INTO attachment (namespace, ifname, network, cursor_seq)
+        VALUES ('default', 'eth0', 'alpha', 2);
+        INSERT INTO address_range (network, name, first_address, last_address, cursor_seq)
+        VALUES ('alpha', 'pool', 167772160, 167772170, 3);
+        INSERT INTO binding
+            (network, selector_kind, selector_value, address, hostname, cursor_seq)
+        VALUES ('alpha', 'mac', 'aa:bb:cc:dd:ee:ff', 167772161, 'kettle', 4);
+        INSERT INTO lease
+            (network, address, holder_kind, holder_value, lease_id, acquired_at,
+             expires_at, cursor_seq)
+        VALUES ('alpha', 167772162, 'mac', 'aa:bb:cc:dd:ee:00', 1, 1700000000, 1700043200, 5);
+        INSERT INTO zone (network, suffix, ttl_seconds, cursor_seq, written_by)
+        VALUES ('alpha', 'lan', 600, 6, 'peer:0');
+        INSERT INTO static_record (network, name, type, rdata, cursor_seq, written_by)
+        VALUES ('alpha', 'printer.lan', 'a', '10.0.0.5', 7, 'peer:0');
+        INSERT INTO upstream_resolver (network, address, cursor_seq, written_by)
+        VALUES ('alpha', 134744072, 8, 'peer:0');
+        INSERT INTO dhcp_option (network, code, value, cursor_seq, written_by)
+        VALUES ('alpha', 6, '10.0.0.1', 9, 'peer:0');
+        INSERT INTO forward_name (network, name, address, cursor_seq, written_by)
+        VALUES ('alpha', 'printer.lan', 134744072, 10, 'peer:0');
+        INSERT INTO token_network (token, network) VALUES ('token', 'alpha');
+        INSERT INTO token_capability (token, capability) VALUES ('token', 'read');
+    ";
+
+    #[test]
+    fn every_foreign_key_the_chain_leaves_points_at_the_table_it_names() {
+        // The guard for the hazard 0014's comment warns about, which
+        // nothing else here would catch. SQLite cannot drop a CHECK,
+        // so a migration that changes one rebuilds the table, and
+        // step two of the documented procedure -- `PRAGMA
+        // foreign_keys=OFF` -- is one the applier cannot take: the
+        // pragma is a no-op inside a transaction. With enforcement
+        // left on, `ALTER TABLE ... RENAME` rewrites the REFERENCES
+        // clauses that name the table being renamed, in every other
+        // table, to name its new name. A rebuild that renames the old
+        // table out of the way therefore leaves every child of it
+        // referencing a table that is about to be dropped, and
+        // nothing says so: the schema is wrong and every existing
+        // test still passes, because the tables are correct for as
+        // long as nobody writes to them.
+        //
+        // Which is why this populates rather than only checks. A
+        // child table with no rows is reported clean by
+        // `foreign_key_check` even when its parent does not exist, so
+        // an empty database would assert nothing. With a row in each,
+        // the two shapes the mistake takes are both caught: a
+        // reference to a table that is gone fails the insert itself,
+        // and a reference to one that exists and is wrong -- a `_new`
+        // table left in place -- fails the check.
+        //
+        // The list of tables is read out of the schema and asserted
+        // non-empty row by row, so that a table added with a foreign
+        // key and not added to `ONE_ROW_EACH` fails here rather than
+        // being a table this guard silently stops covering.
+        let store = TempStore::new("foreign-keys");
+        let database = Database::open(store.path()).unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(database);
+
+        let connection = Connection::open(store.path()).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        connection.execute_batch(ONE_ROW_EACH).unwrap();
+
+        // Table and parent, which is the pair that names the mistake.
+        // The row id between them is not read: a table without one
+        // reports it as null.
+        let mut statement = connection.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "a foreign key does not point at the table it names: {violations:?}"
+        );
+        drop(statement);
+
+        let mut statement = connection
+            .prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'table'
+                    AND EXISTS (SELECT 1 FROM pragma_foreign_key_list(name))
+                  ORDER BY name",
+            )
+            .unwrap();
+        let children: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(statement);
+
+        assert!(
+            !children.is_empty(),
+            "no table carries a foreign key, so the check above asserted nothing"
+        );
+        for table in &children {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(
+                rows > 0,
+                "{table} carries a foreign key and holds no row, so the check above says \
+                 nothing about it -- give it one in ONE_ROW_EACH"
+            );
+        }
+    }
+
     #[test]
     fn a_database_from_before_a_home_lan_opens_with_both_of_its_tables_empty() {
         // Twelve is the schema a build before any of this work would

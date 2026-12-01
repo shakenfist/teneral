@@ -692,7 +692,7 @@ the network is otherwise authoritative for.
 | Operation | Capability | Scope rule |
 |-----------|------------|------------|
 | `list_forward_names` | read | Named network. By name and then by address. An empty collection is a complete answer: nothing excepted from any zone. |
-| `get_forward_name` | read | Named network. Names the whole identity, the address included. |
+| `get_forward_name` | read | Named network. Names the whole identity, the address included. A name no row could carry is nothing held rather than a refusal, as it is for `get_static_record`. |
 | `create_forward_name` | write | Named network. A name inside none of the network's zones is refused, and so is a name that is a zone's own suffix, a name the network holds a record at or beneath, and a name the network publishes a zone at or beneath. |
 | `delete_forward_name` | write | Named network. Needs the expected cursor, and the whole identity. |
 

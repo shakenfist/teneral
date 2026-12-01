@@ -8014,6 +8014,169 @@ async fn a_client_name_is_answered_whatever_case_either_side_wrote_it_in() {
 }
 
 #[tokio::test]
+async fn a_label_a_zone_derives_a_name_from_is_published_for_nobody() {
+    // The reservation, from both sides and for both kinds of
+    // projection. Every zone derives `ns.<suffix>` -- the host its
+    // apex NS names, which the DNS front-end answers with the address
+    // of the interface the query arrived on -- so a projection
+    // published there is a resolver that follows the delegation and
+    // arrives somewhere that is not the daemon. On a network that
+    // accepts client names the label is asked for in an
+    // unauthenticated DHCPv4 packet, which makes it the one collision
+    // at that name a stranger can cause rather than an operator.
+    //
+    // Both directions, because the reverse is this precedence asked
+    // from the other side: a front-end that held the name back
+    // forwards and left the reverse alone would hand a client the
+    // name in a PTR, which is the half of a takeover that reaches an
+    // access-control list.
+    let fixture = TwoNetworks::new("derived-label").await;
+    publish(&fixture, ZONE_TTL).await;
+    accept_client_names(&fixture).await;
+
+    for (index, label) in crate::DERIVED_LABELS.iter().enumerate() {
+        let in_zone = format!("{label}.lan");
+        let leased = in_pool(20 + u8::try_from(index).unwrap());
+        let reserved = in_pool(30 + u8::try_from(index).unwrap());
+        let mac = format!("02:00:00:00:00:{:02x}", 20 + index);
+
+        // A client asking for it in alpha, and an operator's binding
+        // carrying it in beta: the two origins a projection has, one
+        // per network, so neither answer can be the other network's.
+        let lease = take_named(&fixture, ALPHA, &client(&mac), leased, Some(label)).await;
+        let selector = Selector::new(SelectorKind::Mac, &mac).expect("a selector");
+        fixture
+            .store
+            .create_binding(&OPERATOR, BETA, &selector, reserved, Some(label))
+            .await
+            .expect("a binding carrying the label");
+
+        // The row records what was asked for. The reservation is a
+        // reading of the rows and not a refusal of them, which is
+        // what makes it reversible and what makes it apply to a zone
+        // published after the row was written.
+        assert_eq!(lease.hostname.as_deref(), Some(*label));
+
+        for (network, address) in [(ALPHA, leased), (BETA, reserved)] {
+            let view = fixture.store.read().await.unwrap();
+
+            assert_eq!(
+                view.published_name(network, &in_zone).await.unwrap(),
+                None,
+                "{network} publishes {in_zone} for a projection"
+            );
+            assert_eq!(
+                view.client_name_holder(network, label).await.unwrap(),
+                None,
+                "{network} says somebody holds the label {label}"
+            );
+            assert_eq!(
+                view.published_address(network, address).await.unwrap(),
+                None,
+                "{network} reverses {address} to a name it does not answer forwards"
+            );
+        }
+    }
+
+    // And the label beside it is published exactly as before, in both
+    // networks, which is what says the reservation is these two
+    // labels and not a client's name being dropped.
+    let beside = take_named(
+        &fixture,
+        ALPHA,
+        &client(SHARED_MAC),
+        ALPHA_ADDRESS,
+        Some(CLIENT_NAME),
+    )
+    .await;
+    assert_eq!(beside.hostname.as_deref(), Some(CLIENT_NAME));
+    let found = answered(&fixture, ALPHA)
+        .await
+        .expect("the label beside the reserved ones is published");
+    assert_eq!(found.origin, NameOrigin::Lease);
+    assert_eq!(found.addresses(), vec![ALPHA_ADDRESS]);
+}
+
+#[tokio::test]
+async fn a_record_an_operator_wrote_at_a_derived_name_is_published() {
+    // The direction that must stay published, asserted because the
+    // reservation is written one label at a time and the natural
+    // mistake is to reserve the whole name. A record at `ns.lan` is a
+    // row an operator wrote under its own owner name, and the DNS
+    // front-end yields to it: a record configured and never answered
+    // from is the silent drop this project's premises start from.
+    let fixture = TwoNetworks::new("derived-label-record").await;
+    publish(&fixture, ZONE_TTL).await;
+
+    for (network, address) in [(ALPHA, ALPHA_ADDRESS), (BETA, BETA_ADDRESS)] {
+        fixture
+            .store
+            .create_static_record(
+                &OPERATOR,
+                network,
+                &format!("{}.lan", crate::NAMESERVER_LABEL),
+                &RecordData::A(address),
+            )
+            .await
+            .expect("a record at the name the apex NS gives");
+
+        let view = fixture.store.read().await.unwrap();
+        let found = view
+            .published_name(network, "ns.lan")
+            .await
+            .unwrap()
+            .expect("the record an operator wrote is published");
+
+        assert_eq!(found.origin, NameOrigin::StaticRecord);
+        assert_eq!(found.addresses(), vec![address]);
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_name_that_is_no_name_is_nothing_held_rather_than_a_refusal() {
+    // The asymmetry the other single-row reads have, applied to this
+    // one: a caller asking whether the store holds a row is asking a
+    // question that a name no row could carry answers with "no". The
+    // two write paths keep the refusal, where an operator is standing
+    // to be told what is wrong with what they typed.
+    let fixture = TwoNetworks::new("forward-name-read").await;
+    publish(&fixture, ZONE_TTL).await;
+    let view = fixture.store.read().await.unwrap();
+
+    for hostile in ["", ".", "..", "a..b", &"a".repeat(64), "kettle.lan-"] {
+        assert_eq!(
+            view.forward_name(ALPHA, hostile, Ipv4Addr::new(192, 168, 1, 2))
+                .await
+                .unwrap(),
+            None,
+            "{hostile:?}"
+        );
+    }
+
+    // And the name a row does carry is still found, so the read above
+    // answers nothing because of the name and not because this table
+    // is never read.
+    drop(view);
+    fixture
+        .store
+        .create_forward_name(
+            &OPERATOR,
+            ALPHA,
+            "printer.lan",
+            Ipv4Addr::new(192, 168, 1, 2),
+        )
+        .await
+        .expect("a forwarded name");
+    let view = fixture.store.read().await.unwrap();
+    let found = view
+        .forward_name(ALPHA, "PRINTER.lan", Ipv4Addr::new(192, 168, 1, 2))
+        .await
+        .unwrap()
+        .expect("the row, under the name in whatever case it was asked for");
+    assert_eq!(found.name, "printer.lan");
+}
+
+#[tokio::test]
 async fn a_name_outside_every_zone_and_a_name_that_is_not_one_are_answered_with_nothing() {
     let fixture = TwoNetworks::new("client-name-no-zone").await;
     accept_client_names(&fixture).await;

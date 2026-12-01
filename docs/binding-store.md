@@ -731,6 +731,38 @@ is free -- and the name would be out of the next client's reach until
 something swept the table, which is a dependence on the sweep this
 store does not take on anywhere else.
 
+**Two labels are published for nobody: `ns` and `hostmaster`.** They
+are the labels the DNS front-end derives a name from in front of every
+zone a network publishes -- the host the apex NS names and the mail box
+the SOA names -- and a projection answering at one of them is a name
+the zone describes itself with answering as somebody else's machine.
+`ns.<suffix>` is the one that matters: a resolver that followed the
+delegation would reach whoever holds the label, and on a network that
+accepts client names the label arrives in option 12 of an
+unauthenticated DHCPv4 packet. So both reads above answer nothing for
+them and `client_name_holder` says nobody holds them, which is what
+makes the forward and the reverse agree: a front-end that held the name
+back on its own forward path would still have handed the client the
+name as the reverse of its address.
+
+A **record** an operator wrote at one of those names is published
+exactly as any other record is. The reservation is of the label a
+projection would be published under, not of the name, and the
+front-end's own precedence at `ns.<suffix>` is in
+[dns.md](dns.md#the-apex-ns).
+
+It is a reservation at the read, like the rest of this order, and for
+the same reasons with one more: a client's name arrives in a packet and
+cannot be answered with an error, an operator's binding would be
+refused a label that is a legal label, and a network's first zone is
+often published after its bindings were written. The row goes on
+recording the name that was asked for; the DHCPv4 front-end's note says
+which of the two reasons a client was given no name, so an operator is
+not left looking for a collision that is not there. The labels and the
+room a zone suffix leaves for them are the one list
+(`DERIVED_LABELS`), so a third derived name reserves its label and
+widens that bound at once.
+
 ## The lease lifecycle
 
 Three states, of which only two are rows:

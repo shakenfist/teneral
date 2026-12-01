@@ -1894,6 +1894,21 @@ chosen to defer to here, so that we do not forget them.
   sharing that preserves the property is one resolver per distinct
   resolver *set* within a network.
 
+* **An alias at the name a zone's apex NS gives is accepted, and
+  RFC 2181 forbids what it makes.** `ns.<suffix>` answers an address
+  the front-end derives, and a record an operator writes there wins
+  over it. Where that record is a CNAME, the zone publishes an NS
+  pointing at an alias, which RFC 2181 section 10.3 forbids; and the
+  derived address cannot simply be added beside it, RFC 1034 section
+  3.6.2 allowing nothing beside a CNAME. So the daemon answers the
+  alias as written and `docs/dns.md` says what the operator has
+  made. The fix is a refusal on the write path -- a CNAME at the
+  name a zone of the network derives its name server from -- which
+  is an API behaviour change on a write accepted today, and it wants
+  the same treatment as the alias-loop refusal above: one change,
+  not a review round's. The store already holds the labels
+  (`DERIVED_LABELS`), so it has what the refusal needs.
+
 * **The retained captures have one copy, on a path named for not
   being backed up.** Every observed row added in phase 5 cites a pcap
   by name and digest, and all six live in one directory under
