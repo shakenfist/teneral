@@ -12,6 +12,19 @@
 # entry points and tools/ the release and review-tracking wrappers,
 # all of which run with a developer's or a CI runner's privileges.
 #
+# The protobuf schema and the SQL migrations are source too, and
+# both are source a later change cannot take back.
+# teneral-api/proto/teneral.v1.proto is the whole of the control
+# plane's wire contract -- the daemon's server and every consumer's
+# client are generated from it -- so a field number or a type
+# settled there is settled for everything already generated from
+# it. The migrations under teneral-store/src/migrations/ are the
+# store's schema, including the network columns every scoping
+# argument in the store rests on, and they are forward-only: one
+# that has run on a deployment is never edited, only followed by
+# another, so the review it gets before it lands is the only review
+# it gets.
+#
 # The YAML is executable in practice. The workflows under
 # .github/workflows/ decide what runs, on which runner, with which
 # permissions and against which secrets -- this repository's lanes
@@ -90,7 +103,8 @@
 # binary blob exactly so that a human can read one.
 include = [
     '*.rs', '*.sh', '*.md', '*.yml', '*.yaml',
-    '*.toml', '*.json', '*.patch', '*.gitignore',
+    '*.toml', '*.json', '*.proto', '*.sql',
+    '*.patch', '*.gitignore',
     '*Makefile', '*Dockerfile', '*.hex',
 ]
 exclude = [
