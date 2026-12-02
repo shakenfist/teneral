@@ -151,6 +151,7 @@ The hooks today:
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
 | `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
 | `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
+| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -196,6 +197,26 @@ is handed the staged file list -- `api-docs` given a page alone would
 read that page as the schema. That is also how each one's own failure
 is checked: point it at a copy with a method's network parameter or a
 table's row removed, and it reports that one name.
+
+`source-size-ratchet` is this repository's copy of the fleet
+template in shakenfist/development's
+`templates/source-size-ratchet/`, and `tools/source-size-ratchet.py`
+is byte-identical to it: the threshold is a constant in the script
+rather than a flag precisely so that one review of the template is a
+review of every copy, and a copy differing by a byte would have to be
+read again everywhere it is carried. It is pure line counting, so it
+needs no container and takes well under a second, which is why it is
+`always_run` rather than gated on a path -- the baseline and the
+exclude file change its verdict as much as the source does.
+
+`tools/source-size-baseline` is the list of files that already owe a
+reason to stay whole, not an endorsement of their length. Shrinking
+one needs no hand edit: `--update` lowers entries and drops files
+that have fallen under the threshold, and never raises one. Growing
+one is a hand edit in the pull request that grows it, which is the
+whole mechanism -- a file over 1,500 lines rarely got there in one
+change, and a reviewer scoped to a diff cannot see growth spread
+across fifty of them.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a

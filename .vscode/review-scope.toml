@@ -7,10 +7,15 @@
 # review-scope-completeness audit and somebody decides, rather than
 # joining the review queue silently.
 #
-# Rust is the only language this project compiles, and shell is the
-# only other thing it executes: scripts/ holds the pre-commit hook
-# entry points and tools/ the release and review-tracking wrappers,
-# all of which run with a developer's or a CI runner's privileges.
+# Rust is the only language this project compiles. Shell and Python
+# are what it executes alongside it: scripts/ holds the pre-commit
+# hook entry points, tools/ the release and review-tracking wrappers
+# and the source size ratchet, all of which run with a developer's or
+# a CI runner's privileges. The ratchet is a byte-identical copy of
+# shakenfist/development's template and its review mark is imported
+# from there, which is a reason for the pattern to exist rather than
+# a reason to leave Python out of it: the next .py file here will not
+# be a template copy.
 #
 # The protobuf schema and the SQL migrations are source too, and
 # both are source a later change cannot take back.
@@ -82,6 +87,14 @@
 #   settings, written by export-repo-config.yml. It is a record of
 #   state configured in the GitHub UI, not an input to anything. It is
 #   named here so that it never becomes an orphan.
+# - tools/source-size-baseline is rewritten in full by
+#   tools/source-size-ratchet.py --update, so no mark on it would
+#   survive. The hand edits it does take -- raising an entry, or
+#   adding a file that has just crossed the threshold -- are
+#   one-line diffs reviewed in the pull request that makes them,
+#   which is the whole mechanism. It has no extension, so no
+#   include pattern matches it and it would otherwise be reported
+#   as an orphan rather than as a decision.
 # - LICENSE is verbatim upstream licence text.
 #
 # The review tooling's own state files -- REVIEWS.md, this file, and
@@ -102,7 +115,7 @@
 # them false. They are written as annotated hex rather than as a
 # binary blob exactly so that a human can read one.
 include = [
-    '*.rs', '*.sh', '*.md', '*.yml', '*.yaml',
+    '*.rs', '*.sh', '*.py', '*.md', '*.yml', '*.yaml',
     '*.toml', '*.json', '*.proto', '*.sql',
     '*.patch', '*.gitignore',
     '*Makefile', '*Dockerfile', '*.hex',
@@ -111,5 +124,6 @@ exclude = [
     'docs/plans/*',
     '*Cargo.lock',
     '.github/exported-config/*',
+    'tools/source-size-baseline',
     'LICENSE',
 ]

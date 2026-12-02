@@ -76,6 +76,38 @@ repos:
         pass_filenames: false
         files: ^(teneral-api/proto/teneral\.v1\.proto|docs/control-api\.md|scripts/check-api-docs\.sh)$
 
+      # The source size ratchet, from shakenfist/development's
+      # templates/source-size-ratchet/. Every source file already over
+      # 1,500 lines is listed in tools/source-size-baseline with its
+      # length; a listed file may stay that long for ever, but it may
+      # not grow and no new file may cross the line unless the same
+      # pull request edits the baseline. That edit is a one-line diff
+      # a reviewer cannot scroll past, which is the point: this
+      # repository's largest files are several thousand lines of
+      # behaviour suite, and none of them got there in one change.
+      #
+      # python3 rather than relying on the copy's executable bit,
+      # which a copy made by hand or through a web editor can lose.
+      # -I (isolated mode) keeps tools/ off sys.path, so a module a
+      # pull request plants there, such as tools/fnmatch.py, cannot
+      # shadow the standard library and run inside the hook.
+      - id: source-size-ratchet
+        name: source size ratchet
+        entry: python3 -I tools/source-size-ratchet.py
+        # The script is stdlib only, so it needs no managed
+        # environment, and it needs no container either -- it counts
+        # lines and reads nothing cargo would.
+        language: system
+        # It measures the whole tree against the baseline, not the
+        # files in the commit: a file's verdict depends on its entry
+        # in tools/source-size-baseline, and that file is not source.
+        pass_filenames: false
+        # Any source file, the baseline or the exclude file can change
+        # the verdict, including on a commit that touches only one of
+        # the latter two, so there is no `files:` pattern that is not
+        # narrower than what the check reads.
+        always_run: true
+
   # GitHub Actions workflow linter. The config declares the self-hosted
   # runner labels these workflows use, so a label that does not exist
   # on the fleet fails here rather than leaving a job queued for a
