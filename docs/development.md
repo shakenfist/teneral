@@ -120,6 +120,32 @@ call as an error the moment it is written rather than as one more
 line of yellow met at push time. It is a clippy lint, so no
 `cargo build` evaluates it at any level.
 
+`too_many_lines` is `warn` in the same table, with
+`too-many-lines-threshold = 150` in `clippy.toml`. The number was
+counted rather than chosen: on 2026-12-02 the workspace had 2,029
+functions, of which thirteen were over 100 lines, five over 150 and
+one over 200. Clippy's own default of 100 would have opened with
+thirteen exemptions, and a lint that opens with thirteen exemptions
+is one people learn to switch off; 150 opened with five, each a
+function whose length is a count of the things it enumerates. The
+distribution is recorded in `clippy.toml` beside the number, so the
+next person to move it can see what it was measured against --
+re-take the measurement rather than adjusting the number until
+today's code fits.
+
+`warn` rather than the `deny` above, because this one is a
+judgement: a long function is sometimes the right answer, where an
+`unwrap()` on packet-derived data never is. `-D warnings` in
+`make lint` makes both of them block the gate either way.
+
+An exemption is `#[expect(clippy::too_many_lines, reason = "...")]`
+and never `#[allow]`. rustc warns when an `expect` is unfulfilled,
+so shortening the function under the threshold removes its own
+exemption; an `allow` would sit there for ever as a licence for the
+function to grow back. The five that exist are in
+`teneral/src/client.rs` and three behaviour suites, and each reason
+says what the length is a count of.
+
 `make test` runs the workspace's tests, among them the differential
 rig that compares teneral's bytes with a captured dnsmasq exchange.
 [The differential rig](differential-rig.md) describes what a case

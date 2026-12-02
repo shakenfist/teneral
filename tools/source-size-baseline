@@ -12,11 +12,11 @@
 
 2050 teneral-api/src/operations.rs
 1602 teneral-api/src/watch.rs
-2416 teneral-api/tests/resources.rs
+2442 teneral-api/tests/resources.rs
 2392 teneral-dhcp/src/decide/behaviour.rs
 2337 teneral-dns/src/behaviour.rs
-9326 teneral-store/src/behaviour.rs
+9335 teneral-store/src/behaviour.rs
 1635 teneral-store/src/lease.rs
 5769 teneral-store/src/ops.rs
 2198 teneral-store/src/sqlite.rs
-1526 teneral/src/client.rs
+1535 teneral/src/client.rs
