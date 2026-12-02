@@ -1,13 +1,15 @@
 # The control API
 
-**Nothing here is built.** This note settles the shape of the
-control plane and recommends one transport, so that the binding
-store and the front-ends can be written against a surface whose
-hard questions have already been asked. It fixes the resource
-model, the identity of every resource, the watch primitive's
-behaviour across a reconnect, and the transport. It deliberately
-does not fix a wire format, a field numbering or a complete list
-of operations; those belong to the phase that writes them.
+**This is the design note, not the reference.** It settles the
+shape of the control plane and recommends one transport, so that
+the binding store and the front-ends could be written against a
+surface whose hard questions had already been asked. It fixes the
+resource model, the identity of every resource, the watch
+primitive's behaviour across a reconnect, and the transport. It
+deliberately does not fix a wire format, a field numbering or a
+complete list of operations; those are the schema's and
+[control-api.md](control-api.md)'s, which describe the control
+API as it was built and as it now behaves.
 
 ## The short version
 
@@ -16,7 +18,8 @@ this section in hand: the operator overruled it on 2026-11-25,
 and the project builds protobuf on the socket instead.** The rest
 of this note -- the resource model, every identity, the watch
 primitive's whole contract, the authentication model and the six
-diagnostics -- is unaffected and is what phase 4 implements.
+diagnostics -- is unaffected, and is what the control API was
+built to.
 
 - **One transport: HTTP with JSON bodies, served on a Unix
   domain socket, with watch delivered as a long-lived
