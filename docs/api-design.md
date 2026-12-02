@@ -1139,8 +1139,8 @@ worst time to be changing the store's interface.
 
 ## Related documents
 
-- [ARCHITECTURE.md](../ARCHITECTURE.md) -- the layers this API
-  is the control plane for.
+- [ARCHITECTURE.md](https://github.com/shakenfist/teneral/blob/develop/ARCHITECTURE.md)
+  -- the layers this API is the control plane for.
 - [control-api.md](control-api.md) -- what was built from this
   note: the schema, the capabilities, every operation and the watch
   stream as it behaves.

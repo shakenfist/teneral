@@ -1377,8 +1377,8 @@ decide about rather than discover.
   The store's two RFC-cited rows are
   `selector-client-id-over-chaddr` and
   `lease-address-selection-order`.
-- [../ARCHITECTURE.md](../ARCHITECTURE.md) -- the layers this store
-  is layer zero of.
+- [ARCHITECTURE.md](https://github.com/shakenfist/teneral/blob/develop/ARCHITECTURE.md)
+  -- the layers this store is layer zero of.
 - [development.md](development.md) -- how to build, lint and test,
   including `scripts/check-store-trait.sh`, which checks the two
   things about the traits' shape that fail silently.

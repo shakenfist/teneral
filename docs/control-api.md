@@ -3,7 +3,7 @@
 The control API is how anything other than the daemon itself reads
 or changes what teneral serves. Protobuf messages travel over a Unix
 domain socket. The schema is
-[`teneral-api/proto/teneral.v1.proto`](../teneral-api/proto/teneral.v1.proto),
+[`teneral-api/proto/teneral.v1.proto`](https://github.com/shakenfist/teneral/blob/develop/teneral-api/proto/teneral.v1.proto),
 and it is the whole of the wire: the daemon's server and the client a
 consumer links are both generated from it, so a field one side writes
 and the other reads cannot drift apart. This page is what the schema

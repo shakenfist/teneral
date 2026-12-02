@@ -29,7 +29,9 @@ integration tests could call it, and the differential rig has to call
 whatever builds a reply. It depends on `teneral-store` for the trait
 and not on `teneral-api`: a front-end is a consumer of the store, and
 a dependency from the front-end onto the control plane would make the
-layer diagram in [ARCHITECTURE.md](../ARCHITECTURE.md) untrue.
+layer diagram in
+[ARCHITECTURE.md](https://github.com/shakenfist/teneral/blob/develop/ARCHITECTURE.md)
+untrue.
 
 The obvious way to serve a zone with the DNS library this is built on
 is to keep an in-memory zone populated from somewhere and rebuild or
