@@ -47,6 +47,14 @@ fn position_of(response: &proto::Response) -> proto::Cursor {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one read per read operation against a daemon holding \
+              two networks: the claim is that every read scopes, so \
+              the length is the number of read operations. Splitting \
+              it would either re-stand the daemon per operation or \
+              leave the coverage implicit."
+)]
 async fn every_read_answers_from_the_network_it_was_asked_about() {
     let directory = TempDirectory::new("reads-per-network");
     let daemon = Daemon::owned(&directory).await;
@@ -1647,6 +1655,15 @@ async fn an_operation_that_would_write_a_projected_record_is_refused_as_unknown(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, in order, over a daemon holding two \
+              networks: configure, change and remove an option in \
+              one of them, checking the other's value after every \
+              step. The steps share the daemon and each depends on \
+              the state the last left, so they are a sequence rather \
+              than three tests."
+)]
 async fn an_option_value_is_configured_changed_and_removed_per_network() {
     let directory = TempDirectory::new("dhcp-options");
     let daemon = Daemon::owned(&directory).await;
@@ -1863,6 +1880,15 @@ async fn an_option_value_is_configured_changed_and_removed_per_network() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario, in order, over two networks publishing \
+              the same suffix: configure a forwarded name in one, \
+              check it did not appear in the other, then walk the \
+              names the zone refuses. Each step depends on the state \
+              the last left, so they are a sequence rather than \
+              separate tests."
+)]
 async fn a_forwarded_name_is_configured_in_one_network_and_refused_outside_its_zones() {
     let directory = TempDirectory::new("forward-names");
     let daemon = Daemon::owned(&directory).await;

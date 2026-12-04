@@ -85,6 +85,24 @@ teneral-store = { path = "teneral-store" }
 # `clippy.toml`.
 unwrap_used = "deny"
 
+# A function past the threshold in the root `clippy.toml` is reported.
+# A function that is too long rarely got there in one change: it grows
+# a few lines at a time, each landing reviewed on its own merits, and a
+# reviewer scoped to a diff cannot see the sum.
+#
+# `warn` rather than `deny`, unlike `unwrap_used` above, because this
+# one is a judgement rather than a rule. An over-long function is worth
+# a look and sometimes worth keeping -- the five that exist here all
+# are -- whereas an `unwrap()` on packet-derived data has no defensible
+# case. `make lint` passes `-D warnings`, so either setting blocks the
+# gate; the difference is only what an editor shows while you type.
+#
+# An exemption is `#[expect(clippy::too_many_lines, reason = "...")]`,
+# never `#[allow]`: rustc warns when an `expect` stops being true, so
+# shortening the function removes its own exemption instead of leaving
+# a licence to grow back.
+too_many_lines = "warn"
+
 [workspace.package]
 version = "0.1.0"
 # Edition 2024. This is a new tree with nothing to migrate, so there

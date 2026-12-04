@@ -3786,6 +3786,15 @@ fn binding_written_by(connection: &Connection, network: &str, value: &str) -> St
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one call per mutating method, by construction: the \
+              assertion is that *every* write records its actor, so \
+              the length is the method count and a method missing \
+              from it is the failure this test exists to prevent. \
+              Split across functions, nothing would say which \
+              methods were covered."
+)]
 async fn every_write_records_the_actor_that_made_it() {
     // All seventeen mutating methods, each called with an actor of a
     // kind that would be plausible for it -- a consumer's token, the

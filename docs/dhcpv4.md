@@ -30,7 +30,8 @@ differential rig has to call whatever builds a reply. It depends on
 `teneral-store` for the trait and not on `teneral-api`: a front-end is
 a consumer of the store, and a dependency from the front-end onto the
 control plane would make the layer diagram in
-[ARCHITECTURE.md](../ARCHITECTURE.md) untrue.
+[ARCHITECTURE.md](https://github.com/shakenfist/teneral/blob/develop/ARCHITECTURE.md)
+untrue.
 
 Inside the crate there are three layers, and the seams are chosen so
 that the part the repository's tests cannot reach is as small as it

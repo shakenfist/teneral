@@ -1853,8 +1853,9 @@ async fn a_forwarded_name_and_every_name_beneath_it_leave_the_box_and_nothing_el
 
     // A sibling in the same zone does not leave: the zone answers it,
     // authoritatively, with its own SOA saying how long the denial is
-    // good for. This is phase 6's denial exactly as it was, which is
-    // what "no match changes nothing" means.
+    // good for. That is the denial the zone made before any forward
+    // rule existed, byte for byte, which is what "no match changes
+    // nothing" means.
     let sibling = served.alpha.reply(SIBLING, RecordType::A).await;
     assert_eq!(sibling.header.rcode(), NXDOMAIN);
     assert!(sibling.header.authoritative());

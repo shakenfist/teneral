@@ -120,6 +120,32 @@ call as an error the moment it is written rather than as one more
 line of yellow met at push time. It is a clippy lint, so no
 `cargo build` evaluates it at any level.
 
+`too_many_lines` is `warn` in the same table, with
+`too-many-lines-threshold = 150` in `clippy.toml`. The number was
+counted rather than chosen: on 2026-12-02 the workspace had 2,029
+functions, of which thirteen were over 100 lines, five over 150 and
+one over 200. Clippy's own default of 100 would have opened with
+thirteen exemptions, and a lint that opens with thirteen exemptions
+is one people learn to switch off; 150 opened with five, each a
+function whose length is a count of the things it enumerates. The
+distribution is recorded in `clippy.toml` beside the number, so the
+next person to move it can see what it was measured against --
+re-take the measurement rather than adjusting the number until
+today's code fits.
+
+`warn` rather than the `deny` above, because this one is a
+judgement: a long function is sometimes the right answer, where an
+`unwrap()` on packet-derived data never is. `-D warnings` in
+`make lint` makes both of them block the gate either way.
+
+An exemption is `#[expect(clippy::too_many_lines, reason = "...")]`
+and never `#[allow]`. rustc warns when an `expect` is unfulfilled,
+so shortening the function under the threshold removes its own
+exemption; an `allow` would sit there for ever as a licence for the
+function to grow back. The five that exist are in
+`teneral/src/client.rs` and three behaviour suites, and each reason
+says what the length is a count of.
+
 `make test` runs the workspace's tests, among them the differential
 rig that compares teneral's bytes with a captured dnsmasq exchange.
 [The differential rig](differential-rig.md) describes what a case
@@ -151,6 +177,7 @@ The hooks today:
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
 | `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
 | `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
+| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -196,6 +223,26 @@ is handed the staged file list -- `api-docs` given a page alone would
 read that page as the schema. That is also how each one's own failure
 is checked: point it at a copy with a method's network parameter or a
 table's row removed, and it reports that one name.
+
+`source-size-ratchet` is this repository's copy of the fleet
+template in shakenfist/development's
+`templates/source-size-ratchet/`, and `tools/source-size-ratchet.py`
+is byte-identical to it: the threshold is a constant in the script
+rather than a flag precisely so that one review of the template is a
+review of every copy, and a copy differing by a byte would have to be
+read again everywhere it is carried. It is pure line counting, so it
+needs no container and takes well under a second, which is why it is
+`always_run` rather than gated on a path -- the baseline and the
+exclude file change its verdict as much as the source does.
+
+`tools/source-size-baseline` is the list of files that already owe a
+reason to stay whole, not an endorsement of their length. Shrinking
+one needs no hand edit: `--update` lowers entries and drops files
+that have fallen under the threshold, and never raises one. Growing
+one is a hand edit in the pull request that grows it, which is the
+whole mechanism -- a file over 1,500 lines rarely got there in one
+change, and a reviewer scoped to a diff cannot see growth spread
+across fifty of them.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a

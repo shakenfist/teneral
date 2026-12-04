@@ -4,3 +4,26 @@
 # failure, and making test code thread results through instead buys
 # nothing and obscures what is being asserted.
 allow-unwrap-in-tests = true
+
+# The length at which `too_many_lines` (see Cargo.toml) reports a
+# function. Chosen by counting rather than by preference. Measured on
+# 2026-12-02 over the whole workspace with `--all-targets`, so tests
+# included, across 2,029 functions:
+#
+#   over 100 lines   13
+#   over 120 lines    9
+#   over 150 lines    5
+#   over 180 lines    2
+#   over 200 lines    1
+#
+# Clippy's own default is 100, which would have opened with thirteen
+# exemptions, and a lint that opens with thirteen exemptions is one
+# people learn to switch off. 150 opens with five, each a function
+# somebody can look at and say why it is long -- a flat dispatch over
+# every CLI subcommand, and four exhaustive behaviour tests whose
+# length is a count of the things they enumerate. The sixth function
+# to pass 150 is the one this is here for.
+#
+# The distribution above is the measurement to re-take before moving
+# this number, not a figure to adjust so that today's code fits.
+too-many-lines-threshold = 150

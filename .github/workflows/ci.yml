@@ -262,8 +262,33 @@ jobs:
            && github.event.pull_request.head.repo.full_name
               == github.repository))
       && needs.check_paths.outputs.code_changed != 'false'
+    # Keyed so that a rebuilt merge group cancels the one it
+    # supersedes. On merge_group, `github.ref` is the per-attempt
+    # queue branch, `gh-readonly-queue/develop/pr-<N>-<sha>`, and
+    # GitHub mints a fresh sha for it on every rebuild -- which it
+    # does on every push to develop. Keyed on that, each rebuild gets
+    # a group to itself, `cancel-in-progress` never matches anything,
+    # and the superseded run holds an ephemeral VM for up to an hour
+    # testing a queue branch GitHub has already abandoned.
+    # `base_ref` is the same string across rebuilds, so the new run
+    # lands in the old one's group and takes it out.
+    #
+    # Cancelling is safe because the queue builds one entry at a time
+    # (the fleet's merge-queue-config criterion holds it to
+    # `max_entries_to_build: 1`), which makes any *other* in-flight
+    # merge_group run superseded by definition. Raise that above one
+    # and this key would alias live entries and eject one of them.
+    #
+    # The literal `merge_group-` matters: without it a queue run keyed
+    # on `refs/heads/develop` would share a group with a
+    # workflow_dispatch run on develop, whose `github.ref` is that
+    # same string, and the two would cancel each other.
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-test
+      group: >-
+        ${{ github.workflow }}-test-${{
+        github.event_name == 'merge_group'
+        && format('merge_group-{0}', github.event.merge_group.base_ref)
+        || github.ref }}
       cancel-in-progress: true
     env:
       # See the lint job for why this lives outside the checkout.

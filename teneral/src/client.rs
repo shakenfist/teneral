@@ -77,6 +77,15 @@ enum Asked {
 /// Every argument is parsed here, before anything is opened, so that a
 /// malformed address or position is reported without a socket having
 /// been touched.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat dispatch over every subcommand: one arm per \
+              subcommand, each doing nothing but name the connection \
+              and build the operation. Its length is the size of the \
+              command surface, and splitting it would spread one \
+              match over several functions without removing an arm \
+              or making any of them easier to read against the CLI."
+)]
 fn asked(command: ClientCommand) -> Result<(ClientArgs, Asked), Failure> {
     Ok(match command {
         ClientCommand::Get {

@@ -130,6 +130,17 @@ and each of them has already been decided:
   `warn` in `[workspace.lints.clippy]`, which every crate inherits;
   test code is exempt through `clippy.toml`. Do not relax it to get
   a build through.
+- **Two size limits are ratchets, not preferences.**
+  `too_many_lines` warns past the counted threshold in `clippy.toml`,
+  and `tools/source-size-ratchet.py` holds every file over 1,500
+  lines to its entry in `tools/source-size-baseline`. Neither number
+  moves to accommodate code: exempt a function with
+  `#[expect(clippy::too_many_lines, reason = "...")]`, saying what
+  its length is a count of, and raise a baseline entry by hand in
+  the pull request that grows the file, saying why it should grow
+  rather than split. `#[allow]` is not the attribute to use -- an
+  `expect` goes stale loudly and an `allow` goes stale silently.
+  See [docs/development.md](docs/development.md).
 
 ## Working here
 
