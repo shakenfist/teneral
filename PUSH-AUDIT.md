@@ -656,8 +656,12 @@ copy lives in shakenfist/development at
 - Plan files in `docs/plans/` are up to date -- the Execution
   table reflects reality, deferred items are recorded rather than
   dropped, and the row in `docs/plans/index.md` matches. In this
-  repository plans keep their phases as sections inside the
-  master plan rather than as separate phase files.
+  repository each phase is planned in a file of its own, named
+  for its master plan
+  (`PLAN-teneral-implementation-phase-NN-descriptive.md`), so the
+  master plan's Execution table carries a `Plan` column: check
+  that every phase row which names a file names one that exists,
+  and that the file and the row agree on the phase's status.
 
 Report findings as a bullet list. "No documentation gaps found"
 is a valid answer.

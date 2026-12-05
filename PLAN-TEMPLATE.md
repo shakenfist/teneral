@@ -124,7 +124,8 @@ would take by default if nobody answers.
 
 The phases, as a table. Where the phases are sections of this
 file rather than files of their own there is no `Plan` column to
-name them in, as the second example above shows.
+name them in, as the section-form table in `plan-file-conventions`
+shows.
 
 <!-- shared-block: plan-status-vocabulary v1 -->
 Plan status vocabulary (shared block; do not edit -- the canonical
