@@ -657,11 +657,18 @@ copy lives in shakenfist/development at
   table reflects reality, deferred items are recorded rather than
   dropped, and the row in `docs/plans/index.md` matches. In this
   repository each phase is planned in a file of its own, named
-  for its master plan
-  (`PLAN-teneral-implementation-phase-NN-descriptive.md`), so the
-  master plan's Execution table carries a `Plan` column: check
-  that every phase row which names a file names one that exists,
-  and that the file and the row agree on the phase's status.
+  for its master plan -- `PLAN-<plan>-phase-NN-descriptive.md`,
+  so `PLAN-teneral-implementation-phase-07a-home-lan.md` today --
+  so the master plan's Execution table carries a `Plan` column.
+  Check that every row past `Proposed` names a file that exists,
+  and names it as a markdown link. Do **not** report a missing
+  file for a `Proposed` row: phase files are written one at a
+  time as each phase is reached rather than up front, which the
+  master plan states above its table, so a `Proposed` row names
+  the file the phase will get and the push-audit row names `-`.
+  Phase files carry no status of their own -- the Execution row
+  is the whole record of it -- so there is no file-to-row status
+  to cross-check.
 
 Report findings as a bullet list. "No documentation gaps found"
 is a valid answer.

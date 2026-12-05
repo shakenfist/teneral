@@ -839,14 +839,20 @@ unrelated history, so `git fetch origin` before starting.
 cell records the merge commit with the number, as phase 5's does.
 Every phase that has already landed sets `AUDIT_RANGE` explicitly,
 whatever form its cell takes: the merge-commit phases are not
-exempt, and an unset variable diffs the working tree, so the audit
-passes over nothing. Phase 1's teneral commits and phases 2 to 4
-predate the repository on GitHub and landed as `first..last` ranges
-on `develop`; those cells stay as they are, and each is audited
-with the caret, per `plan-push-audit-phase` -- `fa77a8e^..1337e79`,
-`482edf7^..8fa1b4b`, `a6189fc^..190425f` and `14dce3a^..5a2ef38`.
-Phases 5 and 6 landed as one merge commit each, so they are audited
-as `c2cfacc^1..c2cfacc` and `2ad0f29^1..2ad0f29`.
+exempt, and an unset variable diffs the working tree, so no commit
+of this repository's own goes unaudited. Phase 1's teneral commits
+and phases 2 to 4 predate the repository on GitHub and landed as
+`first..last` ranges on `develop`; those cells stay as they are,
+and each is audited with the caret, per `plan-push-audit-phase` --
+`fa77a8e^..1337e79`, `482edf7^..8fa1b4b`, `a6189fc^..190425f` and
+`14dce3a^..5a2ef38`. Phases 5 and 6 landed as one merge commit
+each, so they are audited as `c2cfacc^1..c2cfacc` and
+`2ad0f29^1..2ad0f29`. Those six ranges are the whole of what this
+plan has landed in teneral so far; the homelab halves of phases 1
+and 6
+(`homelab-deployments-lfs 658caab (!12)` and `3b94326 (!13)`) are
+deliberately not among them, for the reason the next paragraph
+gives.
 
 One wrinkle is specific to this project. Some phases land in
 **other** repositories -- the research spikes add a playbook to
