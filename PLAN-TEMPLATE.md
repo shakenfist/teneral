@@ -98,10 +98,10 @@ copy lives in shakenfist/development at
   a message explaining what changed and why.
 <!-- shared-block-end -->
 
-**In this repository.** The fleet default applies unchanged:
-plans live in `docs/plans/`, and detailed planning gets one phase
-file per phase, named for its master plan. This project is large
-enough to want phase files, so it uses them. The plan index is
+**In this repository.** Plans live in `docs/plans/`, and detailed
+planning gets one phase file per phase, named for its master plan.
+The block above leaves that choice to the repository, and this
+project is large enough to want phase files. The plan index is
 `docs/plans/index.md`.
 
 ## Situation
@@ -122,8 +122,9 @@ would take by default if nobody answers.
 
 ## Execution
 
-The phases, as a table. Where a phase is a section below rather
-than a file, the table names the section.
+The phases, as a table. Where the phases are sections of this
+file rather than files of their own there is no `Plan` column to
+name them in, as the second example above shows.
 
 <!-- shared-block: plan-status-vocabulary v1 -->
 Plan status vocabulary (shared block; do not edit -- the canonical
