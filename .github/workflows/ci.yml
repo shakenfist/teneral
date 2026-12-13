@@ -49,16 +49,26 @@ name: CI
 # below. The gates still pass: their jq treats a skipped dependency as
 # success.
 #
-# lint deliberately does *not* consume check_paths, unlike build and
-# test. Most of what pre-commit runs reads human-written text --
-# trailing whitespace, YAML validity, gitleaks, the agent-context lint
-# -- and a documentation-only change is exactly the change that breaks
-# those. Skipping lint on a docs-only pull request would skip the only
-# check that change has.
+# lint consumes check_paths' non_review_changed rather than
+# code_changed, unlike build and test. Most of what pre-commit runs
+# reads human-written text -- trailing whitespace, YAML validity,
+# gitleaks, the agent-context lint -- and a documentation-only change
+# is exactly the change that breaks those, so skipping lint on a
+# docs-only pull request would skip the only check that change has.
+# non_review_changed keeps docs/ in and takes only the review state
+# out, which is the one change this lane has nothing to say about:
+# weaudit marks are JSON nobody hand-writes and REVIEWS.md is
+# generated, while source-size-ratchet, rust-check, cargo-deny and the
+# three local Rust lints in here measure the tree rather than the diff
+# -- so a review-only pull request ran them only to be handed a
+# failure it did not cause. shakenfist/ryll#921 is the worked example
+# of that going wrong.
 #
 # The secret scanner is not here. It lives in secret-scan.yml, which
 # also runs on pushes to develop, and which deliberately reads
-# everything: a credential lands in a plan as easily as in a script.
+# everything: a credential lands in a plan as easily as in a script,
+# or in a review note. It takes no path filter, so it is what keeps
+# reading review-only pull requests once lint stops.
 #
 # Every self-hosted job below that runs code from the checkout carries
 # a fork guard, because the `vm` runners hold fleet credentials and a
@@ -94,6 +104,7 @@ jobs:
       pull-requests: read
     outputs:
       code_changed: ${{ steps.filter.outputs.code || 'true' }}
+      non_review_changed: ${{ steps.filter.outputs.non_review || 'true' }}
     steps:
       # Only merge_group needs a checkout: there the filter diffs
       # against base_sha with git. On pull_request it reads the changed
@@ -146,6 +157,11 @@ jobs:
               - '!REVIEWS.md'
               - '!.vscode/*.weaudit'
               - '!.vscode/*.weaudit-shas.json'
+            non_review:
+              - '**'
+              - '!REVIEWS.md'
+              - '!.vscode/*.weaudit'
+              - '!.vscode/*.weaudit-shas.json'
 
   # ----------------------------------------------------------------
   # Cheap tier: runs on pull_request (and workflow_dispatch) and gates
@@ -167,10 +183,16 @@ jobs:
     name: Lint
     runs-on: [self-hosted, vm, debian-13-docker, s]
     timeout-minutes: 45
-    # No check_paths dependency: see the header. A documentation-only
-    # change is precisely what the prose hooks exist to check.
+    needs: [check_paths]
+    # non_review_changed rather than code_changed: see the header. A
+    # documentation-only change is precisely what the prose hooks exist
+    # to check, and non_review_changed does not skip docs/. A
+    # review-only change is the opposite case, and the one this lane
+    # has nothing to say about.
     if: >-
-      github.event_name != 'merge_group'
+      !cancelled()
+      && github.event_name != 'merge_group'
+      && needs.check_paths.outputs.non_review_changed != 'false'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
