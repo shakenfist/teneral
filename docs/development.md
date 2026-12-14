@@ -230,10 +230,11 @@ template in shakenfist/development's
 is byte-identical to it: the threshold is a constant in the script
 rather than a flag precisely so that one review of the template is a
 review of every copy, and a copy differing by a byte would have to be
-read again everywhere it is carried. It is pure line counting, so it
-needs no container and takes well under a second, which is why it is
-`always_run` rather than gated on a path -- the baseline and the
-exclude file change its verdict as much as the source does.
+read again everywhere it is carried. It is plain text scanning (line counts
+and a per-line comment-block detector), so it needs no container and
+takes well under a second, which is why it is `always_run` rather than
+gated on a path -- the baselines and the exclude files change its
+verdict as much as the source does.
 
 `tools/source-size-baseline` is the list of files that already owe a
 reason to stay whole, not an endorsement of their length. Shrinking
