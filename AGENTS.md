@@ -139,7 +139,10 @@ and each of them has already been decided:
   its length is a count of, and raise a baseline entry by hand in
   the pull request that grows the file, saying why it should grow
   rather than split. `#[allow]` is not the attribute to use -- an
-  `expect` goes stale loudly and an `allow` goes stale silently.
+  `expect` goes stale loudly and an `allow` goes stale silently. The
+  tool's comment-block ratchet (blocks over 15 lines) is not adopted
+  here: it passes with a note until `tools/comment-block-baseline`
+  exists.
   See [docs/development.md](docs/development.md).
 
 ## Working here

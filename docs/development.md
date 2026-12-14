@@ -177,7 +177,7 @@ The hooks today:
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
 | `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
 | `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
-| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. |
+| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. The tool has a second, comment-block half that is not enforced here yet. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -243,6 +243,21 @@ one is a hand edit in the pull request that grows it, which is the
 whole mechanism -- a file over 1,500 lines rarely got there in one
 change, and a reviewer scoped to a diff cannot see growth spread
 across fifty of them.
+
+The tool also carries a second ratchet, on comment blocks longer than
+15 lines (`BLOCK_THRESHOLD`), measured per file as the total of its
+oversize blocks and its longest block, against
+`tools/comment-block-baseline` and `tools/comment-block-exclude`. A
+blank line does not end a block. **This repository has not adopted
+it:** with no `tools/comment-block-baseline` the comment pass measures
+the tree, prints a note and passes, and pre-commit shows that note only
+under `--verbose`, so nothing here is enforced. `--update` lowers
+entries in a baseline that exists and never creates the comment one;
+only `--init comments` does, and a bare `--init` writes both baselines,
+so adopt the length ratchet alone with `--init length`. Adopting means
+reviewing a baseline of every existing oversize block (a rough scan
+finds dozens of `#` runs and many `//` runs), which is a decision for
+its own pull request. `--report` lists the blocks without judging them.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a
