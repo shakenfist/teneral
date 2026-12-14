@@ -130,7 +130,7 @@ and each of them has already been decided:
   `warn` in `[workspace.lints.clippy]`, which every crate inherits;
   test code is exempt through `clippy.toml`. Do not relax it to get
   a build through.
-- **Two size limits are ratchets, not preferences.**
+- **Size limits are ratchets, not preferences.**
   `too_many_lines` warns past the counted threshold in `clippy.toml`,
   and `tools/source-size-ratchet.py` holds every file over 1,500
   lines to its entry in `tools/source-size-baseline`. Neither number

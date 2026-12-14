@@ -230,8 +230,8 @@ template in shakenfist/development's
 is byte-identical to it: the threshold is a constant in the script
 rather than a flag precisely so that one review of the template is a
 review of every copy, and a copy differing by a byte would have to be
-read again everywhere it is carried. It is plain text scanning (line counts
-and a per-line comment-block detector), so it needs no container and
+read again everywhere it is carried. It is plain text scanning
+(line counts and a per-line comment-block detector), so it needs no container and
 takes well under a second, which is why it is `always_run` rather than
 gated on a path -- the baselines and the exclude files change its
 verdict as much as the source does.
@@ -249,7 +249,10 @@ The tool also carries a second ratchet, on comment blocks longer than
 15 lines (`BLOCK_THRESHOLD`), measured per file as the total of its
 oversize blocks and its longest block, against
 `tools/comment-block-baseline` and `tools/comment-block-exclude`. A
-blank line does not end a block. **This repository has not adopted
+blank line does not end a block. Only line comments (`//`, `#`) are
+counted: `///` and `//!` doc comments, `/* */` blocks and docstrings
+are exempt, so a long `//` block can leave the number by becoming a
+`///` block without a reader noticing any change. **This repository has not adopted
 it:** with no `tools/comment-block-baseline` the comment pass measures
 the tree, prints a note and passes, and pre-commit shows that note only
 under `--verbose`, so nothing here is enforced. `--update` lowers
