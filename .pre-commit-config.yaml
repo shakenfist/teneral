@@ -102,10 +102,12 @@ repos:
         # files in the commit: a file's verdict depends on its entry
         # in tools/source-size-baseline, and that file is not source.
         pass_filenames: false
-        # Any source file, the baseline or the exclude file can change
-        # the verdict, including on a commit that touches only one of
-        # the latter two, so there is no `files:` pattern that is not
-        # narrower than what the check reads.
+        # Any source file, either baseline or either exclude file can
+        # change the verdict, including on a commit that touches only
+        # one of the latter, so there is no `files:` pattern that is
+        # not narrower than what the check reads. Both ratchets run
+        # here; the comment-block one only measures and prints a note
+        # until tools/comment-block-baseline exists.
         always_run: true
 
   # GitHub Actions workflow linter. The config declares the self-hosted
