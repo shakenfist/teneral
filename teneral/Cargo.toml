@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "A DHCP and DNS daemon for many networks in one process"
 
 # Not a crates.io artifact. This is a binary, built from the libraries

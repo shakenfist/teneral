@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Teneral's DNS front-end: a network's own names, answered from the binding store"
 
 # Not a crates.io artifact, and the line is load-bearing rather than

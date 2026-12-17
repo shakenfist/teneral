@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Teneral's DHCPv4 front-end: the wire, the question it asks the binding store, and the sockets it answers on"
 
 # Not a crates.io artifact, and the line is load-bearing rather than

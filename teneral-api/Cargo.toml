@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Teneral's control plane: the schema both ends are generated from, the server over the binding store, and the client a consumer links"
 
 # Not a crates.io artifact today. The consumer in view links this out

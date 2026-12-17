@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Teneral's binding store: the source of truth for networks, bindings and leases"
 
 # Inherit the workspace lint table rather than restating it. Without
