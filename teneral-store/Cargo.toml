@@ -40,7 +40,7 @@ workspace = true
 # `libsqlite3-sys` that is present on every non-wasm target, which is
 # why turning the defaults off still leaves a working build and why
 # `bundled` still reaches the C compile.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache", "extra_check"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache", "extra_check"] }
 
 # The store's interface is asynchronous, and `async_trait` is how the
 # trait is declared rather than a style preference. A native `async
