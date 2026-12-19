@@ -119,6 +119,9 @@ include = [
     '*.toml', '*.json', '*.proto', '*.sql',
     '*.patch', '*.gitignore',
     '*Makefile', '*Dockerfile', '*.hex',
+    # Hand-written reasoning with no extension, so no pattern above
+    # matches it; the baseline it qualifies is excluded below.
+    'tools/comment-block-exclude',
 ]
 exclude = [
     'docs/plans/*',

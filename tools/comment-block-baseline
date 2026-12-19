@@ -12,10 +12,6 @@
 # Comments here are not preserved when the tool rewrites this file.
 
 117 79 .github/workflows/ci.yml
-38 20 .github/workflows/codeql-analysis.yml
-47 31 .github/workflows/pr-re-review.yml
-18 18 .github/workflows/pr-retest.yml
-37 21 .github/workflows/prune-reviews.yml
 59 31 .github/workflows/release.yml
 51 35 .github/workflows/supply-chain.yml
 116 116 .vscode/review-scope.toml
@@ -39,9 +35,4 @@
 104 29 teneral-store/src/ops.rs
 28 28 teneral-store/src/schema.rs
 60 22 teneral/Cargo.toml
-70 39 tools/ci-prune-reviews.sh
-26 26 tools/propose-release.sh
 25 25 tools/release-version.sh
-35 35 tools/review-tracking.sh
-24 24 tools/sign-release-tag.sh
-27 27 tools/tag-release.sh
