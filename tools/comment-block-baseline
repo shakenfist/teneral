@@ -1,0 +1,47 @@
+# Source files with a comment block over 15 lines, one
+# "<total> <longest> <path>" per line, sorted by path: the total length of
+# the file's oversize blocks and the length of its longest. Written by
+# tools/source-size-ratchet.py, which fails when such a file is missing from
+# this list or either of its numbers is above its entry here.
+#
+# Shrinking needs no edit by hand: `tools/source-size-ratchet.py --update`
+# lowers numbers and drops files with no oversize block left, and never
+# raises one. Raising a number or adding a file is a deliberate hand edit:
+# make it in the pull request that grows the block, and say in the pull
+# request description why it should stay that long.
+# Comments here are not preserved when the tool rewrites this file.
+
+117 79 .github/workflows/ci.yml
+38 20 .github/workflows/codeql-analysis.yml
+47 31 .github/workflows/pr-re-review.yml
+18 18 .github/workflows/pr-retest.yml
+37 21 .github/workflows/prune-reviews.yml
+59 31 .github/workflows/release.yml
+51 35 .github/workflows/supply-chain.yml
+116 116 .vscode/review-scope.toml
+75 34 Cargo.toml
+21 21 clippy.toml
+46 46 scripts/check-api-docs.sh
+19 19 scripts/check-rust.sh
+54 54 scripts/check-store-trait.sh
+28 28 scripts/check-wrapped-strings.sh
+43 25 teneral-api/Cargo.toml
+28 28 teneral-dhcp/Cargo.toml
+19 19 teneral-dhcp/src/decide/behaviour.rs
+40 40 teneral-dns/Cargo.toml
+21 21 teneral-dns/src/behaviour.rs
+58 37 teneral-dns/src/handler.rs
+25 25 teneral-dns/src/reverse.rs
+24 24 teneral-store/Cargo.toml
+35 18 teneral-store/src/behaviour.rs
+16 16 teneral-store/src/db.rs
+18 18 teneral-store/src/history.rs
+104 29 teneral-store/src/ops.rs
+28 28 teneral-store/src/schema.rs
+60 22 teneral/Cargo.toml
+70 39 tools/ci-prune-reviews.sh
+26 26 tools/propose-release.sh
+25 25 tools/release-version.sh
+35 35 tools/review-tracking.sh
+24 24 tools/sign-release-tag.sh
+27 27 tools/tag-release.sh

@@ -125,5 +125,7 @@ exclude = [
     '*Cargo.lock',
     '.github/exported-config/*',
     'tools/source-size-baseline',
+    # Same treatment, same reason, for the comment-block pass.
+    'tools/comment-block-baseline',
     'LICENSE',
 ]

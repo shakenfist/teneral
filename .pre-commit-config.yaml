@@ -106,8 +106,8 @@ repos:
         # change the verdict, including on a commit that touches only
         # one of the latter, so there is no `files:` pattern that is
         # not narrower than what the check reads. Both ratchets run
-        # here; the comment-block one only measures and prints a note
-        # until tools/comment-block-baseline exists.
+        # here: lengthening a comment block over 15 lines, or adding
+        # one, needs a hand edit to tools/comment-block-baseline.
         always_run: true
 
   # GitHub Actions workflow linter. The config declares the self-hosted
