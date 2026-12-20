@@ -119,11 +119,17 @@ include = [
     '*.toml', '*.json', '*.proto', '*.sql',
     '*.patch', '*.gitignore',
     '*Makefile', '*Dockerfile', '*.hex',
+    # Hand-written reasoning with no extension, so no pattern above
+    # matches it; the baseline it qualifies is excluded below. The same
+    # applies to tools/source-size-exclude if the length pass gains one.
+    'tools/comment-block-exclude',
 ]
 exclude = [
     'docs/plans/*',
     '*Cargo.lock',
     '.github/exported-config/*',
     'tools/source-size-baseline',
+    # Same treatment, same reason, for the comment-block pass.
+    'tools/comment-block-baseline',
     'LICENSE',
 ]

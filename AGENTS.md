@@ -140,9 +140,10 @@ and each of them has already been decided:
   the pull request that grows the file, saying why it should grow
   rather than split. `#[allow]` is not the attribute to use -- an
   `expect` goes stale loudly and an `allow` goes stale silently. The
-  tool's comment-block ratchet (blocks over 15 lines) is not adopted
-  here: it passes with a note until `tools/comment-block-baseline`
-  exists.
+  tool's comment-block ratchet holds a block over 15 lines to its
+  file's entry in `tools/comment-block-baseline` the same way:
+  lengthening one, or adding one, fails until the entry is raised by
+  hand, with the reason in the pull request.
   See [docs/development.md](docs/development.md).
 
 ## Working here

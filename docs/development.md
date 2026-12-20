@@ -177,7 +177,7 @@ The hooks today:
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
 | `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
 | `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
-| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. The tool has a second, comment-block half that is not enforced here yet. |
+| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. The tool has a second, comment-block half, held to `tools/comment-block-baseline` the same way. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -252,16 +252,24 @@ oversize blocks and its longest block, against
 blank line does not end a block. Only line comments (`//`, `#`) are
 counted: `///` and `//!` doc comments, `/* */` blocks and docstrings
 are exempt, so a long `//` block can leave the number by becoming a
-`///` block without a reader noticing any change. **This repository has not adopted
-it:** with no `tools/comment-block-baseline` the comment pass measures
-the tree, prints a note and passes, and pre-commit shows that note only
-under `--verbose`, so nothing here is enforced. `--update` lowers
-entries in a baseline that exists and never creates the comment one;
-only `--init comments` does, and a bare `--init` writes both baselines,
-so adopt the length ratchet alone with `--init length`. Adopting means
-reviewing a baseline of every existing oversize block (a rough scan
-finds dozens of `#` runs and many `//` runs), which is a decision for
-its own pull request. `--report` lists the blocks without judging them.
+`///` block without a reader noticing any change. **It is enforced here:**
+lengthening an oversize block, or adding one, fails the hook until
+that file's entry in `tools/comment-block-baseline` is raised by
+hand, with the reason in the pull request description. The baseline
+was written from the tree as it stood on adoption and is a starting
+point rather than an endorsement of those blocks. `--update` lowers
+entries as blocks shrink and never raises one. `--report` lists the
+blocks without judging them. The pass counts length alone, so a
+file-header rationale block counts even though the shared rule only
+flags a long block over a short body; raising an entry for one is an
+ordinary outcome, not an admission of over-commenting.
+
+Files copied byte-for-byte from shakenfist/development's templates
+are listed in `tools/comment-block-exclude` and not measured, because
+their comments can only change upstream. A copy edited away from its
+template belongs in the baseline instead, including one whose only
+local edit is a settings block: a re-sync that lengthens its shared
+header is expected to raise that entry by hand.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a
