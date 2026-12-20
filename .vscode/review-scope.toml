@@ -120,7 +120,8 @@ include = [
     '*.patch', '*.gitignore',
     '*Makefile', '*Dockerfile', '*.hex',
     # Hand-written reasoning with no extension, so no pattern above
-    # matches it; the baseline it qualifies is excluded below.
+    # matches it; the baseline it qualifies is excluded below. The same
+    # applies to tools/source-size-exclude if the length pass gains one.
     'tools/comment-block-exclude',
 ]
 exclude = [

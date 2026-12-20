@@ -259,7 +259,17 @@ hand, with the reason in the pull request description. The baseline
 was written from the tree as it stood on adoption and is a starting
 point rather than an endorsement of those blocks. `--update` lowers
 entries as blocks shrink and never raises one. `--report` lists the
-blocks without judging them.
+blocks without judging them. The pass counts length alone, so a
+file-header rationale block counts even though the shared rule only
+flags a long block over a short body; raising an entry for one is an
+ordinary outcome, not an admission of over-commenting.
+
+Files copied byte-for-byte from shakenfist/development's templates
+are listed in `tools/comment-block-exclude` and not measured, because
+their comments can only change upstream. A copy edited away from its
+template belongs in the baseline instead, including one whose only
+local edit is a settings block: a re-sync that lengthens its shared
+header is expected to raise that entry by hand.
 
 `cargo deny`'s advisory check is deliberately not a hook. Its answer
 changes when somebody publishes to the RustSec database, so as a
