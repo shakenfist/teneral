@@ -47,7 +47,7 @@
 use std::sync::Arc;
 
 use teneral_dhcp::datapath::{
-    self, Interfaces, Namespace, Namespaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
+    self, Namespace, Namespaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
 };
 use teneral_dhcp::decide::{Arrival, Decider, domain_choice};
 use teneral_dhcp::wire;
@@ -163,7 +163,7 @@ pub async fn start(
 /// that network, and the address and prefix from the interface itself.
 async fn open(
     store: &Arc<SqliteStore>,
-    entered: &Namespace,
+    entered: &Arc<Namespace>,
     ifname: &str,
     port: u16,
 ) -> Result<(Receiver, Sender), Failure> {
@@ -209,9 +209,11 @@ async fn open(
 
     // The interface before the sockets, so that an interface nothing
     // can be derived from is refused without a privileged port having
-    // been bound on it.
-    let facts = Interfaces::open()
-        .and_then(|interfaces| interfaces.facts(ifname))
+    // been bound on it. Asked of the namespace, because the kernel
+    // answers this one about whichever namespace the asking thread is
+    // in and this one is the daemon's.
+    let facts = entered
+        .facts(ifname)
         .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
     let (receiver, sender) = datapath::open(entered, ifname, port)
         .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;

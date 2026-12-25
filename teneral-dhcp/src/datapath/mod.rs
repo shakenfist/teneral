@@ -73,6 +73,8 @@ pub use receive::{Arrived, ReceiveFailure, Receiver};
 // may open the socket that would otherwise answer that.
 pub use send::{Delivery, Sender, delivery};
 
+use std::sync::Arc;
+
 use crate::wire::MAX_DATAGRAM_BYTES;
 use send::Served;
 use socket::Shared;
@@ -142,14 +144,17 @@ pub const RECEIVE_BUFFER_BYTES: usize = MAX_DATAGRAM_BYTES + 1;
 /// socket is bound to the interface by the same identity, so an index
 /// that went stale would be a socket that had stopped receiving
 /// anything. Everything an answer is *derived* from is read again for
-/// each request.
-pub fn open(namespace: &Namespace, ifname: &str, port: u16) -> Result<(Receiver, Sender)> {
+/// each request -- and the address it is derived from is read on that
+/// thread too, which is why the receiving half keeps a share of the
+/// handle rather than a socket alone.
+pub fn open(namespace: &Arc<Namespace>, ifname: &str, port: u16) -> Result<(Receiver, Sender)> {
     let sockets = namespace.sockets(ifname, port)?;
     let datagrams = Shared::new(sockets.datagrams);
 
     let receiver = Receiver::new(
         datagrams.clone(),
         sockets.receiving,
+        Arc::clone(namespace),
         ifname.to_owned(),
         sockets.ifindex,
     )?;

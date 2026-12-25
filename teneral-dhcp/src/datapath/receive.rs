@@ -28,6 +28,7 @@
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -35,6 +36,7 @@ use tokio::io::unix::AsyncFd;
 use crate::datapath::RECEIVE_BUFFER_BYTES;
 use crate::datapath::error::{Error, Result};
 use crate::datapath::interface::Interfaces;
+use crate::datapath::namespace::Namespace;
 use crate::datapath::socket::Shared;
 use crate::wire::ServerFacts;
 
@@ -132,6 +134,9 @@ pub struct Receiver {
     /// The interface queries this path makes, in the namespace the
     /// socket belongs to.
     interfaces: Interfaces,
+    /// The namespace the served interface is in, which is asked the
+    /// one question a socket cannot answer.
+    namespace: Arc<Namespace>,
     /// The interface this socket was opened to serve.
     ifname: String,
     /// Its index, as resolved when the socket was opened.
@@ -150,6 +155,7 @@ impl Receiver {
     pub(crate) fn new(
         socket: Shared,
         interfaces: Interfaces,
+        namespace: Arc<Namespace>,
         ifname: String,
         ifindex: u32,
     ) -> Result<Self> {
@@ -165,6 +171,7 @@ impl Receiver {
                 source: error.into_parts().1,
             })?,
             interfaces,
+            namespace,
             ifname,
             ifindex,
         })
@@ -192,9 +199,12 @@ impl Receiver {
     ///
     /// Read for each request rather than kept, so that this front-end
     /// holds no state an operator could change without it taking
-    /// effect.
+    /// effect. Asked of the namespace rather than of the socket
+    /// beside it: the kernel answers this one in the calling thread's
+    /// namespace, and the thread calling here is a runtime worker that
+    /// has never left the daemon's own.
     pub fn facts(&self) -> Result<ServerFacts> {
-        self.interfaces.facts(&self.ifname)
+        self.namespace.facts(&self.ifname)
     }
 
     /// Wait for one datagram, and leave `buffer` holding exactly the
@@ -234,6 +244,7 @@ mod tests {
     use std::net::UdpSocket as StdSocket;
 
     use super::*;
+    use crate::datapath::UNNAMESPACED;
     use crate::datapath::socket::UdpSocket;
     use crate::wire::MAX_DATAGRAM_BYTES;
 
@@ -260,8 +271,16 @@ mod tests {
         let port = socket.port().expect("the port the kernel chose");
         let interfaces = Interfaces::open().expect("a socket to ask through");
         let index = interfaces.index_of("lo").expect("loopback has an index");
-        let receiver = Receiver::new(Shared::new(socket), interfaces, "lo".to_owned(), index)
-            .expect("a receiver");
+        let namespace =
+            Arc::new(Namespace::enter(UNNAMESPACED).expect("the daemon is already in it"));
+        let receiver = Receiver::new(
+            Shared::new(socket),
+            interfaces,
+            namespace,
+            "lo".to_owned(),
+            index,
+        )
+        .expect("a receiver");
 
         (receiver, port)
     }

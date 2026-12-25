@@ -102,7 +102,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use teneral_api::DnsCounters;
-use teneral_dhcp::datapath::{self, Interfaces, Namespace, Namespaces};
+use teneral_dhcp::datapath::{self, Namespace, Namespaces};
 use teneral_dns::hickory_server::Server;
 use teneral_dns::hickory_server::net::runtime::Time;
 use teneral_dns::hickory_server::proto::op::ResponseCode;
@@ -379,8 +379,11 @@ async fn serve_on(
     // The interface and the catalog before the sockets, so that an
     // interface nothing can be derived from and a zone no answer can
     // be built from are both refused without a port having been bound.
-    let facts = Interfaces::open()
-        .and_then(|interfaces| interfaces.facts(ifname))
+    // Asked of the namespace, because the kernel answers this one
+    // about whichever namespace the asking thread is in and this one
+    // is the daemon's.
+    let facts = entered
+        .facts(ifname)
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
     let prefix = Prefix::new(facts.address(), facts.prefix_length())
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
