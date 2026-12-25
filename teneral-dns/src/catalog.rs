@@ -82,6 +82,7 @@ use crate::error::Result;
 use crate::handler::{StoreZoneHandler, fqdn};
 use crate::prefix::{Prefix, private_reverse_zones};
 use crate::reverse::{PrivateReverseZoneHandler, ReverseZoneHandler};
+use crate::runtime::UpstreamSockets;
 use crate::upstream::{forwarder_for, forwarder_for_name, root_entry};
 
 /// A catalog answering for every zone `network` publishes, for the
@@ -127,11 +128,19 @@ use crate::upstream::{forwarder_for, forwarder_for_name, root_entry};
 /// and not serveable. Skipping it would be a zone an operator created,
 /// that the API lists, and that silently answers nothing -- so the
 /// caller is told, and what to do about it is the caller's to decide.
+/// `sockets` is the namespace the arrival interface is in, and it is a
+/// parameter of this call rather than of the network for the reason
+/// `prefix` is: several networks share a namespace, as several
+/// networks may share nothing else, so it belongs to the interface a
+/// query arrived on. It is what every forwarder in this catalog
+/// creates its upstream sockets through, and so what decides which
+/// resolver a configured address names -- see [`crate::runtime`].
 pub async fn catalog_for(
     store: &Arc<dyn BindingStore>,
     network: &str,
     server: Ipv4Addr,
     prefix: Prefix,
+    sockets: &Arc<dyn UpstreamSockets>,
 ) -> Result<Catalog> {
     let (zones, resolvers, forwarded) = {
         let view = store.read().await?;
@@ -173,7 +182,7 @@ pub async fn catalog_for(
     // two rows and one exception, so the rows are gathered by name
     // first and the forwarder for a name is built from all of them.
     for (name, addresses) in grouped_by_name(&forwarded)? {
-        let handler = forwarder_for_name(network, &name, &addresses)?;
+        let handler = forwarder_for_name(network, &name, &addresses, sockets)?;
         catalog.upsert(
             LowerName::new(&name),
             vec![Arc::new(handler) as Arc<dyn ZoneHandler>],
@@ -188,7 +197,7 @@ pub async fn catalog_for(
     // alone: the resolver inside it holds a cache, and a cache two
     // networks could reach would answer a split-horizon name out of
     // whichever network asked first.
-    if let Some(forwarder) = forwarder_for(network, &resolvers)? {
+    if let Some(forwarder) = forwarder_for(network, &resolvers, sockets)? {
         catalog.upsert(LowerName::new(&Name::root()), root_entry(forwarder));
     }
 

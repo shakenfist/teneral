@@ -34,10 +34,17 @@
 //! what that reads and when.
 //!
 //! The forwarder is the one piece of this that would leak between
-//! networks without being asked to, because the resolver inside it
-//! holds a cache keyed by name. There is one per network, built from
-//! that network's own rows, and nothing here holds one two networks can
-//! reach. [`upstream`] says why that is the whole of the argument.
+//! networks without being asked to, and it does so twice over. The
+//! resolver inside it holds a cache keyed by name, so there is one
+//! forwarder per network, built from that network's own rows, and
+//! nothing here holds one two networks can reach: [`upstream`] says
+//! why that is the whole of that argument. And its upstream sockets
+//! decide which resolver a configured address actually names, because
+//! an address names one resolver per network namespace; every
+//! forwarder therefore creates its sockets through
+//! [`UpstreamSockets`], a handle on the namespace the query arrived
+//! in. See [`runtime`], which is where a measured cross-network leak
+//! is described.
 //!
 //! # What is answered
 //!
@@ -97,6 +104,7 @@ pub mod error;
 pub mod handler;
 pub mod prefix;
 pub mod reverse;
+pub mod runtime;
 pub mod upstream;
 
 pub use catalog::catalog_for;
@@ -104,7 +112,8 @@ pub use error::{Error, Result};
 pub use handler::StoreZoneHandler;
 pub use prefix::Prefix;
 pub use reverse::{PrivateReverseZoneHandler, ReverseZoneHandler};
-pub use upstream::{SingleLabelZoneHandler, forwarder_for};
+pub use runtime::{UpstreamRuntime, UpstreamSockets};
+pub use upstream::{Forwarder, SingleLabelZoneHandler, forwarder_for};
 
 /// The DNS library this front-end is built on, re-exported so that a
 /// consumer binding sockets and running a server does not have to

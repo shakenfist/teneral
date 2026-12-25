@@ -27,10 +27,11 @@
 //! The sockets are created inside the namespace the interface is in,
 //! on the thread that is in it, and reach this module already bound:
 //! [`bind_udp`] and [`bind_tcp`] register them with the runtime and
-//! create nothing, and nothing below this module ever creates a socket
-//! either. The namespace is not confined to that hand-over, though --
-//! every read that follows the calling thread's namespace rather than
-//! the socket's has to be asked of that thread as well.
+//! create nothing. The namespace is not confined to that hand-over,
+//! though -- every read that follows the calling thread's namespace
+//! rather than the socket's has to be asked of that thread as well,
+//! and so does every socket a *forwarded* query leaves by, which
+//! [`NamespaceSockets`] is what hands the front-end.
 //!
 //! Each socket is bound to its interface by name as well as by
 //! address, and the lab is what established that it has to be. Two
@@ -94,7 +95,8 @@
 //! leases naming itself as the resolver while no resolver is running
 //! is worse than one that stopped. A requested stop is not one.
 
-use std::net::SocketAddrV4;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,7 +111,7 @@ use teneral_dns::hickory_server::proto::op::ResponseCode;
 use teneral_dns::hickory_server::proto::rr::{LowerName, Name};
 use teneral_dns::hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use teneral_dns::hickory_server::zone_handler::Catalog;
-use teneral_dns::{Prefix, catalog_for};
+use teneral_dns::{Prefix, UpstreamSockets, catalog_for};
 use teneral_store::{BindingStore, SqliteStore};
 
 use crate::cli::{ServeArgs, ServedInterface};
@@ -336,7 +338,7 @@ pub async fn start(
 /// interface itself.
 async fn serve_on(
     store: &Arc<SqliteStore>,
-    entered: &Namespace,
+    entered: &Arc<Namespace>,
     ifname: &str,
     port: u16,
     counters: &Arc<DnsCounters>,
@@ -410,7 +412,14 @@ async fn serve_on(
     })?;
 
     let bindings = Arc::clone(store) as Arc<dyn BindingStore>;
-    let catalog = catalog_for(&bindings, network, facts.address(), prefix)
+    // The forwarders in this catalog create their upstream sockets
+    // through this, so that a forwarded query leaves by the namespace
+    // it arrived in. One of these per served interface and one
+    // namespace handle behind all of them: `Namespaces::enter` is what
+    // makes the handle per namespace, and the handle is the whole of
+    // what decides where a socket is made.
+    let sockets = Arc::new(NamespaceSockets(Arc::clone(entered))) as Arc<dyn UpstreamSockets>;
+    let catalog = catalog_for(&bindings, network, facts.address(), prefix, &sockets)
         .await
         .map_err(|error| {
             format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
@@ -549,6 +558,46 @@ fn bind_tcp(
     Ok(tokio::net::TcpListener::from_std(
         std::net::TcpListener::from(bound),
     )?)
+}
+
+/// One namespace's socket thread, as the DNS front-end asks for
+/// upstream sockets.
+///
+/// The front-end is handed this rather than the handle itself, and the
+/// reason is the layer diagram: the namespace thread lives in the
+/// DHCPv4 crate beside the rest of the datapath, and the two
+/// front-ends are peers over the store rather than one over the other.
+/// The daemon already depends on both, so the join belongs here, and
+/// it is two calls long.
+///
+/// Both halves are the split every socket in this daemon is created
+/// by: the descriptor is made on the thread inside the namespace, and
+/// registering it with the runtime happens here, where there is a
+/// runtime to register it with.
+struct NamespaceSockets(Arc<Namespace>);
+
+impl UpstreamSockets for NamespaceSockets {
+    fn datagram(&self, local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+        // The errno is carried through rather than flattened: the
+        // resolver picks its own source port and re-asks on
+        // `EADDRINUSE`, which it can only do if the refusal still says
+        // so.
+        let created = self.0.outbound_datagram(local)?;
+
+        tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(created))
+    }
+
+    fn stream(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+    ) -> io::Result<tokio::net::TcpSocket> {
+        let created = self.0.outbound_stream(server, bind)?;
+
+        Ok(tokio::net::TcpSocket::from_std_stream(
+            std::net::TcpStream::from(created),
+        ))
+    }
 }
 
 /// Which network a query arriving on a served interface may be

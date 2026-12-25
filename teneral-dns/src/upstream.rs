@@ -20,6 +20,20 @@
 //! more than one network can reach. The test that fails if that ever
 //! changes is two networks whose upstreams answer one name differently.
 //!
+//! # And one namespace per forwarder's sockets
+//!
+//! The rows are not the whole of where a query goes. An upstream
+//! resolver is configured as an address, and an address says nothing
+//! about which resolver it names once there is more than one network
+//! namespace: `127.0.0.1:53` in three namespaces is three resolvers
+//! (`netns-loopback-is-per-namespace`). Which one a query reaches is
+//! decided by the namespace its socket was created in, so every
+//! forwarder here is built with [`crate::runtime::UpstreamRuntime`]
+//! over the namespace the query arrived in. The resolvers stay per
+//! network and the sockets are per namespace, which is the whole of
+//! the keying; [`crate::runtime`] says what goes wrong the other way
+//! round.
+//!
 //! # What a network with no upstreams does
 //!
 //! Nothing. There is no forwarder, nothing is registered at the root of
@@ -101,6 +115,16 @@ use hickory_server::zone_handler::{
 use teneral_store::UpstreamResolver;
 
 use crate::error::{Error, Result};
+use crate::runtime::{UpstreamRuntime, UpstreamSockets};
+
+/// A forwarder as this crate builds them: the library's handler over
+/// the runtime that creates its sockets in the right namespace.
+///
+/// Named once here so that the provider is not restated at every
+/// signature that passes one of these about, and so that a reader who
+/// wants to know which runtime a forwarder is on has one place to
+/// look.
+pub type Forwarder = ForwardZoneHandler<UpstreamRuntime>;
 
 /// A forwarder for `network`, or `None` where it forwards nowhere.
 ///
@@ -118,10 +142,16 @@ use crate::error::{Error, Result};
 /// configured, UDP first, so that an answer which does not fit a
 /// datagram can be re-asked over TCP rather than handed to the client
 /// truncated.
+///
+/// `sockets` is the namespace the network is served in, and it is a
+/// parameter of this call for the same reason the resolvers are: a
+/// caller cannot build a forwarder without saying where its queries
+/// will leave from, and the address alone does not say.
 pub fn forwarder_for(
     network: &str,
     resolvers: &[UpstreamResolver],
-) -> Result<Option<ForwardZoneHandler>> {
+    sockets: &Arc<dyn UpstreamSockets>,
+) -> Result<Option<Forwarder>> {
     if resolvers.is_empty() {
         return Ok(None);
     }
@@ -132,11 +162,12 @@ pub fn forwarder_for(
     // zone of this network claims the name -- hickory's routing walks
     // labels off the query name until it finds an entry, and the root
     // is the entry every name eventually reaches.
-    let handler = forwarder(Name::root(), &addresses).map_err(|detail| Error::Forwarder {
-        network: network.to_owned(),
-        resolvers: resolvers.len(),
-        detail,
-    })?;
+    let handler =
+        forwarder(Name::root(), &addresses, sockets).map_err(|detail| Error::Forwarder {
+            network: network.to_owned(),
+            resolvers: resolvers.len(),
+            detail,
+        })?;
 
     Ok(Some(handler))
 }
@@ -165,8 +196,9 @@ pub fn forwarder_for_name(
     network: &str,
     name: &Name,
     addresses: &[Ipv4Addr],
-) -> Result<ForwardZoneHandler> {
-    forwarder(name.clone(), addresses).map_err(|detail| Error::ForwardedName {
+    sockets: &Arc<dyn UpstreamSockets>,
+) -> Result<Forwarder> {
+    forwarder(name.clone(), addresses, sockets).map_err(|detail| Error::ForwardedName {
         network: network.to_owned(),
         name: name.to_string(),
         resolvers: addresses.len(),
@@ -180,11 +212,18 @@ pub fn forwarder_for_name(
 /// The one place a forwarder is built, so that the whole-network one
 /// and the per-name ones cannot come out configured differently --
 /// which would be two forwarding behaviours in one daemon, told apart
-/// only by which of two functions a reader happened to open.
+/// only by which of two functions a reader happened to open. The
+/// namespace a forwarder's sockets are created in is now part of that
+/// configuration, and the most expensive half of it to get wrong, so
+/// the property matters more than it did: a second constructor is a
+/// second answer to "which namespace does this query leave from", and
+/// the wrong answer there is a cross-network leak rather than an
+/// inconsistency. The test below is what holds it.
 fn forwarder(
     origin: Name,
     addresses: &[Ipv4Addr],
-) -> std::result::Result<ForwardZoneHandler, String> {
+    sockets: &Arc<dyn UpstreamSockets>,
+) -> std::result::Result<Forwarder, String> {
     let name_servers = addresses
         .iter()
         .map(|address| NameServerConfig::udp_and_tcp(IpAddr::V4(*address)))
@@ -198,10 +237,17 @@ fn forwarder(
     // the same thing in the one place a reader will look for it.
     options.use_hosts_file = hickory_server::resolver::config::ResolveHosts::Never;
 
-    ForwardZoneHandler::builder_tokio(ForwardConfig {
-        name_servers,
-        options: Some(options),
-    })
+    // `builder_with_config` rather than `builder_tokio`, which is the
+    // whole of the namespace fix: the library's own provider creates
+    // its sockets wherever the runtime is polling, and the runtime is
+    // in the daemon's namespace rather than the network's.
+    ForwardZoneHandler::builder_with_config(
+        ForwardConfig {
+            name_servers,
+            options: Some(options),
+        },
+        UpstreamRuntime::new(sockets),
+    )
     .with_origin(origin)
     .build()
 }
@@ -326,9 +372,94 @@ impl ZoneHandler for SingleLabelZoneHandler {
 /// guard declines what it does not deny, so the forwarder has to be
 /// behind it and nothing may be behind the forwarder. Built here so
 /// that the one place the order matters is the one place it is written.
-pub(crate) fn root_entry(forwarder: ForwardZoneHandler) -> Vec<Arc<dyn ZoneHandler>> {
+pub(crate) fn root_entry(forwarder: Forwarder) -> Vec<Arc<dyn ZoneHandler>> {
     vec![
         Arc::new(SingleLabelZoneHandler::new()) as Arc<dyn ZoneHandler>,
         Arc::new(forwarder) as Arc<dyn ZoneHandler>,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    /// This module's own source, read at compile time.
+    ///
+    /// A test over the text rather than over the types, because what
+    /// is under test is a property of the code and not of a value: how
+    /// many places build a forwarder. There is no runtime observation
+    /// that distinguishes one constructor from two identical ones, and
+    /// by the time they have stopped being identical the leak has
+    /// already shipped.
+    const SOURCE: &str = include_str!("upstream.rs");
+
+    /// Where this module's own tests begin.
+    ///
+    /// Everything from here down names the builders in order to look
+    /// for them, and would otherwise count as having called them.
+    const TESTS: &str = "mod tests {";
+
+    /// The builder this crate uses, which takes the provider that
+    /// decides the namespace.
+    const WITH_A_PROVIDER: &str = "builder_with_config";
+
+    /// The builder it must not use, which supplies the library's own
+    /// provider and so the daemon's own namespace.
+    const WITH_THE_LIBRARYS: &str = "builder_tokio";
+
+    /// Every spelling that builds one of these, including the two
+    /// above and the two nothing here uses.
+    const BUILDERS: &[&str] = &[
+        WITH_A_PROVIDER,
+        WITH_THE_LIBRARYS,
+        "ForwardZoneHandler::builder",
+        "ForwardZoneHandlerBuilder",
+    ];
+
+    /// The lines of this module that are code, up to the tests.
+    fn code() -> impl Iterator<Item = &'static str> {
+        SOURCE
+            .split(TESTS)
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| !line.starts_with("//"))
+    }
+
+    #[test]
+    fn the_scan_reads_this_module_and_not_its_tests() {
+        assert!(
+            SOURCE.contains(TESTS),
+            "the marker the scan splits on is in the source it is splitting"
+        );
+        assert!(
+            code().any(|line| line.contains("fn forwarder(")),
+            "and what it reads holds the function under test"
+        );
+    }
+
+    #[test]
+    fn a_forwarder_is_built_in_exactly_one_place() {
+        let built = code()
+            .filter(|line| BUILDERS.iter().any(|builder| line.contains(builder)))
+            .count();
+
+        assert_eq!(
+            built, 1,
+            "the whole-network forwarder and the per-name ones are built by one function, so \
+             that they cannot disagree about which namespace a query leaves from"
+        );
+    }
+
+    #[test]
+    fn the_one_place_takes_the_provider_rather_than_the_librarys_own() {
+        assert!(
+            code().any(|line| line.contains(WITH_A_PROVIDER)),
+            "the builder that is used takes a provider, which is where the namespace comes in"
+        );
+        assert!(
+            code().all(|line| !line.contains(WITH_THE_LIBRARYS)),
+            "and not the one that creates its sockets in whichever namespace the runtime is \
+             polling in, which is the daemon's and not the network's"
+        );
+    }
 }

@@ -51,11 +51,26 @@
 //! runtime guard on a thread whose purpose is to be outside it, and
 //! would make the registration the property of a thread that is about
 //! to block on its next request.
+//!
+//! # Answering on a socket and asking on one are different sockets
+//!
+//! A socket the daemon answers on is bound to an interface by name as
+//! well as by address, which is what lets two interfaces in one
+//! namespace hold the same address. A socket it *asks* on -- the one a
+//! forwarded DNS query leaves by -- must be neither: the resolver a
+//! network forwards to is reached by whatever route exists inside the
+//! namespace, and a namespace with no uplink has only its own
+//! loopback. Every namespace has a loopback of its own, so one
+//! configured address names as many resolvers as there are namespaces
+//! (`netns-loopback-is-per-namespace`), and the namespace a socket was
+//! created in is the whole of what decides which of them it reaches.
+//! [`Namespace::outbound_datagram`] and [`Namespace::outbound_stream`]
+//! therefore bind what the caller asked for and name no interface.
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -228,6 +243,51 @@ impl Namespace {
         }
     }
 
+    /// A datagram socket bound to `local`, for asking something in
+    /// this namespace a question.
+    ///
+    /// Named for no interface, unlike [`Namespace::datagram`], and the
+    /// module comment says why: what this reaches is decided by the
+    /// routes inside the namespace, which for a namespace with no
+    /// uplink is its own loopback and nothing else.
+    ///
+    /// `local` is the caller's, port included, because the caller is
+    /// the one choosing a source port -- a resolver library picks one
+    /// per query and re-asks on `EADDRINUSE`, which only works if the
+    /// refusal reaches it as the kernel gave it.
+    pub fn outbound_datagram(&self, local: SocketAddr) -> Result<OwnedFd> {
+        match &self.worker {
+            None => open_outbound_datagram(local),
+            Some(worker) => worker.ask(&self.name, |reply| Request::OutboundDatagram {
+                local,
+                reply,
+            }),
+        }
+    }
+
+    /// An unconnected stream socket for reaching `server` from this
+    /// namespace, bound to `bind` where the caller named one.
+    ///
+    /// Created here and connected by the caller, which is the same
+    /// split every other socket in this module is handed over by: a
+    /// connect is a wait and this thread does not wait. The socket
+    /// goes on belonging to this namespace whatever thread connects
+    /// it, which is the property the whole module rests on.
+    ///
+    /// `server` is taken only for its address family, because that is
+    /// the one thing the socket has to be created with and nothing
+    /// here is in a position to guess it.
+    pub fn outbound_stream(&self, server: SocketAddr, bind: Option<SocketAddr>) -> Result<OwnedFd> {
+        match &self.worker {
+            None => open_outbound_stream(server, bind),
+            Some(worker) => worker.ask(&self.name, |reply| Request::OutboundStream {
+                server,
+                bind,
+                reply,
+            }),
+        }
+    }
+
     /// The sockets one interface's DHCPv4 datapath is served by.
     ///
     /// Opened, named and bound in the order the comment on
@@ -301,6 +361,24 @@ enum Request {
         address: SocketAddrV4,
         /// How many connections may wait to be accepted.
         backlog: i32,
+        /// Where the descriptor goes.
+        reply: SyncSender<Result<OwnedFd>>,
+    },
+    /// A datagram socket for asking something in this namespace a
+    /// question, bound to one address and naming no interface.
+    OutboundDatagram {
+        /// The address and port it binds.
+        local: SocketAddr,
+        /// Where the descriptor goes.
+        reply: SyncSender<Result<OwnedFd>>,
+    },
+    /// An unconnected stream socket for reaching one server from this
+    /// namespace.
+    OutboundStream {
+        /// The server it will be connected to, for its address family.
+        server: SocketAddr,
+        /// The address to bind first, where the caller named one.
+        bind: Option<SocketAddr>,
         /// Where the descriptor goes.
         reply: SyncSender<Result<OwnedFd>>,
     },
@@ -475,6 +553,16 @@ fn answer(request: Request) {
         } => {
             let _ = reply.send(open_listener(&ifname, address, backlog));
         }
+        Request::OutboundDatagram { local, reply } => {
+            let _ = reply.send(open_outbound_datagram(local));
+        }
+        Request::OutboundStream {
+            server,
+            bind,
+            reply,
+        } => {
+            let _ = reply.send(open_outbound_stream(server, bind));
+        }
         Request::Sockets {
             ifname,
             port,
@@ -573,6 +661,53 @@ fn open_listener(ifname: &str, address: SocketAddrV4, backlog: i32) -> Result<Ow
         .map_err(|source| failed("fcntl(O_NONBLOCK)", source))?;
 
     Ok(OwnedFd::from(socket))
+}
+
+/// Open a datagram socket and bind it to one address, for asking
+/// rather than for answering.
+///
+/// Non-blocking from the moment it leaves here, because what receives
+/// it registers it with a runtime and never touches it before that.
+fn open_outbound_datagram(local: SocketAddr) -> Result<OwnedFd> {
+    let socket = Socket::new(family_of(local), Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|source| failed("socket(SOCK_DGRAM)", source))?;
+
+    socket
+        .bind(&SockAddr::from(local))
+        .map_err(|source| failed("bind", source))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|source| failed("fcntl(O_NONBLOCK)", source))?;
+
+    Ok(OwnedFd::from(socket))
+}
+
+/// Open a stream socket of `server`'s family, bind it where the caller
+/// named an address, and hand it over unconnected.
+fn open_outbound_stream(server: SocketAddr, bind: Option<SocketAddr>) -> Result<OwnedFd> {
+    let socket = Socket::new(family_of(server), Type::STREAM, Some(Protocol::TCP))
+        .map_err(|source| failed("socket(SOCK_STREAM)", source))?;
+
+    if let Some(bind) = bind {
+        socket
+            .bind(&SockAddr::from(bind))
+            .map_err(|source| failed("bind", source))?;
+    }
+
+    socket
+        .set_nonblocking(true)
+        .map_err(|source| failed("fcntl(O_NONBLOCK)", source))?;
+
+    Ok(OwnedFd::from(socket))
+}
+
+/// The address family a socket reaching `address` has to be created
+/// with.
+fn family_of(address: SocketAddr) -> Domain {
+    match address {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    }
 }
 
 /// Name the interface a socket serves, and then bind its address.
@@ -779,6 +914,94 @@ mod tests {
         // the bind: a socket that was bound and not listened to
         // refuses this.
         TcpStream::connect(bound_at).expect("the socket is listening, not merely bound");
+    }
+
+    #[test]
+    fn a_thread_creates_an_outbound_datagram_socket_naming_no_interface() {
+        let namespace = threaded("outbound");
+        let bound = namespace
+            .outbound_datagram(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            .expect("a datagram socket at a port the kernel chose");
+
+        let socket = StdSocket::from(bound);
+        let bound_at = socket.local_addr().expect("a bound socket has an address");
+
+        // The wildcard address, which is what a socket that is about
+        // to ask somebody a question binds: naming an interface here
+        // would put the loopback out of reach, and the loopback is
+        // where a namespace with no uplink keeps its resolver.
+        assert_eq!(bound_at.ip(), Ipv4Addr::UNSPECIFIED);
+        assert_ne!(bound_at.port(), 0, "the kernel chose a port and bound it");
+    }
+
+    #[test]
+    fn an_outbound_datagram_socket_binds_the_port_the_caller_named() {
+        let namespace = threaded("outbound-port");
+        let first = namespace
+            .outbound_datagram(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a datagram socket at a port the kernel chose");
+        // Held, rather than read and dropped in one statement: a port
+        // whose socket has gone is a port that is free again, and the
+        // refusal below is the thing under test.
+        let held = StdSocket::from(first);
+        let chosen = held.local_addr().expect("a bound socket has an address");
+
+        // Asking for a port that is taken has to fail as the kernel
+        // said it did: a resolver library picks its own source port
+        // and re-asks on `EADDRINUSE`, so a refusal that arrived as
+        // anything else would stop it retrying.
+        let refusal = namespace
+            .outbound_datagram(chosen)
+            .expect_err("that port is held by the socket above");
+
+        assert!(
+            matches!(
+                &refusal,
+                Error::Syscall { call, source }
+                    if *call == "bind" && source.kind() == io::ErrorKind::AddrInUse
+            ),
+            "the refusal carries the kernel's own errno: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_thread_creates_an_outbound_stream_socket_that_is_not_yet_connected() {
+        let namespace = threaded("outbound-stream");
+        let socket = namespace
+            .outbound_stream(SocketAddr::from((Ipv4Addr::LOCALHOST, 53)), None)
+            .expect("an unconnected stream socket");
+
+        // No peer and no local address, which is a socket that has
+        // been created and nothing else: connecting it is the
+        // caller's, and so is choosing which runtime waits for that.
+        let stream = TcpStream::from(socket);
+
+        assert!(
+            stream.peer_addr().is_err(),
+            "the socket arrives with no peer, for the caller to choose one"
+        );
+        assert!(
+            stream
+                .local_addr()
+                .is_ok_and(|bound| bound.port() == 0 && bound.ip() == Ipv4Addr::UNSPECIFIED),
+            "and with nothing bound, the caller having named no address"
+        );
+    }
+
+    #[test]
+    fn an_outbound_stream_socket_binds_the_address_the_caller_named() {
+        let namespace = threaded("outbound-bind");
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
+        let socket = namespace
+            .outbound_stream(server, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+            .expect("an unconnected stream socket bound to loopback");
+
+        let bound_at = TcpStream::from(socket)
+            .local_addr()
+            .expect("a bound socket has an address");
+
+        assert_eq!(bound_at.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(bound_at.port(), 0, "the kernel chose a port and bound it");
     }
 
     #[test]
