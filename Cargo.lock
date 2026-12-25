@@ -1396,7 +1396,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
- "socket2",
  "teneral-api",
  "teneral-dhcp",
  "teneral-dns",
@@ -1425,6 +1424,7 @@ version = "0.1.0"
 dependencies = [
  "dhcproto",
  "libc",
+ "socket2",
  "teneral-store",
  "tokio",
 ]

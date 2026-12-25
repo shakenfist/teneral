@@ -171,7 +171,7 @@ impl Interfaces {
     ///
     /// Exactly one IPv4 address, or a refusal naming the interface.
     pub fn facts(&self, ifname: &str) -> Result<ServerFacts> {
-        only_address(ifname, &addresses(ifname)?)
+        facts_of(ifname)
     }
 
     /// An `ifreq` naming `ifname` and nothing else.
@@ -242,6 +242,18 @@ fn name_into(ifname: &str, field: &mut [c_char]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The address and prefix `ifname` holds, in the calling thread's
+/// namespace.
+///
+/// A free function rather than a method, because the namespace the
+/// answer is about is the asking thread's and not any socket's:
+/// `getifaddrs` opens a netlink socket of its own for the call. A
+/// caller that needs the answer to be about somewhere else asks a
+/// thread that is there.
+pub(crate) fn facts_of(ifname: &str) -> Result<ServerFacts> {
+    only_address(ifname, &addresses(ifname)?)
 }
 
 /// Every IPv4 address and netmask the interface `ifname` holds.

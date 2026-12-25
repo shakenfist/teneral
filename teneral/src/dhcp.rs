@@ -47,7 +47,7 @@
 use std::sync::Arc;
 
 use teneral_dhcp::datapath::{
-    self, Interfaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
+    self, Interfaces, Namespace, Namespaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
 };
 use teneral_dhcp::decide::{Arrival, Decider, domain_choice};
 use teneral_dhcp::wire;
@@ -118,7 +118,11 @@ impl Service {
 ///
 /// `None` when no interface was named, which is the case in which this
 /// daemon is what it was before DHCP existed.
-pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<Service>, Failure> {
+pub async fn start(
+    store: &Arc<SqliteStore>,
+    args: &ServeArgs,
+    namespaces: &mut Namespaces,
+) -> Result<Option<Service>, Failure> {
     if args.dhcp_interface.is_empty() {
         return Ok(None);
     }
@@ -130,7 +134,10 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
     let mut tasks = Vec::with_capacity(args.dhcp_interface.len());
 
     for ifname in &args.dhcp_interface {
-        let (receiver, sender) = open(store, ifname, args.dhcp_port).await?;
+        let entered = namespaces
+            .enter(datapath::UNNAMESPACED)
+            .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
+        let (receiver, sender) = open(store, &entered, ifname, args.dhcp_port).await?;
         let decider = Decider::new(Arc::clone(store) as Arc<dyn BindingStore>, sender);
 
         tasks.push(tokio::spawn(answer_on(
@@ -156,10 +163,11 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
 /// that network, and the address and prefix from the interface itself.
 async fn open(
     store: &Arc<SqliteStore>,
+    entered: &Namespace,
     ifname: &str,
     port: u16,
 ) -> Result<(Receiver, Sender), Failure> {
-    let namespace = datapath::UNNAMESPACED;
+    let namespace = entered.name();
     let attachment = store
         .interface_owner(namespace, ifname)
         .await
@@ -205,7 +213,7 @@ async fn open(
     let facts = Interfaces::open()
         .and_then(|interfaces| interfaces.facts(ifname))
         .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
-    let (receiver, sender) = datapath::open(namespace, ifname, port)
+    let (receiver, sender) = datapath::open(entered, ifname, port)
         .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
 
     log(&format!(

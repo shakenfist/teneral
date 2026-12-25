@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teneral_api::{DnsCounters, Listener, ServerConfig};
+use teneral_dhcp::datapath::Namespaces;
 use teneral_store::{BindingStore, Retention, SqliteStore, SystemClock, TokenStore};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
@@ -160,16 +161,24 @@ async fn serve(
 
     announce(&store, store_path, listener.path()).await?;
 
+    // One handle per namespace an interface is served in, held for as
+    // long as this daemon serves anything: the thread inside a
+    // namespace creates that namespace's sockets and is also where an
+    // address in it is read, so it outlives the binding rather than
+    // ending with it. Both front-ends are given the same registry,
+    // because a namespace serving DHCPv4 and DNS is one namespace.
+    let mut namespaces = Namespaces::new();
+
     // After the store, because what may be served is what the store
     // says, and before anything is answered, because an interface that
     // cannot be served is a refusal to start rather than a daemon that
     // listens on a privileged port and answers nothing.
-    let dhcp = dhcp::start(&store, args).await?;
+    let dhcp = dhcp::start(&store, args, &mut namespaces).await?;
 
     // And DNS, after the same refusals and for the same reason: an
     // interface that cannot be served is a refusal to start rather
     // than a daemon holding port 53 and resolving nothing on it.
-    let dns = dns::start(&store, args, &dns_counters).await?;
+    let dns = dns::start(&store, args, &dns_counters, &mut namespaces).await?;
 
     // After every refusal above, so that a daemon which is not going
     // to come up has not started a timer holding a handle on the

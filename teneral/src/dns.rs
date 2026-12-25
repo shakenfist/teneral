@@ -24,11 +24,13 @@
 //! where one decider serves every socket and the network is a
 //! parameter it is passed.
 //!
-//! The sockets are created here and handed to the server already
-//! bound, which is the seam this shape exists for: creating a socket
-//! inside a network namespace and giving it to a runtime outside is
-//! then a change to [`bind_udp`] and [`bind_tcp`] and to nothing else.
-//! Nothing below this module ever creates a socket.
+//! The sockets are created inside the namespace the interface is in,
+//! on the thread that is in it, and reach this module already bound:
+//! [`bind_udp`] and [`bind_tcp`] register them with the runtime and
+//! create nothing, and nothing below this module ever creates a socket
+//! either. The namespace is not confined to that hand-over, though --
+//! every read that follows the calling thread's namespace rather than
+//! the socket's has to be asked of that thread as well.
 //!
 //! Each socket is bound to its interface by name as well as by
 //! address, and the lab is what established that it has to be. Two
@@ -42,7 +44,8 @@
 //! too: with two equally specific routes for one prefix, a reply sent
 //! from an unbound socket leaves by whichever route the kernel reached
 //! first, which for one of the two networks is the wrong link
-//! entirely. See [`bind_udp`].
+//! entirely. See [`Namespace::datagram`], which is where that order
+//! and the reasons for it are stated.
 //!
 //! # What is refused, and when
 //!
@@ -91,17 +94,15 @@
 //! leases naming itself as the resolver while no resolver is running
 //! is worse than one that stopped. A requested stop is not one.
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use socket2::{Domain, Protocol, Socket, Type};
-
 use teneral_api::DnsCounters;
-use teneral_dhcp::datapath::{self, Interfaces};
+use teneral_dhcp::datapath::{self, Interfaces, Namespace, Namespaces};
 use teneral_dns::hickory_server::Server;
 use teneral_dns::hickory_server::net::runtime::Time;
 use teneral_dns::hickory_server::proto::op::ResponseCode;
@@ -265,6 +266,7 @@ pub async fn start(
     store: &Arc<SqliteStore>,
     args: &ServeArgs,
     counters: &Arc<DnsCounters>,
+    namespaces: &mut Namespaces,
 ) -> Result<Option<Service>, Failure> {
     if args.dns_interface.is_empty() {
         return Ok(None);
@@ -274,7 +276,10 @@ pub async fn start(
 
     let mut served = Vec::with_capacity(args.dns_interface.len());
     for ifname in &args.dns_interface {
-        served.push(serve_on(store, ifname, args.dns_port, counters).await?);
+        let entered = namespaces
+            .enter(datapath::UNNAMESPACED)
+            .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+        served.push(serve_on(store, &entered, ifname, args.dns_port, counters).await?);
     }
 
     // Watched only once every interface has been bound, so that a
@@ -320,11 +325,12 @@ pub async fn start(
 /// interface itself.
 async fn serve_on(
     store: &Arc<SqliteStore>,
+    entered: &Namespace,
     ifname: &str,
     port: u16,
     counters: &Arc<DnsCounters>,
 ) -> Result<Served, Failure> {
-    let namespace = datapath::UNNAMESPACED;
+    let namespace = entered.name();
     let owner = store
         .interface_owner(namespace, ifname)
         .await
@@ -391,11 +397,11 @@ async fn serve_on(
     let handler = Counting::new(catalog, Arc::clone(counters), network, &suffixes)
         .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
-    let address = SocketAddr::from((facts.address(), port));
-    let udp =
-        bind_udp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let tcp =
-        bind_tcp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let address = SocketAddrV4::new(facts.address(), port);
+    let udp = bind_udp(entered, ifname, address)
+        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let tcp = bind_tcp(entered, ifname, address)
+        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
 
     let handler = Handler(Arc::new(handler));
     let mut udp_server = Server::new(handler.clone());
@@ -466,54 +472,52 @@ fn forwarded_names(forwarded: &[teneral_store::ForwardName]) -> Vec<&str> {
 /// `TcpListener::bind` would have chosen a backlog itself.
 const TCP_BACKLOG: i32 = 128;
 
-/// The UDP socket a served interface answers on.
+/// The UDP socket a served interface answers on, registered with the
+/// runtime.
 ///
 /// Bound to the interface's own address rather than to the wildcard,
-/// which is what keeps one network's answers to one network's link:
-/// a wildcard socket would answer a query that arrived on any
-/// interface from this interface's catalog.
+/// which is what keeps one network's answers to one network's link: a
+/// wildcard socket would answer a query that arrived on any interface
+/// from this interface's catalog. And bound to the interface *by
+/// name*, which the module comment explains and the lab measured.
 ///
-/// And bound to the interface *by name*, which the module comment
-/// explains and the lab measured: two served interfaces may hold the
-/// same address, and two sockets on one address and port are a
-/// conflict only where they name the same interface or no interface at
-/// all. It decides the egress as well, which matters for exactly the
-/// same configuration -- two equally specific routes for one prefix,
-/// where an unbound socket's reply leaves by whichever the kernel
-/// reached first.
-///
-/// Created here and then handed to the runtime, which is the seam a
-/// namespace needs: entering a network namespace is a per-thread
-/// operation around a bare `bind`, and an `async` bind inside the
-/// runtime has no thread a caller can enter one on. The standard
-/// library cannot express this order -- its `bind` creates and binds
-/// in one call, where an interface has to be named on a socket that
-/// exists and is not yet bound -- which is the whole of why `socket2`
-/// is a dependency of this binary.
-fn bind_udp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.bind_device(Some(ifname.as_bytes()))?;
-    socket.bind(&address.into())?;
-    socket.set_nonblocking(true)?;
+/// Created by the thread inside the interface's namespace, which is
+/// where the order a socket is created in lives and why; what arrives
+/// here is a bound descriptor. The two are separate steps because this
+/// half needs a runtime context and that half must not have one: a
+/// thread that has entered a namespace is deliberately outside the
+/// runtime, so a descriptor is what crosses between them.
+fn bind_udp(
+    entered: &Namespace,
+    ifname: &str,
+    address: SocketAddrV4,
+) -> Result<tokio::net::UdpSocket, Failure> {
+    let bound = entered.datagram(ifname, address)?;
 
-    tokio::net::UdpSocket::from_std(socket.into())
+    Ok(tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(
+        bound,
+    ))?)
 }
 
-/// The TCP listener a served interface answers on.
+/// The TCP listener a served interface answers on, registered with the
+/// runtime.
 ///
 /// The first listening TCP socket in this tree, and it is here because
 /// a resolver without TCP fails on an answer that does not fit a
 /// datagram -- in the field rather than in a test. Bound to the
 /// interface's own address and to its name for the reasons
-/// [`bind_udp`] is, and created the same way for the same reason.
-fn bind_tcp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.bind_device(Some(ifname.as_bytes()))?;
-    socket.bind(&address.into())?;
-    socket.listen(TCP_BACKLOG)?;
-    socket.set_nonblocking(true)?;
+/// [`bind_udp`] is, created in the same namespace by the same thread,
+/// and registered here for the same reason.
+fn bind_tcp(
+    entered: &Namespace,
+    ifname: &str,
+    address: SocketAddrV4,
+) -> Result<tokio::net::TcpListener, Failure> {
+    let bound = entered.listener(ifname, address, TCP_BACKLOG)?;
 
-    tokio::net::TcpListener::from_std(socket.into())
+    Ok(tokio::net::TcpListener::from_std(
+        std::net::TcpListener::from(bound),
+    )?)
 }
 
 /// Which network a query arriving on a served interface may be
