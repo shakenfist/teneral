@@ -380,7 +380,7 @@ by the time it was executed.
 | 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | Complete | teneral `2ad0f29 (#7)`, `homelab-deployments-lfs 3b94326 (!13)` |
 | 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | Complete | teneral `a782554 (#22)` |
 | 7b. Home IPAM v1 (`skep`) | PLAN-teneral-implementation-phase-07b-skep.md | Proposed | |
-| 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
+| 8. Namespace datapath | [PLAN-teneral-implementation-phase-08-netns-datapath.md](PLAN-teneral-implementation-phase-08-netns-datapath.md) | In progress | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
 | 10. Generic content front-ends | PLAN-teneral-implementation-phase-10-content.md | Proposed | |
 | 11. Push audit | - | Proposed | |
@@ -685,6 +685,28 @@ redeploys it.
   many networks, per 1c. The consolidation payoff, and the phase
   that tests whether phase 3's storage trait survives contact
   with a second backend.
+
+  **Now planned, and its own file is the record. Two of this
+  sketch's premises were wrong and are corrected here rather than
+  left for a reader to trip over.** The second backend is not this
+  phase's to build: open question 5 above asks it to *measure
+  whether* Shaken Fist's scale needs one, no plan in this
+  repository names a candidate, and building one with no consumer
+  asking produces a second thing to maintain and no information a
+  measurement would not give more cheaply. Phase 8 therefore
+  measures footprint and throughput per namespace and writes the
+  figure at which SQLite stops being the answer, as a gate phase 9
+  can test a real Shaken Fist against; the trait gets its second
+  implementation in phase 9 if it ever gets one. And the sketch
+  describes the phase as `setns` and little else, where the survey
+  found that the work is mostly elsewhere: three places in the tree
+  state that moving a socket into a namespace is a change to
+  `bind_udp` and `bind_tcp` "and to nothing else", and it is false.
+  The address a DHCPv4 answer is derived from is read by
+  `getifaddrs` in the *calling thread's* namespace, for every
+  datagram, on a runtime worker -- so a namespaced datapath would
+  hand a client another network's gateway and log nothing. That
+  defect, not `setns`, is most of the phase.
 - **Phase 9: Shaken Fist integration.** Teach Shaken Fist to
   configure teneral through the API instead of writing dnsmasq
   config files, or write the shim. Lands in the `shakenfist`
@@ -1315,12 +1337,22 @@ chosen to defer to here, so that we do not forget them.
   `SO_BINDTODEVICE`, so the daemon would not start at all without it;
   and naming the interface is also what decides the egress, two
   equally specific routes covering the shared prefix. So the reply
-  path is settled for a socket that names its device. What is still
-  untested is the DHCPv4 receive path in that configuration -- whether
-  the arrival interface has to come from `IP_PKTINFO` where one socket
-  could see two interfaces' datagrams -- and nothing in the
-  repository's own tests can reach either question, the build
-  container having one interface.
+  path is settled for a socket that names its device.
+
+  **Now answered on the receive side too, and this entry is closed.**
+  Phase 8's survey found the remaining question already measured:
+  lab experiment 6 served DHCPv4 on both `gw-n1` and `gw-n2`, each
+  holding `10.0.0.1/24` in one namespace, and experiment 10 served
+  DHCPv4 and DNS on both at once as a household replica, with the
+  second network configured differently in every respect the
+  software can configure so that every result is also an isolation
+  result. `IP_PKTINFO` for arrival and egress and per-interface
+  `SO_BINDTODEVICE` are both in the datapath today. What remains
+  untested is narrower and is phase 8's: the same configuration
+  inside a **non-root** namespace, and a mix where one namespace
+  holds several interfaces and another holds one. The build
+  container still cannot reach any of it, which is why the lab
+  answers it.
 * **Done: the lab was redeployed, and the differential rig now
   compares.** Phase 5 redeployed
   `playbooks/linux-bridge-lab-debian-13.yml` in
