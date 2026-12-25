@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
 use crate::dhcp;
 use crate::dns;
 use crate::events;
@@ -68,25 +68,33 @@ pub(crate) async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
     }
 }
 
-/// Refuse a list that names an interface twice.
+/// Refuse a list that names one namespace's interface twice.
 ///
 /// Two sockets on one port and one interface is a conflict the kernel
 /// reports as a port already in use, which names neither the flag nor
 /// the interface that caused it. Checked over the whole list before
 /// anything is opened, so that the refusal comes before a socket does.
 ///
+/// The pair and not the bare name, because an interface is one only
+/// within its namespace: two namespaces each holding an `eth0` are two
+/// interfaces and the ordinary case here, and each socket names its
+/// own, so the kernel has nothing to object to. A repeat of the same
+/// pair is the conflict this exists for, and is still refused.
+///
 /// Here rather than in either front-end because both have the list and
 /// both have the conflict, and the flag it names is a parameter: two
 /// copies of this would be two chances for one of them to stop
 /// checking.
-pub(crate) fn named_once(flag: &str, interfaces: &[String]) -> Result<(), Failure> {
-    let mut seen: Vec<&str> = Vec::with_capacity(interfaces.len());
+pub(crate) fn named_once(flag: &str, interfaces: &[ServedInterface]) -> Result<(), Failure> {
+    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(interfaces.len());
 
-    for ifname in interfaces {
-        if seen.contains(&ifname.as_str()) {
-            return Err(format!("{flag} {ifname} was given more than once").into());
+    for served in interfaces {
+        let pair = (served.namespace.as_str(), served.ifname.as_str());
+
+        if seen.contains(&pair) {
+            return Err(format!("{flag} {served} was given more than once").into());
         }
-        seen.push(ifname);
+        seen.push(pair);
     }
 
     Ok(())
@@ -337,4 +345,61 @@ fn to_interval(flag: &str, seconds: u64) -> Result<Duration, Failure> {
     }
 
     Ok(interval)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named_once;
+    use crate::cli::ServedInterface;
+
+    /// The flag these are all about, named as an operator wrote it.
+    const FLAG: &str = "--dhcp-interface";
+
+    fn served(pairs: &[(&str, &str)]) -> Vec<ServedInterface> {
+        pairs
+            .iter()
+            .map(|(namespace, ifname)| ServedInterface {
+                namespace: (*namespace).to_owned(),
+                ifname: (*ifname).to_owned(),
+            })
+            .collect()
+    }
+
+    /// Two networks, each with an interface called `eth0` in a
+    /// namespace of its own: two interfaces, two sockets, and each
+    /// socket names its own, so there is no conflict for the kernel to
+    /// report. Refusing this would make the configuration this phase
+    /// exists for unserveable.
+    #[test]
+    fn two_namespaces_may_each_hold_one_interface_name() {
+        assert!(named_once(FLAG, &served(&[("ns-gw1", "eth0"), ("ns-gw2", "eth0")])).is_ok());
+    }
+
+    /// The conflict this check exists for, which the kernel reports as
+    /// a port already in use and names neither the flag nor the
+    /// interface for.
+    #[test]
+    fn one_pair_twice_is_refused_naming_the_flag() {
+        let refused = named_once(FLAG, &served(&[("ns-gw1", "eth0"), ("ns-gw1", "eth0")]))
+            .expect_err("a repeated pair");
+
+        assert_eq!(
+            refused.to_string(),
+            "--dhcp-interface ns-gw1/eth0 was given more than once"
+        );
+    }
+
+    /// `eth0` and `root/eth0` are two spellings of one attachment, so
+    /// the pair they parse to is what the check compares and the
+    /// refusal reads as the operator wrote it.
+    #[test]
+    fn the_two_spellings_of_an_unnamespaced_interface_are_one_pair() {
+        let refused = named_once(FLAG, &served(&[("root", "eth0"), ("root", "eth0")]))
+            .expect_err("a repeated pair");
+
+        assert_eq!(
+            refused.to_string(),
+            "--dhcp-interface eth0 was given more than once"
+        );
+    }
 }

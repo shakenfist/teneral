@@ -187,6 +187,15 @@ impl Receiver {
         self.ifindex
     }
 
+    /// The namespace this receiver's socket was created in.
+    ///
+    /// Which is half of the attachment a request arriving here is
+    /// answered from, the interface name being the other half, and is
+    /// what a line in a log needs to say which `eth0` it is about.
+    pub fn namespace(&self) -> &str {
+        self.namespace.name()
+    }
+
     /// The name the kernel has for the interface at `index`.
     ///
     /// Through an `ioctl` on a socket, so that the answer is about the

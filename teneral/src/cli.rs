@@ -5,9 +5,12 @@
 //! afterwards. Every number it has is a flag with a default, and
 //! `--help` is the reference for them.
 
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use teneral_dhcp::datapath::UNNAMESPACED;
 
 /// Where the one piece of durable state lives.
 pub const DEFAULT_STORE: &str = "/var/lib/teneral/store.sqlite";
@@ -16,6 +19,77 @@ pub const DEFAULT_STORE: &str = "/var/lib/teneral/store.sqlite";
 /// unit with a runtime directory and a group is what makes it
 /// reachable by the right people.
 pub const DEFAULT_SOCKET: &str = "/run/teneral/teneral.sock";
+
+/// An interface to serve a protocol on, and the namespace it is in.
+///
+/// Written `<namespace>/<ifname>`, or as a bare interface name for an
+/// interface in no namespace of its own, which is attached under
+/// `root`. Parsed here rather than looked up: an attachment is keyed
+/// by both halves and there is no lookup by interface name alone, and
+/// which namespace a privileged process enters is not something a
+/// write to the store may decide.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServedInterface {
+    /// The namespace the interface is named within.
+    pub namespace: String,
+    /// The interface's name inside that namespace.
+    pub ifname: String,
+}
+
+impl FromStr for ServedInterface {
+    type Err = String;
+
+    /// Split on the first slash, which is unambiguous because the
+    /// store refuses that character in both halves of an attachment's
+    /// identity: `validate_name_part` in `teneral-store` rejects a
+    /// slash in a namespace and in an interface name, so that `a/b`
+    /// plus `c` and `a` plus `b/c` cannot become one event. A value
+    /// therefore has at most one slash that separates anything, and a
+    /// second one is part of neither name -- which is why this syntax
+    /// can be added to a flag that already takes bare names without
+    /// either form becoming ambiguous.
+    ///
+    /// Empty halves and a second slash are refused here rather than
+    /// passed on, because the store holds no name that is empty or
+    /// holds a slash: such a value could name no attachment, and a
+    /// refusal naming the flag is worth more than a later complaint
+    /// that no network has claimed an interface nobody could attach.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (namespace, ifname) = match value.split_once('/') {
+            Some((namespace, ifname)) => (namespace, ifname),
+            None => (UNNAMESPACED, value),
+        };
+
+        if namespace.is_empty() || ifname.is_empty() || ifname.contains('/') {
+            return Err(format!(
+                "{value:?} is not a namespace and an interface name joined by one slash: the \
+                 store refuses an empty name and a slash in either half, so no attachment \
+                 could be named by this"
+            ));
+        }
+
+        Ok(ServedInterface {
+            namespace: namespace.to_owned(),
+            ifname: ifname.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for ServedInterface {
+    /// As an operator writes it, which for `root` is the bare name:
+    /// the two spellings name one attachment, and the bare one is what
+    /// every invocation that names no namespace used before this form
+    /// existed. A line about a namespaced interface gives both halves,
+    /// because two namespaces each holding an `eth0` make the bare
+    /// name useless on its own.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.namespace == UNNAMESPACED {
+            write!(formatter, "{}", self.ifname)
+        } else {
+            write!(formatter, "{}/{}", self.namespace, self.ifname)
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -101,16 +175,17 @@ pub struct ServeArgs {
           value_parser = clap::value_parser!(u64).range(1..))]
     pub sweep_interval: u64,
 
-    /// An interface to serve DHCPv4 on, repeatable. It must already be
-    /// attached to a network -- under the namespace `root`, which is
-    /// where an interface in no namespace of its own is attached --
-    /// and a name no network has claimed is a refusal to start. With
-    /// no interface named, this daemon serves no DHCP and binds no
-    /// privileged port. Serving one needs CAP_NET_BIND_SERVICE for the
-    /// port and CAP_NET_RAW for the reply to a client that has no
-    /// address yet.
-    #[arg(long, value_name = "IFNAME")]
-    pub dhcp_interface: Vec<String>,
+    /// An interface to serve DHCPv4 on, repeatable, as
+    /// `<namespace>/<ifname>` or as a bare name for the namespace
+    /// `root`, which is where an interface in no namespace of its own
+    /// is attached. It must already be attached to a network, and a
+    /// pair no network has claimed is a refusal to start, as is a
+    /// namespace that does not exist. With no interface named, this
+    /// daemon serves no DHCP and binds no privileged port. Serving one
+    /// needs CAP_NET_BIND_SERVICE for the port and CAP_NET_RAW for the
+    /// reply to a client that has no address yet.
+    #[arg(long, value_name = "[NAMESPACE/]IFNAME")]
+    pub dhcp_interface: Vec<ServedInterface>,
 
     /// The port DHCPv4 is served on. The protocol's is 67 and a client
     /// cannot be told to use another, so this is here for a test that
@@ -120,16 +195,18 @@ pub struct ServeArgs {
           value_parser = clap::value_parser!(u16).range(1..))]
     pub dhcp_port: u16,
 
-    /// An interface to serve DNS on, repeatable. It must already be
-    /// attached to a network -- under the namespace `root`, which is
-    /// where an interface in no namespace of its own is attached --
-    /// and a name no network has claimed is a refusal to start. With
-    /// no interface named, this daemon serves no DNS and binds no
-    /// port. Serving one needs CAP_NET_BIND_SERVICE for the port and
-    /// nothing else: there is no socket below the IP layer here, so
-    /// this is less than serving DHCP needs.
-    #[arg(long, value_name = "IFNAME")]
-    pub dns_interface: Vec<String>,
+    /// An interface to serve DNS on, repeatable, as
+    /// `<namespace>/<ifname>` or as a bare name for the namespace
+    /// `root`, which is where an interface in no namespace of its own
+    /// is attached. It must already be attached to a network, and a
+    /// pair no network has claimed is a refusal to start, as is a
+    /// namespace that does not exist. With no interface named, this
+    /// daemon serves no DNS and binds no port. Serving one needs
+    /// CAP_NET_BIND_SERVICE for the port and nothing else: there is no
+    /// socket below the IP layer here, so this is less than serving
+    /// DHCP needs.
+    #[arg(long, value_name = "[NAMESPACE/]IFNAME")]
+    pub dns_interface: Vec<ServedInterface>,
 
     /// The port DNS is served on, for UDP and TCP alike. The
     /// protocol's is 53 and a client cannot be told to use another, so
@@ -865,4 +942,82 @@ pub enum KindArg {
     UpstreamResolver,
     DhcpOption,
     ForwardName,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, ServedInterface, UNNAMESPACED};
+
+    /// The pair an operator wrote, as the flag parsed it.
+    fn served(arguments: &[&str]) -> Vec<ServedInterface> {
+        let mut flagged = vec!["teneral", "serve"];
+        for argument in arguments {
+            flagged.push("--dhcp-interface");
+            flagged.push(argument);
+        }
+
+        match Cli::parse_from(flagged).command {
+            Command::Serve(args) => args.dhcp_interface,
+            Command::Client(_) => unreachable!("serve was asked for"),
+        }
+    }
+
+    #[test]
+    fn a_bare_interface_name_is_in_the_namespace_root() {
+        assert_eq!(
+            served(&["eth0"]),
+            [ServedInterface {
+                namespace: UNNAMESPACED.to_owned(),
+                ifname: "eth0".to_owned(),
+            }]
+        );
+    }
+
+    /// Two networks, one interface name: the pair is what tells them
+    /// apart, and an attachment is keyed by both halves, so a parser
+    /// that kept only the interface would send both networks' requests
+    /// to one attachment's configuration.
+    #[test]
+    fn two_namespaces_each_holding_one_name_are_two_interfaces() {
+        assert_eq!(
+            served(&["ns-gw1/eth0", "ns-gw2/eth0"]),
+            [
+                ServedInterface {
+                    namespace: "ns-gw1".to_owned(),
+                    ifname: "eth0".to_owned(),
+                },
+                ServedInterface {
+                    namespace: "ns-gw2".to_owned(),
+                    ifname: "eth0".to_owned(),
+                },
+            ]
+        );
+    }
+
+    /// The first slash and not the last. Both halves are unambiguous
+    /// because the store refuses a slash in either, so a value with a
+    /// second one names no attachment and is refused rather than read
+    /// as a name holding a slash.
+    #[test]
+    fn a_value_the_store_could_not_have_named_is_refused() {
+        for value in ["", "/eth0", "ns-gw1/", "ns-gw1/sub/eth0"] {
+            let refused = value.parse::<ServedInterface>();
+
+            assert!(refused.is_err(), "{value:?} was accepted: {refused:?}");
+        }
+    }
+
+    /// The bare spelling and the explicit one name one attachment, so
+    /// a line about an unnamespaced interface reads as it did before
+    /// this form existed and a namespaced one carries both halves.
+    #[test]
+    fn a_pair_is_written_the_way_an_operator_writes_it() {
+        let [root, named] = ["root/eth0", "ns-gw1/eth0"]
+            .map(|value| value.parse::<ServedInterface>().expect("a pair"));
+
+        assert_eq!(root.to_string(), "eth0");
+        assert_eq!(named.to_string(), "ns-gw1/eth0");
+    }
 }

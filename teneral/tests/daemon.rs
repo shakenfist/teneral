@@ -630,6 +630,46 @@ fn refuses_an_interface_named_twice_before_it_opens_anything() {
     assert!(!directory.socket().exists());
 }
 
+/// A namespace that does not exist is a refusal to start that names
+/// it, as an interface no network has claimed is a refusal that names
+/// that: a daemon which came up anyway would hold the protocol's port
+/// while answering on a link it never reached.
+///
+/// Both flags, because each enters the namespace for itself, and a
+/// refusal only one of them makes is a daemon serving half of what it
+/// was asked for. What is proved here is the refusal and not the
+/// entering: `setns` needs a privilege the build container does not
+/// have, and the lab is where that half is measured.
+#[test]
+fn refuses_a_namespace_that_does_not_exist_naming_it() {
+    for flag in ["--dhcp-interface", "--dns-interface"] {
+        let directory = Directory::new(&format!("namespace{}", &flag[2..5]));
+        let mut daemon = Daemon::spawn_with(
+            &directory,
+            "daemon",
+            &directory.store(),
+            &directory.socket(),
+            &[flag, "ns-gw1/eth0"],
+        );
+
+        let status = daemon.exit();
+
+        assert!(!status.success(), "{}", daemon.stderr());
+        let said = daemon.stderr();
+        for wanted in [
+            "eth0",
+            "ns-gw1",
+            "/var/run/netns/ns-gw1",
+            "could not be entered",
+        ] {
+            assert!(said.contains(wanted), "{wanted:?} missing from:\n{said}");
+        }
+        // It refused rather than half-started: the control socket it
+        // had already bound is gone again.
+        assert!(!directory.socket().exists());
+    }
+}
+
 /// A daemon asked to serve DNS on an interface no network has claimed
 /// does not come up, for the reason the DHCP half does not: it would
 /// hold port 53 on that link and resolve nothing on it, while every

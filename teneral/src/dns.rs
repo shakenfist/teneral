@@ -102,7 +102,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use teneral_api::DnsCounters;
-use teneral_dhcp::datapath::{self, Namespace, Namespaces};
+use teneral_dhcp::datapath::{Namespace, Namespaces};
 use teneral_dns::hickory_server::Server;
 use teneral_dns::hickory_server::net::runtime::Time;
 use teneral_dns::hickory_server::proto::op::ResponseCode;
@@ -112,7 +112,7 @@ use teneral_dns::hickory_server::zone_handler::Catalog;
 use teneral_dns::{Prefix, catalog_for};
 use teneral_store::{BindingStore, SqliteStore};
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -160,6 +160,8 @@ pub struct Service {
 struct Served {
     /// The served interface.
     ifname: String,
+    /// The namespace it is served in.
+    namespace: String,
     /// The network that claimed it.
     network: String,
     /// The server answering on the UDP socket.
@@ -177,6 +179,9 @@ struct Served {
 struct Label {
     /// The served interface.
     ifname: String,
+    /// The namespace it is served in, which is what says which `eth0`
+    /// a line naming one is about.
+    namespace: String,
     /// The network that claimed it.
     network: String,
     /// The transport of the socket the server owns.
@@ -233,10 +238,10 @@ async fn watch_server(
             };
 
             log(&format!(
-                "the {} server DNS was served on for {} in the network {} {how}; DNS can no \
-                 longer be served on it, and this daemon is stopping rather than handing out \
-                 leases that name a resolver which does not answer",
-                label.transport, label.ifname, label.network
+                "the {} server DNS was served on for {} in the namespace {} in the network {} \
+                 {how}; DNS can no longer be served on it, and this daemon is stopping rather \
+                 than handing out leases that name a resolver which does not answer",
+                label.transport, label.ifname, label.namespace, label.network
             ));
 
             // A send with no receivers is the daemon already shutting
@@ -249,9 +254,9 @@ async fn watch_server(
         _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
             if let Err(error) = server.shutdown_gracefully().await {
                 log(&format!(
-                    "the {} server DNS was served on for {} in the network {} had already \
-                     stopped: {error}",
-                    label.transport, label.ifname, label.network
+                    "the {} server DNS was served on for {} in the namespace {} in the network \
+                     {} had already stopped: {error}",
+                    label.transport, label.ifname, label.namespace, label.network
                 ));
             }
         }
@@ -275,10 +280,14 @@ pub async fn start(
     named_once("--dns-interface", &args.dns_interface)?;
 
     let mut served = Vec::with_capacity(args.dns_interface.len());
-    for ifname in &args.dns_interface {
-        let entered = namespaces
-            .enter(datapath::UNNAMESPACED)
-            .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    for ServedInterface { namespace, ifname } in &args.dns_interface {
+        // A namespace that cannot be entered is a refusal to start
+        // that names it, for the reason an interface no network has
+        // claimed is one: the alternative is a daemon holding port 53
+        // on that link and resolving nothing on it.
+        let entered = namespaces.enter(namespace).map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
         served.push(serve_on(store, &entered, ifname, args.dns_port, counters).await?);
     }
 
@@ -290,6 +299,7 @@ pub async fn start(
 
     for Served {
         ifname,
+        namespace,
         network,
         udp,
         tcp,
@@ -300,6 +310,7 @@ pub async fn start(
                 server,
                 Label {
                     ifname: ifname.clone(),
+                    namespace: namespace.clone(),
                     network: network.clone(),
                     transport,
                 },
@@ -334,7 +345,11 @@ async fn serve_on(
     let owner = store
         .interface_owner(namespace, ifname)
         .await
-        .map_err(|error| format!("asking which network has claimed {ifname}: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "asking which network has claimed {ifname} in the namespace {namespace}: {error}"
+            )
+        })?;
 
     let network = match claimed_by(owner.as_ref().map(|attachment| attachment.network.as_str())) {
         Claim::By(network) => network,
@@ -355,7 +370,12 @@ async fn serve_on(
         .network(network)
         .await
         .map_err(|error| format!("reading the network {network}: {error}"))?
-        .ok_or_else(|| format!("the network {network} claims {ifname} and no longer exists"))?;
+        .ok_or_else(|| {
+            format!(
+                "the network {network} claims {ifname} in the namespace {namespace} and no \
+                 longer exists"
+            )
+        })?;
     let zones = view
         .zones(network)
         .await
@@ -382,29 +402,36 @@ async fn serve_on(
     // Asked of the namespace, because the kernel answers this one
     // about whichever namespace the asking thread is in and this one
     // is the daemon's.
-    let facts = entered
-        .facts(ifname)
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let prefix = Prefix::new(facts.address(), facts.prefix_length())
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let facts = entered.facts(ifname).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let prefix = Prefix::new(facts.address(), facts.prefix_length()).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     let bindings = Arc::clone(store) as Arc<dyn BindingStore>;
     let catalog = catalog_for(&bindings, network, facts.address(), prefix)
         .await
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+        .map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
 
     let suffixes = zones
         .iter()
         .map(|zone| zone.suffix.clone())
         .collect::<Vec<String>>();
-    let handler = Counting::new(catalog, Arc::clone(counters), network, &suffixes)
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let handler =
+        Counting::new(catalog, Arc::clone(counters), network, &suffixes).map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
 
     let address = SocketAddrV4::new(facts.address(), port);
-    let udp = bind_udp(entered, ifname, address)
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let tcp = bind_tcp(entered, ifname, address)
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let udp = bind_udp(entered, ifname, address).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let tcp = bind_tcp(entered, ifname, address).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     let handler = Handler(Arc::new(handler));
     let mut udp_server = Server::new(handler.clone());
@@ -435,6 +462,7 @@ async fn serve_on(
 
     Ok(Served {
         ifname: ifname.to_owned(),
+        namespace: namespace.to_owned(),
         network: network.to_owned(),
         udp: udp_server,
         tcp: tcp_server,
@@ -821,6 +849,7 @@ mod tests {
 
         let label = Label {
             ifname: "eth7".to_owned(),
+            namespace: "ns-gw1".to_owned(),
             network: "alpha".to_owned(),
             transport: "UDP",
         };

@@ -55,7 +55,7 @@ use teneral_store::{BindingStore, SqliteStore};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -133,10 +133,15 @@ pub async fn start(
     let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(args.dhcp_interface.len());
 
-    for ifname in &args.dhcp_interface {
-        let entered = namespaces
-            .enter(datapath::UNNAMESPACED)
-            .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
+    for ServedInterface { namespace, ifname } in &args.dhcp_interface {
+        // A namespace that cannot be entered -- one that does not
+        // exist being the ordinary cause -- is a refusal to start that
+        // names it, for the reason an interface no network has claimed
+        // is one: the alternative is a daemon holding the protocol's
+        // port while answering nothing on that link.
+        let entered = namespaces.enter(namespace).map_err(|error| {
+            format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+        })?;
         let (receiver, sender) = open(store, &entered, ifname, args.dhcp_port).await?;
         let decider = Decider::new(Arc::clone(store) as Arc<dyn BindingStore>, sender);
 
@@ -171,7 +176,11 @@ async fn open(
     let attachment = store
         .interface_owner(namespace, ifname)
         .await
-        .map_err(|error| format!("asking which network has claimed {ifname}: {error}"))?
+        .map_err(|error| {
+            format!(
+                "asking which network has claimed {ifname} in the namespace {namespace}: {error}"
+            )
+        })?
         .ok_or_else(|| {
             format!(
                 "no network has claimed the interface {ifname} in the namespace {namespace}; \
@@ -189,7 +198,7 @@ async fn open(
         .map_err(|error| format!("reading the network {}: {error}", attachment.network))?
         .ok_or_else(|| {
             format!(
-                "the network {} claims {ifname} and no longer exists",
+                "the network {} claims {ifname} in the namespace {namespace} and no longer exists",
                 attachment.network
             )
         })?;
@@ -212,11 +221,12 @@ async fn open(
     // been bound on it. Asked of the namespace, because the kernel
     // answers this one about whichever namespace the asking thread is
     // in and this one is the daemon's.
-    let facts = entered
-        .facts(ifname)
-        .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
-    let (receiver, sender) = datapath::open(entered, ifname, port)
-        .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
+    let facts = entered.facts(ifname).map_err(|error| {
+        format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let (receiver, sender) = datapath::open(entered, ifname, port).map_err(|error| {
+        format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     log(&format!(
         "serving DHCPv4 on {ifname} in the namespace {namespace}: network {}, address {}/{}, \
@@ -263,8 +273,10 @@ async fn answer_on(
             Err(failure) if after(&failure, consecutive) == Cost::TheDatagram => {
                 consecutive += 1;
                 log(&format!(
-                    "a datagram on {} was dropped rather than answered: {failure}",
-                    receiver.ifname()
+                    "a datagram on {} in the namespace {} was dropped rather than answered: \
+                     {failure}",
+                    receiver.ifname(),
+                    receiver.namespace()
                 ));
             }
             // The socket cannot be read, or has failed this way so
@@ -275,10 +287,11 @@ async fn answer_on(
             // as a server that listens and says nothing.
             Err(failure) => {
                 log(&format!(
-                    "reading a datagram on {}: {failure}; DHCPv4 can no longer be served \
-                     on it, and this daemon is stopping rather than holding the port \
-                     without answering",
-                    receiver.ifname()
+                    "reading a datagram on {} in the namespace {}: {failure}; DHCPv4 can no \
+                     longer be served on it, and this daemon is stopping rather than holding \
+                     the port without answering",
+                    receiver.ifname(),
+                    receiver.namespace()
                 ));
 
                 // A send with no receivers is the daemon already
@@ -495,6 +508,12 @@ fn answerable<'a>(arrived_on: Option<&'a str>, served: &str) -> Answerable<'a> {
 
 /// Answer one datagram, or say why it was not answered.
 async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, datagram: &[u8]) {
+    // Every line below names it, because an interface name is one only
+    // within its namespace: two namespaces each holding an `eth0` make
+    // an unqualified name in a log something an operator cannot act
+    // on.
+    let namespace = receiver.namespace();
+
     // The name the kernel has for the interface the datagram arrived
     // on, rather than the name this socket was opened with. The two
     // agree, the socket serving one interface, and asking is what
@@ -503,7 +522,8 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
     let named = receiver.name_of(ifindex);
     if let Err(error) = &named {
         log(&format!(
-            "a datagram arrived on interface {ifindex}, which has no name: {error}"
+            "a datagram arrived on interface {ifindex} in the namespace {namespace}, which has \
+             no name: {error}"
         ));
     }
     let named = named.ok();
@@ -515,8 +535,9 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Answerable::ArrivedNowhereNamed => return,
         Answerable::ArrivedElsewhere(name) => {
             log(&format!(
-                "a datagram that arrived on {name} reached the socket serving {}, and was \
-                 dropped rather than answered from the wrong network",
+                "a datagram that arrived on {name} reached the socket serving {} in the \
+                 namespace {namespace}, and was dropped rather than answered from the wrong \
+                 network",
                 receiver.ifname()
             ));
 
@@ -528,7 +549,7 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Ok(facts) => facts,
         Err(error) => {
             log(&format!(
-                "a request on {arrived_on} was not answered: {error}"
+                "a request on {arrived_on} in the namespace {namespace} was not answered: {error}"
             ));
 
             return;
@@ -539,15 +560,19 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Ok(request) => request,
         Err(refusal) => {
             log(&format!(
-                "a datagram on {arrived_on} was refused: {refusal}"
+                "a datagram on {arrived_on} in the namespace {namespace} was refused: {refusal}"
             ));
 
             return;
         }
     };
 
+    // The namespace the socket is in, which is what the attachment
+    // this request is answered from is keyed by along with the
+    // interface: a request answered under the wrong namespace would be
+    // answered from another network's configuration.
     let arrival = Arrival {
-        namespace: datapath::UNNAMESPACED,
+        namespace,
         ifname: arrived_on,
         server: facts,
     };
@@ -559,7 +584,7 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
             }
         }
         Err(error) => log(&format!(
-            "a request on {arrived_on} was not answered: {error}"
+            "a request on {arrived_on} in the namespace {namespace} was not answered: {error}"
         )),
     }
 }

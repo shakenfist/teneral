@@ -630,16 +630,16 @@ identifier consistently.
 ## The namespace `root`
 
 An attachment is identified by a namespace and an interface name, and
-the namespace is a required string. An interface in no namespace --
-which is every interface this front-end serves today -- is attached
-under `root`:
+the namespace is a required string. An interface in no namespace of
+its own is attached under `root`:
 
 ```
 teneral attach-interface lab root br0
 ```
 
 The startup line names the namespace, and `--dhcp-interface` looks the
-interface up under it.
+interface up under the namespace it names: `ns-gw1/br0` names one, and
+a bare `br0` names `root`.
 
 It is not `/`, which was the first choice and cannot work. An
 attachment's identity reaches an event as its two halves joined by
