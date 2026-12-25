@@ -711,6 +711,16 @@ why they will carry none -- and the port. That line is the whole of where
 an answer's contents come from, made visible, and it is the first
 thing to read when a client got an answer nobody expected.
 
+A socket that can no longer be read costs the network it was serving
+and not the daemon. That network's sockets are closed, with a line
+naming the interface, the namespace and the network, because a daemon
+that holds the protocol's port while answering nothing on it is worse
+than one that stopped -- and because the port is held one interface at
+a time, every other network goes on being served. When no served
+network is left the daemon stops and exits non-zero, which is the
+point at which the same sentence is true of the whole process and is
+what a unit with `Restart=on-failure` reads.
+
 `--dhcp-port` defaults to 67 and is a flag so that a test can use a
 port the kernel chose. A client cannot be told to use another port, so
 a deployment has no reason to move it, and it is not a second place to

@@ -56,6 +56,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::cli::{ServeArgs, ServedInterface};
+use crate::networks::{Networks, Serving};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -74,28 +75,11 @@ const FAILURES_BEFORE_THE_SOCKET_IS_BLAMED: u32 = 64;
 pub struct Service {
     /// Told once, read by every task.
     stop: watch::Sender<bool>,
-    /// Set by a task whose socket can no longer be read.
-    ///
-    /// Shared rather than cloned per task because a `watch` sender is
-    /// not clonable, and every task needs to be able to say this.
-    failed: Arc<watch::Sender<bool>>,
     /// One task per served interface.
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Service {
-    /// Watch for a socket this service can no longer serve on.
-    ///
-    /// The daemon selects on this beside its signals, because a
-    /// process holding the protocol's port and answering nothing on it
-    /// is the state this module's startup refusals exist to prevent --
-    /// and reaching that state while running is no better than
-    /// starting in it. Stopping hands the operator's supervisor
-    /// something it can act on.
-    pub fn failed(&self) -> watch::Receiver<bool> {
-        self.failed.subscribe()
-    }
-
     /// Stop serving, and wait for every socket to be closed.
     ///
     /// Returns only when each task has returned, which is when its
@@ -122,6 +106,7 @@ pub async fn start(
     store: &Arc<SqliteStore>,
     args: &ServeArgs,
     namespaces: &mut Namespaces,
+    networks: &Arc<Networks>,
 ) -> Result<Option<Service>, Failure> {
     if args.dhcp_interface.is_empty() {
         return Ok(None);
@@ -130,7 +115,6 @@ pub async fn start(
     named_once("--dhcp-interface", &args.dhcp_interface)?;
 
     let (stop, _) = watch::channel(false);
-    let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(args.dhcp_interface.len());
 
     for ServedInterface { namespace, ifname } in &args.dhcp_interface {
@@ -142,22 +126,18 @@ pub async fn start(
         let entered = namespaces.enter(namespace).map_err(|error| {
             format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
         })?;
-        let (receiver, sender) = open(store, &entered, ifname, args.dhcp_port).await?;
+        let (receiver, sender, network) = open(store, &entered, ifname, args.dhcp_port).await?;
         let decider = Decider::new(Arc::clone(store) as Arc<dyn BindingStore>, sender);
 
         tasks.push(tokio::spawn(answer_on(
             receiver,
             decider,
+            networks.serving(&network),
             stop.subscribe(),
-            Arc::clone(&failed),
         )));
     }
 
-    Ok(Some(Service {
-        stop,
-        failed,
-        tasks,
-    }))
+    Ok(Some(Service { stop, tasks }))
 }
 
 /// Check one interface, open its sockets, and say what it will answer
@@ -166,12 +146,14 @@ pub async fn start(
 /// Everything in the line this logs is read here rather than
 /// remembered: the network from the attachment, the lease time from
 /// that network, and the address and prefix from the interface itself.
+/// The network comes back with the sockets, because it is what a
+/// failure on one of them is a failure of.
 async fn open(
     store: &Arc<SqliteStore>,
     entered: &Arc<Namespace>,
     ifname: &str,
     port: u16,
-) -> Result<(Receiver, Sender), Failure> {
+) -> Result<(Receiver, Sender, String), Failure> {
     let namespace = entered.name();
     let attachment = store
         .interface_owner(namespace, ifname)
@@ -237,10 +219,10 @@ async fn open(
         network.lease_seconds,
     ));
 
-    Ok((receiver, sender))
+    Ok((receiver, sender, attachment.network))
 }
 
-/// Read one interface's socket until the daemon stops.
+/// Read one interface's socket until its network stops being served.
 ///
 /// One datagram at a time: the request being decided holds a view of
 /// the store, and reading the next datagram before this one is
@@ -249,16 +231,24 @@ async fn open(
 async fn answer_on(
     receiver: Receiver,
     decider: Decider<Sender>,
+    serving: Serving,
     mut stop: watch::Receiver<bool>,
-    failed: Arc<watch::Sender<bool>>,
 ) {
     let mut buffer = Vec::with_capacity(RECEIVE_BUFFER_BYTES);
     let mut consecutive = 0_u32;
+    // A receiver of this task's own, so that waiting on it leaves the
+    // handle free to report with.
+    let mut network_stopped = serving.stopping();
 
     loop {
         let arrived = tokio::select! {
             arrived = receiver.receive(&mut buffer) => arrived,
             _ = stop.changed() => return,
+            // Another of this network's sockets failed, and this one
+            // closes with it: what the rule below protects is a
+            // network, and half a network served is a client handed an
+            // address by a daemon that no longer resolves for it.
+            _ = network_stopped.wait_for(|stopped| *stopped) => return,
         };
 
         match arrived {
@@ -283,21 +273,22 @@ async fn answer_on(
             // many times in a row that the classification above is
             // not describing what is happening. Either way this
             // process is holding the protocol's port on a link it can
-            // no longer answer on, so it stops rather than staying up
-            // as a server that listens and says nothing.
+            // no longer answer on, so it gives up that network rather
+            // than staying up as a server that listens and says
+            // nothing on it. The port is held one interface at a time,
+            // which is why the other networks go on being served.
             Err(failure) => {
                 log(&format!(
-                    "reading a datagram on {} in the namespace {}: {failure}; DHCPv4 can no \
-                     longer be served on it, and this daemon is stopping rather than holding \
-                     the port without answering",
+                    "reading a datagram on {} in the namespace {} in the network {}: {failure}; \
+                     DHCPv4 can no longer be served on it, so this network's sockets are closed \
+                     rather than holding the port without answering, and the daemon goes on \
+                     serving its other networks",
                     receiver.ifname(),
-                    receiver.namespace()
+                    receiver.namespace(),
+                    serving.name()
                 ));
 
-                // A send with no receivers is the daemon already
-                // shutting down for its own reasons, which is the
-                // outcome this was asking for.
-                let _ = failed.send(true);
+                serving.lost();
 
                 return;
             }
@@ -369,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_that_cannot_be_read_costs_the_daemon() {
+    fn a_socket_that_cannot_be_read_costs_its_network() {
         // EBADF, written as its number because this crate has no
         // libc dependency and one for a test would be a dependency
         // the whole binary carries.
@@ -448,7 +439,7 @@ mod tests {
 enum Cost {
     /// The datagram in hand. Serving continues.
     TheDatagram,
-    /// The socket, and so this daemon.
+    /// The socket, and so the network it was serving.
     TheSocket,
 }
 

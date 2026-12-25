@@ -971,10 +971,16 @@ reports a dead socket only to whoever awaits the server, and a server's
 wait ends only when every socket it owns has ended, so one server
 holding both would leave a dead UDP socket unnoticed while the listener
 lived. A server that ends when nobody asked it to stop is a failure and
-stops the daemon, with a message naming the transport, the interface
-and the network, as a dead DHCPv4 socket does: a daemon that keeps
-handing out leases naming itself as the resolver while no resolver is
-running is worse than one that stopped. An ordinary `SIGTERM` is
+stops that network, with a message naming the transport, the
+interface, the namespace and the network, as a dead DHCPv4 socket
+does: a daemon that keeps handing out leases naming itself as the
+resolver while no resolver is running is worse than one that stopped.
+What stops is the network and not the process, because one process
+serves many of them: that network's sockets are closed -- both
+transports, and its DHCPv4 socket with them -- and every other network
+goes on being answered. When the last served network has gone the
+daemon stops, and exits non-zero, that being the point at which the
+same sentence is true of the whole process. An ordinary `SIGTERM` is
 unchanged and silent about sockets.
 
 **The failure is noticed at the next read of the socket, not when it

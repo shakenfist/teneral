@@ -113,6 +113,7 @@ use teneral_dns::{Prefix, catalog_for};
 use teneral_store::{BindingStore, SqliteStore};
 
 use crate::cli::{ServeArgs, ServedInterface};
+use crate::networks::{Networks, Serving};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -147,11 +148,6 @@ const REVERSE_NAME_SPACE: &str = "in-addr.arpa.";
 pub struct Service {
     /// Told once, read by every task.
     stop: watch::Sender<bool>,
-    /// Set by a task whose server ended without being asked to.
-    ///
-    /// Shared rather than cloned per task because a `watch` sender is
-    /// not clonable, and every task needs to be able to say this.
-    failed: Arc<watch::Sender<bool>>,
     /// One task per server: two for every served interface.
     tasks: Vec<JoinHandle<()>>,
 }
@@ -189,16 +185,6 @@ struct Label {
 }
 
 impl Service {
-    /// Watch for a server that has stopped without being asked to.
-    ///
-    /// The daemon selects on this beside its signals, for the reason
-    /// the DHCPv4 front-end's is: a daemon whose resolver has died
-    /// but which goes on handing out leases that name it is the state
-    /// this front-end exists to prevent.
-    pub fn failed(&self) -> watch::Receiver<bool> {
-        self.failed.subscribe()
-    }
-
     /// Stop serving, and wait for every socket to be closed.
     ///
     /// Returns only when each server's task has ended, which is when
@@ -227,9 +213,13 @@ impl Service {
 async fn watch_server(
     mut server: Server<Handler>,
     label: Label,
+    serving: Serving,
     mut stop: watch::Receiver<bool>,
-    failed: Arc<watch::Sender<bool>>,
 ) {
+    // A receiver of this task's own, so that waiting on it leaves the
+    // handle free to report with.
+    let mut network_stopped = serving.stopping();
+
     tokio::select! {
         ended = server.block_until_done() => {
             let how = match ended {
@@ -239,19 +229,18 @@ async fn watch_server(
 
             log(&format!(
                 "the {} server DNS was served on for {} in the namespace {} in the network {} \
-                 {how}; DNS can no longer be served on it, and this daemon is stopping rather \
-                 than handing out leases that name a resolver which does not answer",
+                 {how}; DNS can no longer be served on it, so this network's sockets are closed \
+                 rather than handing out leases that name a resolver which does not answer, and \
+                 the daemon goes on serving its other networks",
                 label.transport, label.ifname, label.namespace, label.network
             ));
 
-            // A send with no receivers is the daemon already shutting
-            // down for its own reasons, which is the outcome this was
-            // asking for.
-            let _ = failed.send(true);
+            serving.lost();
         }
-        // Either the daemon asked, or the service was dropped without
-        // being stopped, which is the same request made less politely.
-        _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
+        // The daemon asked, or this network was lost through another
+        // of its sockets, or the service was dropped without being
+        // stopped, which is the same request made less politely.
+        _ = asked_to_stop(&mut stop, &mut network_stopped) => {
             if let Err(error) = server.shutdown_gracefully().await {
                 log(&format!(
                     "the {} server DNS was served on for {} in the namespace {} in the network \
@@ -260,6 +249,15 @@ async fn watch_server(
                 ));
             }
         }
+    }
+}
+
+/// Wait until this server is to be stopped, by either of the two that
+/// may ask: the daemon, or the loss of the network it answers for.
+async fn asked_to_stop(asked: &mut watch::Receiver<bool>, network: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        _ = asked.wait_for(|stopped| *stopped) => {}
+        _ = network.wait_for(|stopped| *stopped) => {}
     }
 }
 
@@ -272,6 +270,7 @@ pub async fn start(
     args: &ServeArgs,
     counters: &Arc<DnsCounters>,
     namespaces: &mut Namespaces,
+    networks: &Arc<Networks>,
 ) -> Result<Option<Service>, Failure> {
     if args.dns_interface.is_empty() {
         return Ok(None);
@@ -294,7 +293,6 @@ pub async fn start(
     // Watched only once every interface has been bound, so that a
     // refusal to start leaves nothing running to be stopped.
     let (stop, _) = watch::channel(false);
-    let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(served.len() * 2);
 
     for Served {
@@ -305,6 +303,12 @@ pub async fn start(
         tcp,
     } in served
     {
+        // One registration for the interface and a view of it for
+        // each of its servers: two transports are two sockets of one
+        // network, and a network is not lost twice for being served
+        // on both.
+        let serving = networks.serving(&network);
+
         for (server, transport) in [(udp, "UDP"), (tcp, "TCP")] {
             tasks.push(tokio::spawn(watch_server(
                 server,
@@ -314,17 +318,13 @@ pub async fn start(
                     network: network.clone(),
                     transport,
                 },
+                serving.clone(),
                 stop.subscribe(),
-                Arc::clone(&failed),
             )));
         }
     }
 
-    Ok(Some(Service {
-        stop,
-        failed,
-        tasks,
-    }))
+    Ok(Some(Service { stop, tasks }))
 }
 
 /// Check one interface, build its network's catalog, bind its sockets,
@@ -800,6 +800,7 @@ mod tests {
         Claim, Counted, Counting, Handler, Label, ResponseCode, claimed_by, counted,
         forwarded_names, watch_server,
     };
+    use crate::networks::Networks;
 
     /// Longer than anything here takes, and the bound that turns a
     /// wait that never ends into a failure instead of a hung run.
@@ -832,12 +833,13 @@ mod tests {
         assert_eq!(forwarded_names(&rows), vec!["one.lan", "two.lan"]);
     }
 
-    /// A server on a loopback socket, which needs no privilege.
-    async fn a_running_server() -> (Server<Handler>, Label) {
+    /// A server on a loopback socket, which needs no privilege, for
+    /// the network `network`.
+    async fn a_running_server(network: &str) -> (Server<Handler>, Label) {
         let handler = Counting::new(
             Catalog::new(),
             Arc::new(DnsCounters::default()),
-            "alpha",
+            network,
             &[],
         )
         .expect("a catalog with no zones");
@@ -850,7 +852,7 @@ mod tests {
         let label = Label {
             ifname: "eth7".to_owned(),
             namespace: "ns-gw1".to_owned(),
-            network: "alpha".to_owned(),
+            network: network.to_owned(),
             transport: "UDP",
         };
 
@@ -859,22 +861,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_ends_unasked_is_reported_as_a_failure() {
-        let (server, label) = a_running_server().await;
+        let (server, label) = a_running_server("alpha").await;
         let (_stop, stopping) = watch::channel(false);
-        let failed = Arc::new(watch::channel(false).0);
-        let mut told = failed.subscribe();
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
 
         // Ending the server from outside is what a dead socket looks
         // like to the task awaiting it: the server's own tasks return
         // and nobody asked this one to stop.
         server.shutdown_token().cancel();
 
-        let watching = tokio::spawn(watch_server(server, label, stopping, failed));
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
 
-        tokio::time::timeout(A_MOMENT, told.wait_for(|failed| *failed))
+        tokio::time::timeout(A_MOMENT, serving.stopping().wait_for(|stopped| *stopped))
             .await
             .expect("a dead server is noticed")
-            .expect("the sender is alive");
+            .expect("the registry is alive");
         tokio::time::timeout(A_MOMENT, watching)
             .await
             .expect("the watcher returns")
@@ -883,12 +885,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_asked_to_stop_is_not_a_failure() {
-        let (server, label) = a_running_server().await;
+        let (server, label) = a_running_server("alpha").await;
         let (stop, stopping) = watch::channel(false);
-        let failed = Arc::new(watch::channel(false).0);
-        let told = failed.subscribe();
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
 
-        let watching = tokio::spawn(watch_server(server, label, stopping, Arc::clone(&failed)));
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
         stop.send(true).expect("the watcher is listening");
 
         tokio::time::timeout(A_MOMENT, watching)
@@ -897,8 +899,85 @@ mod tests {
             .expect("the watcher did not panic");
 
         assert!(
-            !*told.borrow(),
+            !*serving.stopping().borrow(),
             "a requested stop was reported as a failure"
+        );
+        assert!(
+            !networks.is_exhausted(),
+            "a requested stop gave up on the network"
+        );
+    }
+
+    /// Two networks, one server each: the one whose socket dies takes
+    /// its own network down and nothing else. This is the whole of the
+    /// change in scope -- one process now serves many networks, and
+    /// one network's failure ending the others is a worse outcome than
+    /// the one the rule was written to prevent.
+    #[tokio::test]
+    async fn one_network_losing_its_server_leaves_the_other_served() {
+        let (alphas, alpha_label) = a_running_server("alpha").await;
+        let (betas, beta_label) = a_running_server("beta").await;
+        let (_stop, stopping) = watch::channel(false);
+        let networks = Networks::new();
+        let alpha = networks.serving("alpha");
+        let beta = networks.serving("beta");
+
+        alphas.shutdown_token().cancel();
+        let watching_alpha = tokio::spawn(watch_server(
+            alphas,
+            alpha_label,
+            alpha.clone(),
+            stopping.clone(),
+        ));
+        let watching_beta = tokio::spawn(watch_server(betas, beta_label, beta.clone(), stopping));
+
+        tokio::time::timeout(A_MOMENT, alpha.stopping().wait_for(|stopped| *stopped))
+            .await
+            .expect("alpha's dead server is noticed")
+            .expect("the registry is alive");
+        tokio::time::timeout(A_MOMENT, watching_alpha)
+            .await
+            .expect("alpha's watcher returns")
+            .expect("alpha's watcher did not panic");
+
+        assert!(!*beta.stopping().borrow(), "beta's server was stopped too");
+        assert!(
+            !networks.is_exhausted(),
+            "the daemon gave up with beta still served"
+        );
+        assert!(!watching_beta.is_finished(), "beta's watcher returned");
+
+        // And beta goes when beta's own server does, which is when the
+        // process holds no port it answers nothing on.
+        beta.lost();
+        tokio::time::timeout(A_MOMENT, watching_beta)
+            .await
+            .expect("beta's watcher returns")
+            .expect("beta's watcher did not panic");
+        assert!(networks.is_exhausted(), "nothing was left to serve");
+    }
+
+    /// A network lost through one of its other sockets stops this one
+    /// too, and quietly: the loss has been logged once already, and
+    /// reporting it again would count the network out twice.
+    #[tokio::test]
+    async fn a_server_whose_network_was_lost_elsewhere_stops_with_it() {
+        let (server, label) = a_running_server("alpha").await;
+        let (_stop, stopping) = watch::channel(false);
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
+        let _elsewhere = networks.serving("beta");
+
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
+        serving.lost();
+
+        tokio::time::timeout(A_MOMENT, watching)
+            .await
+            .expect("the watcher returns when its network is lost")
+            .expect("the watcher did not panic");
+        assert!(
+            !networks.is_exhausted(),
+            "beta was counted out by alpha's loss"
         );
     }
 

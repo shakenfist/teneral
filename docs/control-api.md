@@ -1107,7 +1107,10 @@ machine's monotonic clock can name is refused by name before the daemon creates
 anything. The daemon stops cleanly on `SIGINT` and
 `SIGTERM`: it stops accepting, tells every open stream it is stopping, waits up
 to five seconds for connections to finish with the store, and then closes the
-store. It logs one line per message to standard error and uses no logging
+store. It exits zero when it was asked to stop that way, and non-zero when it
+stopped because it had no served network left -- a daemon that gave up on its
+sockets is not a daemon that finished, and the status is what a unit with
+`Restart=on-failure` acts on. It logs one line per message to standard error and uses no logging
 framework; capturing and filtering that is left to whatever runs the daemon.
 A timer sweeps lapsed leases every `--sweep-interval` seconds, writing one
 expiry event per lease it removes and one log line per network it removed

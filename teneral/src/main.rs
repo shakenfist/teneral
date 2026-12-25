@@ -11,6 +11,7 @@ mod client;
 mod dhcp;
 mod dns;
 mod events;
+mod networks;
 mod serve;
 mod sweep;
 

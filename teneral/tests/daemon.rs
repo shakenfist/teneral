@@ -894,3 +894,84 @@ fn query_over_tcp(port: u16, name: &str) -> Vec<u8> {
 
     reply
 }
+
+/// The port the test below serves DNS on.
+///
+/// Not [`DNS_PORT`], because these tests are threads of one process
+/// and two daemons serving at once must not want one port between
+/// them.
+const STOPPING_DNS_PORT: u16 = 15354;
+
+/// A daemon serving a network, asked to stop, exits zero and says
+/// nothing about having lost anything.
+///
+/// The exit status is what a service manager restarts on, and it has
+/// two halves. A daemon that gave up on the last network it served
+/// exits non-zero, so that `Restart=on-failure` restarts it; a daemon
+/// asked to stop exits zero, however many networks it was serving at
+/// the time. This is the half a test here can reach: the other needs
+/// a served socket destroyed under the process, which needs a
+/// privilege this suite does not have, and the lab is where it is
+/// measured.
+#[test]
+fn a_daemon_serving_a_network_stops_on_a_signal_without_blaming_its_sockets() {
+    let directory = Directory::new("dnsstop");
+    let socket = directory.socket();
+    let socket_text = socket.to_str().expect("a utf-8 path");
+
+    // Configured against a daemon serving no DNS yet, for the reason
+    // the test above configures one: the catalog is built when the
+    // front-end starts.
+    let mut configuring = Daemon::start(&directory);
+    for arguments in [
+        vec!["create-network", "--socket", socket_text, "alpha"],
+        vec![
+            "create-zone",
+            "--socket",
+            socket_text,
+            "alpha",
+            "lan",
+            "600",
+        ],
+        vec![
+            "attach-interface",
+            "--socket",
+            socket_text,
+            "alpha",
+            "root",
+            "lo",
+        ],
+    ] {
+        let (status, _, err) = run(&arguments);
+        assert!(status.success(), "{arguments:?}: {err}");
+    }
+    assert!(
+        configuring.terminate().success(),
+        "{}",
+        configuring.stderr()
+    );
+
+    let port = STOPPING_DNS_PORT.to_string();
+    let mut daemon = Daemon::spawn_with(
+        &directory,
+        "dnsstop",
+        &directory.store(),
+        &socket,
+        &["--dns-interface", "lo", "--dns-port", &port],
+    );
+    daemon.wait_until_said("serving DNS on lo");
+    wait_until_answering(&socket);
+
+    let status = daemon.terminate();
+    let said = daemon.stderr();
+
+    assert!(status.success(), "{said}");
+    assert!(said.contains("stopping on SIGTERM"), "{said}");
+    assert!(said.contains("stopped"), "{said}");
+    // The per-network machinery is silent on an ordinary stop: a
+    // network nobody lost is not a network to log about, and a line
+    // here would have an operator looking for a failure there was not.
+    for unwanted in ["no network is served any longer", "can no longer be served"] {
+        assert!(!said.contains(unwanted), "{unwanted:?} in:\n{said}");
+    }
+}
