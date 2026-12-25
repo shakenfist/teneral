@@ -378,14 +378,14 @@ by the time it was executed.
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
 | 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
 | 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | Complete | teneral `2ad0f29 (#7)`, `homelab-deployments-lfs 3b94326 (!13)` |
-| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | In progress | |
+| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | Complete | teneral `a782554 (#22)` |
 | 7b. Home IPAM v1 (`skep`) | PLAN-teneral-implementation-phase-07b-skep.md | Proposed | |
 | 8. Namespace datapath | PLAN-teneral-implementation-phase-08-netns-datapath.md | Proposed | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
 | 10. Generic content front-ends | PLAN-teneral-implementation-phase-10-content.md | Proposed | |
 | 11. Push audit | - | Proposed | |
 
-Phases 1 to 6 are complete. The first two said that they were the
+Phases 1 to 7a are complete. The first two said that they were the
 only ones that would be scheduled, because the operator had other
 projects in flight and had said this one should not proceed past
 the prototype until those were further along; he resumed it on
@@ -404,9 +404,15 @@ both are in its `Merged` cell for the reason phase 1's are, which
 is that a phase whose measurements live in another repository is
 not recorded by the commit in this one alone.
 Phase 7 was split into 7a and 7b on 2026-11-30, for the reason
-7a's own file gives in full. Phases 7b to 11 remain `Proposed`
-rather than `Not started`, which is the honest status and should
-not be promoted to make the table look busier.
+7a's own file gives in full. Phase 7a was planned on 2026-11-30 and
+merged on 2026-12-01 as `a782554`, the merge commit of pull request
+22, after three rounds of review recorded in its own file. A fourth
+automated review arrived on that pull request after the third
+round's reply and before the merge, and nothing answered it; its
+findings are recorded and dispositioned in phase 8, which is where
+they were found. Phases 7b and 9 to 11 remain `Proposed` rather
+than `Not started`, which is the honest status and should not be
+promoted to make the table look busier.
 
 Phases 2, 3 and 4 all landed on `develop` without a pull request,
 because the repository did not yet exist on GitHub when they ran -- it
