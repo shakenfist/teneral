@@ -609,3 +609,82 @@ redo:
 ## Execution notes
 
 Written as the phase executes, one subsection per step.
+
+### The order the steps ran in
+
+The operator was back briefed on 2026-12-26 (AEDT) and settled three
+things. The lab is approved, including deploying the Shaken Fist
+instance on `sfcbr` and pushing the lab repository's branch. This
+session may push this branch and open its pull request. And the code
+steps run **before** the measuring ones, which reverses the order the
+step plan gives.
+
+That reordering is a departure from the plan and the reason it is
+safe is narrow, so it is written down rather than assumed. 8a was
+placed first because phase 6 and phase 7a both had decisions
+overturned by their own labs, and the plan says so. What 8a actually
+decides is the existence of step 8e: decision 9 holds the DNS
+upstream finding unverified and refuses to touch the forwarder until
+a measurement says to. Decision 4, which is the one the code steps
+rest on, does not depend on 8a at all -- the `facts()` defect was
+verified in the management session by reading
+`teneral-dhcp/src/datapath/interface.rs:173` and `:252`, where the
+free `addresses` function calls `getifaddrs` and the module's own
+doc comment says that answers in the calling thread's namespace, and
+`teneral/src/dhcp.rs:517`, where it is called for every datagram on a
+runtime worker. A measurement would demonstrate that defect, not
+discover it.
+
+So the steps run 8b, 8c, 8d, 8f, then the lab steps 8a and 8g, then
+8h and 8i, with 8e written only if 8a's measurement calls for it. The
+risk accepted is that 8a could contradict decision 4 after 8c has
+implemented it; the mitigation is that decision 4 rests on source
+that was read rather than on a prediction.
+
+The lab repository's branch `linux-bridge-lab-home-lan`, carrying
+experiments 9 and 10, was pushed to `origin` on 2026-12-26 before any
+step ran, so that the evidence this plan cites exists somewhere other
+than one workstation. It is a branch and not a merge: that repository
+takes work through merge requests, and opening one is the operator's.
+
+### 8b: the thread that owns a namespace
+
+Ran as a sub-agent at xhigh effort on opus, per the step table.
+
+The test count went from **594 to 614**, all twenty in the new
+module. That also settles the ambiguity the definition of done's
+first item records: phase 7a's execution notes stop at 573 while its
+review replies give 594, and 594 is what this tree actually ran
+before this step.
+
+`setns` is reachable only from the thread body, which is reachable
+only through `thread::Builder::spawn`. The management session read
+every call site rather than asserting it: the `libc::setns` call is
+in a private free function whose only caller is the private thread
+body, and the public surface hands back descriptors rather than
+running a caller's code inside the namespace. That is the structural
+half of the prohibition, and it is better than the rule it replaces.
+
+Three decisions the step table did not dictate were reviewed and
+kept. A registry keyed by namespace name, so that two interfaces in
+one namespace and both front-ends share a single thread; it holds
+nothing network-shaped, which is the invariant that matters, since a
+namespace holds several networks that may be numbered identically.
+Socket creation moved behind the namespace module, taking the
+`socket2` dependency with it from `teneral` to `teneral-dhcp` -- the
+daemon's DNS module already imported this crate's datapath for
+interface facts before this step, so the layering did not change. And
+a synchronous channel rather than an asynchronous one, which keeps
+every tokio runtime feature away from the store's dependency graph
+and blocks the caller only for a syscall it already blocked for;
+whether that round trip is material is 8g's to measure, and decision
+4 already names the alternative.
+
+The comment-block ratchet entry for `teneral/Cargo.toml` moved from
+`60 22` to `38 19`, which is a tightening and needs no argument.
+
+One item belonging to 8c landed here: the claim at `teneral/src/dns.rs`
+that a namespace changes only `bind_udp` and `bind_tcp`. This step
+removes the two functions that claim named, so leaving it standing
+for a step would have been worse than correcting it early.
+`docs/dns.md` and the phase 6 correction line remain 8c's.
