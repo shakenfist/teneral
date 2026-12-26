@@ -71,6 +71,17 @@ say so. If the store will not answer, the reply is SERVFAIL and the
 daemon logs it, because "this name does not exist" and "I could not
 find out" are different statements and only one of them is true.
 
+What that view costs is a thread, created for the query and joined
+when the answer goes out, and how many exist at once is set by the
+clients rather than by the operator: the DHCPv4 front-end answers one
+datagram at a time per socket and so cannot hold more views than it
+serves interfaces, and this one has no such limit. The lab has
+measured 81 live at once under three clients, against the 64 the
+diagnostics report as the bound -- a bound that covers the control
+plane's views and not these. The numbers, and the point at which they
+would argue for a different store, are in [the binding store
+page](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer).
+
 ### One catalog per network, and the socket is what picks it
 
 The library's routing is positional: it walks labels off the query
