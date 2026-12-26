@@ -378,7 +378,7 @@ by the time it was executed.
 | 4. The control API | [PLAN-teneral-implementation-phase-04-control-api.md](PLAN-teneral-implementation-phase-04-control-api.md) | Complete | teneral `14dce3a..5a2ef38` |
 | 5. DHCPv4 front-end | [PLAN-teneral-implementation-phase-05-dhcpv4.md](PLAN-teneral-implementation-phase-05-dhcpv4.md) | Complete | teneral `c2cfacc (#1)` |
 | 6. DNS front-end | [PLAN-teneral-implementation-phase-06-dns.md](PLAN-teneral-implementation-phase-06-dns.md) | Complete | teneral `2ad0f29 (#7)`, `homelab-deployments-lfs 3b94326 (!13)` |
-| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | Complete | teneral `a782554 (#22)` |
+| 7a. Teneral for a home LAN | [PLAN-teneral-implementation-phase-07a-home-lan.md](PLAN-teneral-implementation-phase-07a-home-lan.md) | Complete | teneral `a782554 (#22)`, `homelab-deployments-lfs 55ac9f6 (!14)` |
 | 7b. Home IPAM v1 (`skep`) | PLAN-teneral-implementation-phase-07b-skep.md | Proposed | |
 | 8. Namespace datapath | [PLAN-teneral-implementation-phase-08-netns-datapath.md](PLAN-teneral-implementation-phase-08-netns-datapath.md) | In progress | |
 | 9. Shaken Fist integration | PLAN-teneral-implementation-phase-09-shakenfist.md | Proposed | |
@@ -876,11 +876,13 @@ and each is audited with the caret, per `plan-push-audit-phase` --
 `14dce3a^..5a2ef38`. Phases 5 and 6 landed as one merge commit
 each, so they are audited as `c2cfacc^1..c2cfacc` and
 `2ad0f29^1..2ad0f29`. Those six ranges are the whole of what this
-plan has landed in teneral so far; the homelab halves of phases 1
-and 6
-(`homelab-deployments-lfs 658caab (!12)` and `3b94326 (!13)`) are
-deliberately not among them, for the reason the next paragraph
-gives.
+plan has landed in teneral so far; the homelab halves of phases
+1, 6, 7a and 8 (`homelab-deployments-lfs 658caab (!12)`,
+`3b94326 (!13)` and `55ac9f6 (!14)`) are deliberately not among
+them, for the reason the next paragraph gives. `!14` is one merge
+request carrying two phases' experiments -- 9 and 10 are 7a's,
+which merged in teneral without them, and 11 to 13 are phase 8's
+-- so the same commit is the record for both rows.
 
 One wrinkle is specific to this project. Some phases land in
 **other** repositories -- the research spikes add a playbook to

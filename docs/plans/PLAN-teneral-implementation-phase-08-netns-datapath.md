@@ -586,7 +586,11 @@ than ticking it.
 24. Experiments 9 and 10 are on `origin/main` in
     `homelab-deployments-lfs`, and this phase's own lab work is
     merged there and recorded in the `Merged` cell, as phases 1 and
-    6 were.
+    6 were. [Correction, 2026-12-26: experiments 9 and 10 were not
+    on `main` when this was written -- phase 7a merged in teneral
+    without its lab half -- so they landed alongside 11 to 13 in
+    one merge request, `55ac9f6 (!14)`, which is the record for both
+    phases' rows.]
 25. Phase 7a's six unanswered review findings are each recorded in
     *Future work*; `consider` 1 and `doc` 4 are filed as issues;
     `doc` 4's false sentence at `docs/dhcpv4.md:22-23` is fixed; and
@@ -787,3 +791,17 @@ contradicted. Two rig lessons were added to the lab's *Gotchas*: that
 holds three capabilities, which cost a reading; and that `dhclient` under
 Debian's AppArmor profile cannot write a lease file outside it and does
 not fail when it cannot, which looks like a client that got no lease.
+
+
+### The lab half, on 2026-12-26 (AEDT)
+
+The lab work merged as `homelab-deployments-lfs 55ac9f6`, merge request
+!14 on the private GitLab, and the branch it came from is deleted in both
+places. Definition of done 24 had assumed experiments 9 and 10 were
+already on `main`; they were not, because phase 7a closed with its lab
+half unlanded, so one merge request carries five experiments across two
+phases. Phase 7a's `Merged` cell now names it. Phase 8's cell is left for
+this phase's own close-out to fill, which is the only point at which
+teneral's merge commit is knowable, and the master plan now says in prose
+that `!14` is the record for both rows so that close-out does not drop
+it.
