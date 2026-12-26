@@ -1,11 +1,12 @@
 # Architecture
 
 **This describes the intended shape of the system. The binding
-store at the middle of it, the control plane over it, and two
-front-ends -- DHCPv4 on a socket per interface, and DNS on a UDP
-socket and a TCP listener per interface -- are built; the remaining
-front-ends and the namespace datapath are not yet.** The plan
-that builds the rest, and the research spikes that gate it, are in
+store at the middle of it, the control plane over it, two front-ends
+-- DHCPv4 on a socket per interface, and DNS on a UDP socket and a
+TCP listener per interface -- and the datapath that creates those
+sockets inside a network namespace are built; the remaining
+front-ends are not yet.** The plan that builds the rest, and the
+research spikes that gate it, are in
 [docs/plans/PLAN-teneral-implementation.md](docs/plans/PLAN-teneral-implementation.md).
 
 ## The idea
@@ -80,9 +81,11 @@ lease time and the interface itself, and the values the network has
 configured for the seven codes an operator may set, two of which
 replace a derived option. It does not serve BOOTP-only clients,
 relayed requests or any option outside those seven and the derived
-ones, and it serves no namespace: an interface in no namespace is
-attached under `root`. It depends on the store and not on the control
-plane. See [docs/dhcpv4.md](docs/dhcpv4.md).
+ones. Its `datapath` also holds the namespace module both front-ends
+create their sockets through, which is where it belongs because this
+is the crate that already owned the sockets and the word `root`. It
+depends on the store and not on the control plane. See
+[docs/dhcpv4.md](docs/dhcpv4.md).
 
 The second exists, as the `teneral-dns` crate: a `ZoneHandler` over
 the store rather than a zone kept in memory, so a query is a store
@@ -107,7 +110,7 @@ built.
 The daemon opens that front-end's sockets: one UDP socket and one TCP
 listener per interface an operator named, bound to that interface's
 own address *and to its name*, and handed to the server already bound
--- which is the seam the namespace datapath needs, a socket created
+-- which is the seam the namespace datapath uses, a socket created
 inside a namespace and given to a runtime outside it. Naming the
 interface is what lets two served interfaces hold the same address in
 one namespace, which is this project's whole case: two sockets on one
@@ -117,8 +120,18 @@ specific routes cover one prefix
 (`sock-same-address-port-needs-bindtodevice`). Serving DNS alone needs
 `CAP_NET_BIND_SERVICE` and nothing else, which is strictly less than
 the DHCPv4 front-end needs, there being no socket below the IP layer
-here. The DNS counters on the diagnostics are the daemon's, because
-the front-end does not depend on the control plane that reports them.
+here; a namespaced interface adds `CAP_SYS_ADMIN` for either
+front-end, which is what `setns` takes. The DNS counters on the
+diagnostics are the daemon's, because the front-end does not depend on
+the control plane that reports them.
+
+A failure is bounded by the network it happened on rather than by the
+process. A socket that can no longer be read closes that network's
+sockets -- both front-ends' -- and the daemon goes on serving the
+rest, because one process holding hundreds of networks cannot treat
+one link's failure as the whole machine's. When no served network is
+left it stops, and exits non-zero, which is the point at which the
+process-wide statement becomes true again.
 
 **The datapaths** are how a request reaches a front-end. There is
 one design, with a variation: a socket per interface, created
@@ -131,9 +144,24 @@ assumption the whole design rested on, and it was confirmed
 experimentally on 2026-11-21: the measurement is the
 `netns-socket-bound-at-creation`, `netns-setns-moves-thread` and
 `netns-held-fd-keeps-namespace` rows in
-[docs/provenance.md](docs/provenance.md). A namespace holding more
-than one interface was not covered, and is still open; see
-[the implementation plan](docs/plans/PLAN-teneral-implementation.md).
+[docs/provenance.md](docs/provenance.md).
+
+The variation is built. An interface is named
+`[<namespace>/]<ifname>`, a bare name meaning the namespace `root`,
+which is the one that is not entered. One thread per namespace enters
+it and stays, creates every socket that namespace needs and hands out
+the descriptors, and goes on answering the question a socket cannot
+answer -- the address and prefix an answer is derived from,
+which the kernel answers about the asking thread's namespace rather
+than about any socket. `setns` is therefore never called on a runtime
+worker, and the interface is shaped so that no caller can run code
+inside a namespace at all. The sockets a forwarded DNS query leaves
+by are created there too, because one configured resolver address
+names as many resolvers as there are namespaces. A namespace holding
+several interfaces is served, and so is a mix of that with a
+namespace holding one; what is not served is a namespace that appears
+or disappears while the daemon runs. See
+[docs/namespaces.md](docs/namespaces.md).
 
 A flow-based datapath (OpenFlow packet-in, or tc-bpf keyed on
 ifindex) was considered and is not planned. It would serve only
@@ -230,6 +258,10 @@ language, not the reason for the project.
   answered authoritatively and what is forwarded, the zone and what is
   derived from it, the lifetimes and why they differ, how to run it,
   and the limits.
+- [docs/namespaces.md](docs/namespaces.md) -- the datapath both
+  front-ends create their sockets through: how a namespace is named,
+  the thread that owns it, which questions have to be asked inside
+  it, the capability set, and what it refuses.
 - [docs/provenance.md](docs/provenance.md) -- where each behaviour
   came from, and the licence reason that matters.
 - [docs/differential-rig.md](docs/differential-rig.md) -- how a

@@ -7,11 +7,11 @@ section or a measured row in [provenance.md](provenance.md); where
 this page names a row, that row is the evidence and this page is only
 the summary.
 
-The front-end serves DHCPv4 on named interfaces of one host, in no
-network namespace, answering each client from the network that
-claimed the interface the request arrived on. It reads the binding
-store and writes leases into it. It holds no per-network state of
-its own, so there is nothing to configure on it except which
+The front-end serves DHCPv4 on named interfaces of one host, each in
+its own network namespace or in none, answering each client from the
+network that claimed the interface the request arrived on. It reads
+the binding store and writes leases into it. It holds no per-network
+state of its own, so there is nothing to configure on it except which
 interfaces to serve. What a network's answers say beyond what its
 interface tells them -- a router or a resolver that is not this
 machine, and five other options -- is a value in the store, covered in
@@ -19,7 +19,8 @@ machine, and five other options -- is a value in the store, covered in
 
 It does not serve BOOTP-only clients, relayed requests, DHCPv6, PXE
 or boot options, or any option outside the seven an operator can
-configure. Each is covered below with the reason.
+configure and the derived ones. Each is covered below with the
+reason.
 
 ## The three layers
 
@@ -138,9 +139,12 @@ An answer to a client that asked for nothing carries nine options in
 this order, which is what the reference implementation was measured
 sending (`dhcp-unasked-option-set`), and a tenth where the client's
 network publishes exactly one zone. Each comes from the only honest
-source, and none from configuration the front-end keeps. Two of the
-rows below are conditional: a value an operator configured for that
-code replaces the derived one, in the same position.
+source, and none from configuration the front-end keeps. The table
+below has a row per option this front-end can send rather than per
+option it does: nine of them is the shape of an answer from a network
+with nothing configured. Two of the rows are conditional: a value an
+operator configured for that code replaces the derived one, in the
+same position.
 
 | Option | Source |
 |--------|--------|
@@ -639,7 +643,9 @@ teneral attach-interface lab root br0
 
 The startup line names the namespace, and `--dhcp-interface` looks the
 interface up under the namespace it names: `ns-gw1/br0` names one, and
-a bare `br0` names `root`.
+a bare `br0` names `root`. What entering a real one involves, and what
+it costs, is [the namespace datapath](namespaces.md), which both
+front-ends share.
 
 It is not `/`, which was the first choice and cannot work. An
 attachment's identity reaches an event as its two halves joined by
@@ -672,16 +678,20 @@ privileged port is bound and no raw socket is opened.
 | `CAP_NET_BIND_SERVICE` | Port 67, on a host whose unprivileged port range starts above it. |
 | `CAP_NET_RAW` | The `AF_PACKET` socket, which is how a reply reaches a client that has no address yet. |
 
-Those two and no others. `CAP_SYS_ADMIN` is what serving a network
-namespace will need and is not needed here. Teneral was run in the lab
-serving two overlapping networks from one process, as an unprivileged
-uid holding exactly those two capabilities.
+Those two, and `CAP_SYS_ADMIN` as well where any interface is named
+with a namespace, which is what `setns` needs and the only thing it
+is needed for. Teneral was run in the lab serving two overlapping
+networks from one process, as an unprivileged uid holding exactly the
+two above; and again serving three networks across two namespaces,
+holding all three. See [the namespace
+datapath](namespaces.md#what-privilege-this-needs).
 
 By hand, with the interface already configured with exactly one IPv4
 address:
 
 ```
-# Grant the binary the two capabilities, once.
+# Grant the binary the two capabilities, once. Add cap_sys_admin to
+# serve an interface inside a namespace.
 sudo setcap cap_net_bind_service,cap_net_raw+ep /path/to/teneral
 
 teneral serve --store /var/lib/teneral/store.sqlite \
@@ -747,8 +757,11 @@ wildcard-bound socket per interface, because a socket bound to the
 interface's own address never sees datagrams sent to `255.255.255.255`,
 and takes the arrival interface and the datagram's destination from
 `IP_PKTINFO`. The interface name comes from an `ioctl` on a socket and
-never from `/sys/class/net`, which ignores the namespace of the thread
-reading it; that costs nothing with one namespace.
+never from `/sys/class/net`, which shows the namespace its mount was
+made in rather than the one the reading thread is in
+(`netns-sysfs-ignores-setns`) -- a name read out of sysfs would answer
+a request from the network that claimed an interface of that name
+somewhere else entirely.
 
 Each interface is read and answered in turn. That bounds what one
 client can make the process do: the number of requests being decided
@@ -757,7 +770,11 @@ client can raise it. It also keeps the datapath out of the control
 plane's view bound, whose permits it cannot take. The diagnostics'
 live-view count is the store's own, across the whole process, so it
 includes the datapath's views and is reported beside the API's bound:
-the day the two disagree is visible. The reference
+the day the two disagree is visible. They have been measured
+disagreeing, through the other front-end rather than this one, and
+[what the store
+costs](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
+has both numbers. The reference
 implementation is single-threaded too, and the load given up is not
 load this protocol produces: a client speaks twice a lease time, so
 four clients on a twelve-hour lease send eight datagrams a day. If a

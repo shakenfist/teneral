@@ -7,13 +7,13 @@ cited to an RFC section or a measured row in
 [provenance.md](provenance.md); where this page names a row, that row
 is the evidence and this page is only the summary.
 
-The front-end serves DNS on named interfaces of one host, in no
-network namespace, answering every query from the network that claimed
-the interface the query arrived on. It is authoritative for the
-suffixes that network publishes and for the reverse names of the
-addresses that interface serves; everything else it either forwards to
-that network's own resolvers or refuses. It reads the binding store
-and writes nothing at all.
+The front-end serves DNS on named interfaces of one host, each in its
+own network namespace or in none, answering every query from the
+network that claimed the interface the query arrived on. It is
+authoritative for the suffixes that network publishes and for the
+reverse names of the addresses that interface serves; everything else
+it either forwards to that network's own resolvers or refuses. It
+reads the binding store and writes nothing at all.
 
 It does not do DNSSEC, AAAA, zone transfer, DNS over TLS or DNS over
 HTTPS, and it answers three record types in a zone: address records,
@@ -932,16 +932,19 @@ bound and no port is held.
 That one and no others, which is **one less than the DHCPv4 front-end
 needs**: there is no socket below the IP layer here, because a query
 arrives from a client that already has an address, so there is no
-`CAP_NET_RAW`. `CAP_SYS_ADMIN` is what serving a network namespace
-will need and is not needed here. Teneral was run in the lab serving
-two overlapping networks from one process, as an unprivileged uid
-holding `cap_net_bind_service` and nothing else.
+`CAP_NET_RAW`. `CAP_SYS_ADMIN` is needed as well where any interface
+is named with a namespace, which is what `setns` needs and the only
+thing it is needed for; see [the namespace
+datapath](namespaces.md#what-privilege-this-needs). Teneral was run in
+the lab serving two overlapping networks from one process, as an
+unprivileged uid holding `cap_net_bind_service` and nothing else.
 
 By hand, with the interface already configured with exactly one IPv4
 address:
 
 ```
-# Grant the binary the one capability, once.
+# Grant the binary the one capability, once. Add cap_sys_admin to
+# serve an interface inside a namespace.
 sudo setcap cap_net_bind_service+ep /path/to/teneral
 
 teneral serve --store /var/lib/teneral/store.sqlite \
@@ -1068,7 +1071,7 @@ costs.
 | **An Extended DNS Error on a refusal** | The reference's REFUSED carries an EDNS Extended DNS Error of 14, "Not Ready", which tells a client *why* it was refused. Teneral sends the bare REFUSED, and the reason is the library rather than the choice: its EDNS option type has no variant for an extended error, and the response's EDNS record is assembled inside its own request handling where a zone handler cannot reach. A refusal is therefore not diagnosable from the wire. |
 | **The recursion-available bit on an authoritative answer** | RFC 1035 section 4.1.1 defines `ra` as denoting whether recursive query support is available *in the name server*, which is a property of the server and not of the answer. Teneral sets it only on an answer its forwarder produced, so a network that really will recurse still clears the bit on every answer out of its own zone, which is untrue -- and a stub resolver entitled to believe it could stop asking teneral for any name outside the zone. **This is a defect and not a choice.** It is blocked on the same thing the Extended DNS Error is: the library builds the response header inside its own request handling, and a zone handler returns a lookup result and never sees it. One piece of work would close both. The differential corpus keeps `ra` in its divergent list, so the day it becomes settable a case fails and says so. |
 | **A reverse answer for the apex NS host** | `ns.<suffix>` is answered forward, from the arrival interface's address, and has no PTR of its own: the reverse side reads rows and this name is not one. A network publishing two zones derives two of these hosts for one address with nothing to choose between them, so the alternative is a reverse answer naming a host nobody configured. Costs a resolver that validates a delegation by reverse lookup the confirmation it was after; the forward answer, which is what following an NS record needs, is there. |
-| **A network namespace** | A served interface may be in a network namespace of its own, named to `--dns-interface` as `<namespace>/<ifname>`; one named bare is attached under `root`, which is the namespace that is not entered. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- but it is not the whole of what a namespace costs. `setns` moves a thread, and a question answered in the asking thread's namespace rather than through a socket has to be asked of a thread that is in the right one: the address and prefix an answer is derived from is such a question, because `getifaddrs` opens a netlink socket of its own for each call. The socket a *forwarded* query leaves by is the third such question and was the costliest to get wrong, for the reason [forwarding](#what-is-answered-and-what-is-forwarded) gives. So the variation is a thread per namespace that creates every socket and goes on answering, not a change to where `bind` is called. |
+| **A network namespace** | A served interface may be in a network namespace of its own, named to `--dns-interface` as `<namespace>/<ifname>`; one named bare is attached under `root`, which is the namespace that is not entered. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- but it is not the whole of what a namespace costs. `setns` moves a thread, and a question answered in the asking thread's namespace rather than through a socket has to be asked of a thread that is in the right one: the address and prefix an answer is derived from is such a question, because `getifaddrs` opens a netlink socket of its own for each call. The socket a *forwarded* query leaves by is the third such question and was the costliest to get wrong, for the reason [forwarding](#what-is-answered-and-what-is-forwarded) gives. So the variation is a thread per namespace that creates every socket and goes on answering, not a change to where `bind` is called. The whole of it is [the namespace datapath](namespaces.md). |
 
 ## Where this was measured
 
