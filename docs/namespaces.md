@@ -254,7 +254,9 @@ lives for as long as anything references it, and `ip netns delete`
 only removes the name and the mount that gave it a path -- a held
 descriptor keeps a deleted namespace alive with its interfaces inside
 it (`netns-held-fd-keeps-namespace`), and so does a thread that is
-standing in it. This daemon has both. So when an operator deletes a
+standing in it. This daemon does not keep the descriptor it opened to
+enter the namespace, but the thread standing in it and the sockets
+created there hold it open just the same. So when an operator deletes a
 namespace teneral is serving, the sockets go on working, the thread
 goes on answering, no error is ever reported, and the daemon serves a
 namespace that `ip netns list` no longer shows. A freshly created
@@ -283,6 +285,13 @@ session and a sequential comparison attributed the whole of that to
 the namespaces. A netlink socket opened inside the namespace and kept
 is the alternative if that round trip ever becomes material; the
 condition for taking it has not been met.
+
+The thread answers one request at a time for every network in its
+namespace, and the caller blocks a runtime worker for the round trip,
+so address reads and upstream socket creation for networks sharing a
+namespace queue behind one another. The figure above is a
+single-request latency, not a throughput under concurrency; that has
+not been measured.
 
 What the store costs under this arrangement, and the figure at which
 SQLite stops being the answer, are in [the binding store
