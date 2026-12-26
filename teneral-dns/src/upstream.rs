@@ -213,12 +213,11 @@ pub fn forwarder_for_name(
 /// and the per-name ones cannot come out configured differently --
 /// which would be two forwarding behaviours in one daemon, told apart
 /// only by which of two functions a reader happened to open. The
-/// namespace a forwarder's sockets are created in is now part of that
-/// configuration, and the most expensive half of it to get wrong, so
-/// the property matters more than it did: a second constructor is a
-/// second answer to "which namespace does this query leave from", and
-/// the wrong answer there is a cross-network leak rather than an
-/// inconsistency. The test below is what holds it.
+/// namespace a forwarder's sockets are created in is part of that
+/// configuration and the costliest part to get wrong: a second
+/// constructor is a second answer to "which namespace does this query
+/// leave from", and the wrong answer there is a cross-network leak
+/// rather than an inconsistency. The test below is what holds it.
 fn forwarder(
     origin: Name,
     addresses: &[Ipv4Addr],

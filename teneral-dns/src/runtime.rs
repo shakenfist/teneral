@@ -43,10 +43,11 @@
 //!
 //! One channel round trip to the namespace's own thread per socket,
 //! which is per query. That is the cost the datapath already accepts
-//! for reading an address per DHCPv4 request, and it is bounded by a
-//! system call rather than by anything a client can ask for; what it
-//! is not bounded by is concurrency, because one thread serves a
-//! namespace and several networks may share it. Whether that round
+//! for reading an address per DHCPv4 request. Each round trip costs one
+//! system call, but how many there are is driven by the query rate
+//! rather than by configuration, unlike the DHCPv4 address read; and
+//! nothing bounds concurrency, because one thread serves a namespace
+//! and several networks may share it. Whether that round
 //! trip is material is a measurement rather than an argument.
 //!
 //! # The namespace is the key, and the resolvers are not

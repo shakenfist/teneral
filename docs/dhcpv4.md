@@ -680,7 +680,9 @@ privileged port is bound and no raw socket is opened.
 
 Those two, and `CAP_SYS_ADMIN` as well where any interface is named
 with a namespace, which is what `setns` needs and the only thing it
-is needed for. Teneral was run in the lab serving two overlapping
+is needed for. `CAP_SYS_ADMIN` is broad and effectively root-equivalent,
+unlike the other two; see [what privilege this
+needs](namespaces.md#what-privilege-this-needs). Teneral was run in the lab serving two overlapping
 networks from one process, as an unprivileged uid holding exactly the
 two above; and again serving three networks across two namespaces,
 holding all three. See [the namespace

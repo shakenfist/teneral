@@ -934,7 +934,8 @@ needs**: there is no socket below the IP layer here, because a query
 arrives from a client that already has an address, so there is no
 `CAP_NET_RAW`. `CAP_SYS_ADMIN` is needed as well where any interface
 is named with a namespace, which is what `setns` needs and the only
-thing it is needed for; see [the namespace
+thing it is needed for, and it is broad and effectively root-equivalent,
+unlike `CAP_NET_BIND_SERVICE`; see [the namespace
 datapath](namespaces.md#what-privilege-this-needs). Teneral was run in
 the lab serving two overlapping networks from one process, as an
 unprivileged uid holding `cap_net_bind_service` and nothing else.

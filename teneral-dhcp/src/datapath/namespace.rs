@@ -471,7 +471,10 @@ impl Worker {
 impl Drop for Worker {
     /// The sender first and the join second. The thread's loop ends
     /// when no sender is left, so joining while this one was still
-    /// held would be a wait for a thread that is waiting for us.
+    /// held would be a wait for a thread that is waiting for us. The
+    /// wait is bounded by the thread seeing the closed channel, so it
+    /// is acceptable even where the last handle drops on a runtime
+    /// worker.
     fn drop(&mut self) {
         drop(self.requests.take());
 

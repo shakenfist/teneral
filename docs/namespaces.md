@@ -80,7 +80,10 @@ creating thread does afterwards -- including exiting
 whole shape of this:
 
 - The daemon starts one thread per namespace it serves, named
-  `netns-<namespace>`. The thread enters the namespace and stays
+  `netns-<namespace>`, which the kernel truncates to fifteen octets,
+  so namespaces sharing a prefix (`qdhcp-<uuid>`) are ambiguous by
+  name; `/proc/<tid>/ns/net` is the reliable way to tell which thread
+  is where. The thread enters the namespace and stays
   there for the daemon's life.
 - Every socket that namespace needs is created on that thread, and
   the descriptors are handed out.
@@ -198,6 +201,14 @@ with one resolved anywhere else.
 | `CAP_NET_BIND_SERVICE` | Port 67 or port 53, on a host whose unprivileged port range starts above them |
 | `CAP_NET_RAW` | The `AF_PACKET` socket the DHCPv4 front-end answers a client with no address on |
 
+`CAP_SYS_ADMIN` is not comparable to the other two. It is a broad
+capability, covering mount, `pivot_root`, BPF and much else, and is
+effectively root-equivalent, so a daemon that parses untrusted packets
+and holds it as a file capability is a materially different proposition
+from one that holds only the other two. It is needed only where a
+namespaced interface is served; a deployment wanting to bound it should
+look at granting it ambiently to a unit rather than on the binary.
+
 Those three and no others, measured as a matrix at uid 1000
 (`netns-capability-set`) and confirmed by running the daemon itself
 with exactly them. Opening `/var/run/netns/<namespace>` needs no
@@ -207,7 +218,9 @@ refusal rather than a permission error.
 A daemon serving only interfaces under `root` needs no
 `CAP_SYS_ADMIN`: it enters nothing. The capability is wanted by the
 `setns` call and so by the first namespaced interface on the command
-line. Packaging, and how a deployment grants these, are not decided
+line. A failed socket closes every socket of its network, including those
+on a second interface the network is served on; that scope is
+deliberate, not a per-interface one. Packaging, and how a deployment grants these, are not decided
 in this repository.
 
 ## What is refused, and when
@@ -289,7 +302,10 @@ condition for taking it has not been met.
 The thread answers one request at a time for every network in its
 namespace, and the caller blocks a runtime worker for the round trip,
 so address reads and upstream socket creation for networks sharing a
-namespace queue behind one another. The figure above is a
+namespace queue behind one another. That couples the protocols: DHCPv4
+address reads wait behind forwarded-query socket creation, whose rate
+is driven by clients. More than one worker per namespace is the lever
+if a measurement shows it matters. The figure above is a
 single-request latency, not a throughput under concurrency; that has
 not been measured.
 

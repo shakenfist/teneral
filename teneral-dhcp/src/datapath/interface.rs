@@ -66,7 +66,7 @@ pub const ETHERNET_ADDRESS_BYTES: usize = 6;
 /// which namespace that descriptor belongs to is what decides which
 /// interfaces the answers are about.
 #[derive(Debug)]
-pub struct Interfaces {
+pub(crate) struct Interfaces {
     /// The descriptor the `ioctl`s are made on.
     socket: OwnedFd,
 }
@@ -76,7 +76,7 @@ impl Interfaces {
     ///
     /// A datagram socket in the IPv4 family, which needs no privilege
     /// and carries no traffic.
-    pub fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         // SAFETY: `socket` takes three integers and returns a
         // descriptor or -1. Nothing is borrowed across the call.
         let fd = unsafe {

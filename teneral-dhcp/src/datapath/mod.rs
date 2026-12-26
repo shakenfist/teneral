@@ -61,7 +61,7 @@ mod send;
 mod socket;
 
 pub use error::{Error, Result};
-pub use interface::{ETHERNET_ADDRESS_BYTES, Interfaces};
+pub use interface::ETHERNET_ADDRESS_BYTES;
 pub use namespace::{Namespace, Namespaces};
 pub use receive::{Arrived, ReceiveFailure, Receiver};
 // `Delivery` and the function that chooses one are public so that the

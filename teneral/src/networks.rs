@@ -23,11 +23,12 @@ use tokio::sync::watch;
 /// The networks being served, and what says one of them is not.
 pub(crate) struct Networks {
     live: Mutex<Live>,
-    /// True once a daemon that was serving networks is serving none.
+    /// True while a daemon that was serving networks is serving none.
     ///
-    /// Latched rather than counted down, so that a wait which arrives
+    /// Held rather than counted down, so that a wait which arrives
     /// after the last network has gone reads it rather than waiting
-    /// for a loss that has already happened.
+    /// for a loss that has already happened. Registering a network
+    /// clears it.
     exhausted: watch::Sender<bool>,
 }
 
@@ -71,6 +72,10 @@ impl Networks {
         let mut live = self.live();
 
         live.any = true;
+        // A network registered after the last one was lost is a daemon
+        // serving something again, so the latch is a statement about
+        // the set as it is now.
+        self.exhausted.send_replace(false);
         let stopping = live
             .networks
             .entry(network.to_owned())
@@ -255,5 +260,19 @@ mod tests {
                 .expect("a daemon that was serving a network")
                 .borrow()
         );
+    }
+
+    /// Front-ends start one after the other, so a loss while the
+    /// second is still registering must not outlive the registration.
+    #[test]
+    fn a_network_registered_after_the_last_was_lost_is_served() {
+        let networks = Networks::new();
+        networks.serving("alpha").lost();
+        assert!(networks.is_exhausted());
+
+        let _beta = networks.serving("beta");
+
+        assert!(!networks.is_exhausted(), "the latch outlived the loss");
+        assert!(!*networks.exhausted().expect("serving").borrow());
     }
 }
