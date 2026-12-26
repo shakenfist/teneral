@@ -1379,9 +1379,13 @@ deployment reaches:**
    has not batched has not yet measured what this clause is about.
 2. **One daemon must serve more than about 1,400 reads a second for
    each core it is given.** This figure is a floor and not a ceiling:
-   it comes of dividing a reading taken while the load generator
-   shared the daemon's two cores, so the hardware's real number is
-   higher by a margin nobody has measured. A deployment that thinks
+   it comes of dividing the static-DNS-record reading, the cheapest
+   read, taken while the load generator shared the daemon's two
+   cores, so the hardware's real number is higher by a margin nobody
+   has measured. The dearest read, an in-zone miss, is about 790 a
+   second per core, so a deployment whose queries are mostly of that
+   shape is already near twice the floor and should count against
+   790 instead. A deployment that thinks
    it has crossed this clause should re-take the reading on its own
    machine, and should read the first qualification below before it
    reaches for a backend at all.
