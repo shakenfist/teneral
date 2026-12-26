@@ -28,7 +28,10 @@ exists because a second backend is foreseeable, and it is written
 against what the control plane asks of a store rather than
 against what this engine happens to offer -- the five demands
 below are that specification, and each method group says which
-of them it serves.
+of them it serves. What would make a second backend necessary is
+a measured figure rather than a judgement, and [What the store
+costs](#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
+is that figure.
 
 ## Contents
 
@@ -43,6 +46,8 @@ of them it serves.
 - [Retention](#retention)
 - [The diagnostics](#the-diagnostics)
 - [Migrations and the pragmas](#migrations-and-the-pragmas)
+- [What the store costs, and when SQLite stops being the
+  answer](#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
 
 ## The shape of the interface
 
@@ -1298,6 +1303,123 @@ rather than of the source, and in a project whose stated failure mode
 is a silently wrong answer, the version of the thing that stores the
 answers is not something to discover at runtime.
 
+## What the store costs, and when SQLite stops being the answer
+
+There is one implementation and the trait is what makes a second one
+possible. Whether a second one is *needed* was left as a question to
+be measured rather than guessed at, and it has now been measured: in
+the Linux-bridge lab (deployment `lbrlab-netns-1798239151`,
+experiments 12 and 13 in the lab's own document), a daemon serving
+three networks across three network namespaces, on two vCPUs shared
+with the load generator, so every rate below is a floor and the memory
+figures are the only ones that are not. The DNS figures are lower than
+the 5025 and 2113 [the DNS page](dns.md#a-query-is-a-store-read)
+quotes from phase 6: those were taken on different hardware, and this
+table is the current one. Each is the median of the readings taken for it, and
+each wants to be: the slowest and fastest readings of one unchanged
+arrangement differ by as much as three quarters, so a figure quoted
+from one round of it would be a number about the afternoon rather
+than about the daemon.
+
+| What the daemon does | What it costs |
+|---|---|
+| Answer a static DNS record | 2930 a second |
+| Answer a name inside a zone that nothing holds | 1578 a second |
+| Answer a DHCPv4 request that only reads | 1818 a second |
+| **Answer a DHCPv4 request that grants a lease** | **173 a second** |
+| Serve one more namespace | one thread, 179 kB resident |
+| Serve one more network | less than a resident-memory reading resolves |
+| Answer one request, either protocol | one thread created and joined |
+
+Three of those want saying in words.
+
+**A write costs nine times what a read costs.** 173 lease grants a
+second against 1578 answers a second to a name nothing holds -- the
+two taken in the same rounds of one run, alternating, so that neither
+of them got the warmer half of the session. That is not the datapath
+and it is not the schema: it is [the durability
+point](#the-durability-point), where a request that commits waits for
+the disk and a request that reads does not. Every other figure here
+is a read.
+
+**A view costs a thread, and a client is what asks for one.** Counted
+rather than inferred: two hundred DNS queries created exactly two
+hundred threads, eight hundred and seventy-nine DHCPv4 requests
+created exactly eight hundred and seventy-nine, and an idle daemon
+created none. How many exist *at once* is what differs between the
+two front-ends -- the DHCPv4 path answers one datagram at a time per
+socket, so its concurrent views cannot exceed the interfaces an
+operator configured, while [the DNS front-end](dns.md#a-query-is-a-store-read)
+has no such limit. Under three clients the lab saw **81 live views
+against the 64 the diagnostics report as the bound**, with nothing
+refused: the bound is the control plane's and is enforced there, and
+the two numbers are reported side by side exactly so that this
+disagreement is visible rather than silent. See the entry in [Known
+gaps](#known-gaps).
+
+**Serving a network is nearly free and serving a namespace is almost
+as cheap.** A daemon holding three networks across three namespaces is
+an 11 MB process. Neither axis is where the money goes.
+
+### The gate
+
+**SQLite stops being the answer for teneral at the first of these a
+deployment reaches:**
+
+1. **One daemon must commit more than about 150 writes a second --
+   which in practice means lease grants -- and batching its
+   acknowledgements has already been tried.** That second half is not
+   a formality. The threshold sits below the measured floor of 173 on
+   purpose, so a deployment is warned before it reaches the limit. The
+   cost of a grant is one `fsync`; [the durability
+   point](#the-durability-point) names batching the acknowledgements
+   as the honest answer to an `fsync` that costs too much; and no
+   other store escapes the wait, because anything that may not lose
+   an acknowledged lease waits for a disk as well. A deployment that
+   has not batched has not yet measured what this clause is about.
+2. **One daemon must serve more than about 1,400 reads a second for
+   each core it is given.** This figure is a floor and not a ceiling:
+   it comes of dividing the static-DNS-record reading, the cheapest
+   read, taken while the load generator shared the daemon's two
+   cores, so the hardware's real number is higher by a margin nobody
+   has measured. The dearest read, an in-zone miss, is about 790 a
+   second per core, so a deployment whose queries are mostly of that
+   shape is already near twice the floor and should count against
+   790 instead. A deployment that thinks
+   it has crossed this clause should re-take the reading on its own
+   machine, and should read the first qualification below before it
+   reaches for a backend at all.
+3. **The same state must be written by more than one process, or read
+   from more than one machine.** This one is not a rate, and it is the
+   one that ends the argument outright -- one file, one writer, one
+   filesystem is a property no amount of hardware changes.
+
+The first two are quantities a deployment can count and compare
+against the table above: how many leases does a hypervisor grant in
+its busiest second, and how many queries do the guests on it ask? The
+third it cannot count, because it is not a quantity -- it is a fact
+about the shape of the deployment, and it arrives whole on the day a
+second daemon needs the same file.
+
+Two qualifications, because a gate that is read as a licence is worse
+than none.
+
+**A wish for more read throughput is not this gate.** The read figures
+say the store read *is* the cost of an answer, and the cheaper lever
+for that is the per-network cache the DNS front-end deliberately does
+not have, invalidated by the control plane's own cursor. A cache is a
+smaller change than a backend and it is the first thing to reach for;
+a second backend becomes the answer for reads only when the answers
+that have to be fast are leases, which a cache cannot hold without
+reintroducing the stale answer this project exists to prevent.
+
+**The figures are a floor and a small one.** Three networks is not
+hundreds, and the generator shared two cores with the daemon in every
+run. A deployment measuring itself against this table should re-take
+the numbers on its own hardware rather than scaling these; what
+travels is the shape -- writes an order of magnitude dearer than
+reads, a thread per request, and a view count a client can drive.
+
 ## Known gaps
 
 Honest limits of what is built, each of which a later layer has to
@@ -1324,10 +1446,14 @@ decide about rather than discover.
   create form exists because the specification names it; the update
   form does not.
 - **Nothing bounds how many views are live at once.** Each costs a
-  thread. `live_views` reports the count through the trait, so the
-  bound is enforceable from above, but refusing to open a view needs
-  a policy and an error a consumer expects, and those are the
-  control plane's vocabulary.
+  thread, created and joined for that one view. `live_views` reports
+  the count through the trait, so the bound is enforceable from
+  above, but refusing to open a view needs a policy and an error a
+  consumer expects, and those are the control plane's vocabulary --
+  and the control plane's bound does not reach the datapath, which is
+  why the lab has seen 81 views live against a reported bound of 64.
+  [What the store costs](#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
+  has the figures.
 - **How often leases are swept is also how long a client keeps
   getting its old address back**, the second step of the selection
   order reading the lapsed lease row that the sweep deletes. Whoever

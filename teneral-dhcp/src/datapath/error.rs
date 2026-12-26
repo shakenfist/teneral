@@ -32,6 +32,8 @@ use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 
+use crate::datapath::namespace::NETNS_DIRECTORY;
+
 /// The result of asking the sockets to do something.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -46,6 +48,44 @@ pub enum Error {
         call: &'static str,
         /// What the kernel said.
         source: io::Error,
+    },
+
+    /// A namespace's name is not something that can be turned into
+    /// the path of the file that names it.
+    ///
+    /// Refused where the path is built rather than in the store,
+    /// which is right to hold `.` and `..`: they are legal names, and
+    /// it is this path that gives them a second meaning.
+    NamespaceNotUsable {
+        /// The name as it was given.
+        namespace: String,
+    },
+
+    /// A namespace could not be entered, and this is which call said
+    /// so.
+    ///
+    /// Opening the file is how a namespace that does not exist is
+    /// found, and it is the ordinary cause: a typo, or a namespace
+    /// something was meant to create and did not.
+    NamespaceNotEntered {
+        /// The namespace, as an operator named it.
+        namespace: String,
+        /// The call, so that a line in a log says which half of
+        /// entering a namespace failed.
+        call: &'static str,
+        /// What the kernel said.
+        source: io::Error,
+    },
+
+    /// The thread that is inside a namespace has stopped, so nothing
+    /// can be created or read in it any more.
+    ///
+    /// Reported rather than waited for: a caller blocked on an answer
+    /// nobody will send is an interface that has stopped being served
+    /// with nothing in the log to say why.
+    NamespaceStopped {
+        /// The namespace whose thread has gone.
+        namespace: String,
     },
 
     /// An interface name does not fit the field the kernel takes it
@@ -213,6 +253,26 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Syscall { call, source } => write!(formatter, "{call}: {source}"),
+            Error::NamespaceNotUsable { namespace } => write!(
+                formatter,
+                "the namespace {namespace:?} is not one path component, so it does not name a \
+                 file in {NETNS_DIRECTORY}: a name that is empty, that holds a slash or a zero \
+                 octet, or that is . or .., is refused rather than turned into a path"
+            ),
+            Error::NamespaceNotEntered {
+                namespace,
+                call,
+                source,
+            } => write!(
+                formatter,
+                "the namespace {namespace}, which is {NETNS_DIRECTORY}/{namespace}, could not \
+                 be entered: {call}: {source}"
+            ),
+            Error::NamespaceStopped { namespace } => write!(
+                formatter,
+                "the thread serving the namespace {namespace} has stopped, so nothing further \
+                 can be created in it or read from it"
+            ),
             Error::NameTooLong { ifname, limit } => write!(
                 formatter,
                 "the interface name {ifname} is longer than the {limit} octets the kernel takes"
@@ -280,6 +340,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Syscall { source, .. } => Some(source),
+            Error::NamespaceNotEntered { source, .. } => Some(source),
             Error::Facts { source, .. } => Some(source),
             _ => None,
         }

@@ -57,6 +57,16 @@ so a test that proves a query never left asserts on that rather than
 on the absence of an answer -- otherwise it would pass just as well
 with the stub unreachable.
 
+Entering a network namespace cannot be tested here either, and for
+both of the same reasons at once: the container has a namespace of its
+own with nothing to enter, and no capability to enter one with. What
+`make test` does cover is the whole protocol the namespace's thread
+answers over -- its lifecycle, every refused name, creating a socket,
+reading an address, and a thread reporting its own failure -- driven
+by a thread that enters nothing, which is why that one `setns` call is
+a private function of its own with one caller. The call itself is
+proved in the lab. See [namespaces.md](namespaces.md).
+
 One property cannot be tested here at all: the reply path of two
 served interfaces holding the same address. The container has one
 interface, so the measurement that two sockets need

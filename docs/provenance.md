@@ -54,11 +54,21 @@ fourth deployment, `lbrlab-lan-1796014252`: dnsmasq 2.91-1+deb13u2
 on Debian 13.8, kernel `6.12.118+deb13-amd64`, BIND `dig` 9.20.30,
 CPython 3.13.5, and a crafted DHCPv4 client and two recording stub
 resolvers written for that experiment and kept beside its captures.
-A row's prefix says which protocol it is about and not which
-experiment it came from, so experiment 9 contributed both `dhcp-`
-and `dns-` rows. The second, third and fourth deployments share a
-dnsmasq package version and a kernel but not a deployment, so a row
-from each is three deployments rather than three runs on one. The
+`netns-loopback-is-per-namespace` cites experiment 11, taken on
+2026-12-26 in a sixth deployment, `lbrlab-netns-1798239151`: Debian
+13.8, kernel `6.12.122+deb13-amd64`, BIND `dig` 9.20.30, ISC
+dhclient 4.4.3-P1, CPython 3.13.5. Like experiment 8's row it is a
+measurement of the kernel with no dnsmasq involved, and its kernel is
+not the `6.12.118` every row before it was taken on.
+`netns-capability-set` gained a second citation in that same
+deployment, experiment 13, which asked experiment 5's question of
+teneral itself instead of a Python spike; the two measurements agree,
+and the row says which is which. A row's prefix
+says which protocol it is about and not which experiment it came
+from, so experiment 9 contributed both `dhcp-` and `dns-` rows. The
+second, third and fourth deployments share a dnsmasq package version
+and a kernel but not a deployment, so a row from each is three
+deployments rather than three runs on one. The
 `Citation` column names that document's experiment and the heading
 within it that holds the command and its verbatim output. None of
 these rows is a reading of anybody's source, and none of them should
@@ -143,9 +153,10 @@ same commit as the cases.
 | `netns-ifindex-is-local` | **An interface index is only meaningful inside its own namespace**: `gw-n1` is 13 in `ns-gw1` and `gw-n2` is 15 in `ns-gw2`, and `if_nametoindex` cannot resolve either name from the root namespace. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *1.* and *6. `AF_PACKET` is namespace-bound at creation too* |
 | `netns-sysfs-ignores-setns` | **`/sys/class/net` does not follow `setns`** -- it shows the namespace its mount was made in -- while an `ioctl` on a socket does, so interface enumeration must not go through sysfs. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *6.* |
 | `netns-afpacket-bound-at-creation` | **An `AF_PACKET` socket is bound to the namespace it was created in**, and a hand-built Ethernet/IPv4/UDP frame sent on one from the root namespace reached a client with no address. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *6.* |
+| `netns-loopback-is-per-namespace` | **Every network namespace has a loopback of its own, and `127.0.0.1:53` in three of them is three different sockets**: three stub resolvers bound that address and port at the same instant, one in the root namespace and one in each of two gateway namespaces, with no `SO_REUSEADDR` anywhere and no error, and a query from inside each namespace reached only that namespace's own. This is what makes an upstream resolver address alone say nothing about which resolver is reached, and so what a forwarder that does not enter the namespace gets wrong. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 11 -> *How each measurement was taken* |
 | `sock-unicast-works-below-ip` | **A reply unicast to the address being offered is deliverable below the IP layer**: an IP packet addressed to an address the client does not hold, in a frame addressed to the MAC it does, was accepted -- the server supplying the address resolution ARP cannot do. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *6.* |
 | `dhcp-broadcast-flag-not-permission` | **A client that sent `broadcast=false` in its BOOTP flags accepted a reply broadcast to `255.255.255.255`** in every one of seven successful transactions, so a clear BROADCAST flag is not permission to unicast. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *3.*, *4.* and *6.* |
-| `netns-capability-set` | **The capability set for serving many namespaces from one process**: `CAP_SYS_ADMIN` for `setns(CLONE_NEWNET)`, `CAP_NET_BIND_SERVICE` for port 67, `CAP_NET_RAW` for `AF_PACKET` and nothing else -- measured as a six-row matrix at uid 1000, with the two-network exchange then running unprivileged holding the first two. Opening `/var/run/netns/<ns>` needs no privilege at all. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *7. The capability set, and it is not root* |
+| `netns-capability-set` | **The capability set for serving many namespaces from one process**: `CAP_SYS_ADMIN` for `setns(CLONE_NEWNET)`, `CAP_NET_BIND_SERVICE` for port 67, `CAP_NET_RAW` for `AF_PACKET` and nothing else -- measured as a six-row matrix at uid 1000, with the two-network exchange then running unprivileged holding the first two. Opening `/var/run/netns/<ns>` needs no privilege at all. The same six rows were then measured again at uid 1000 against teneral itself, serving three networks across two namespaces, with the three capabilities read out of `/proc` rather than inferred from what was set; DNS alone across those namespaces needs the first two and not `CAP_NET_RAW`. | Observed, Linux 6.12 / CPython 3.13 and teneral | `linux-bridge-lab.md`, experiment 5 -> *7. The capability set, and it is not root*, and experiment 13 -> *The capability set, as six rows at uid 1000* |
 | `netns-held-fd-keeps-namespace` | **A held file descriptor keeps a deleted network namespace alive, with its interfaces**, after `ip netns del` has removed the name and the mount and the descriptor no longer resolves to a path. | Observed, Linux 6.12 / CPython 3.13 | `linux-bridge-lab.md`, experiment 5 -> *8. A held descriptor keeps a deleted namespace alive* |
 | `dhcp-reply-padded-to-bootp-minimum` | **Every reply is padded to the BOOTP minimum of 300 octets, and lengthened past it rather than truncated**: zero octets follow the end option up to 300 -- eight after an OFFER's nine options, twenty-six after an ACK to an INFORM's six, thirty-five after a NAK's three -- while an ACK that also carried the client's 22-octet host name was 316 octets with no padding at all. Measured over five replies of four kinds. | Observed, dnsmasq 2.91 | `linux-bridge-lab.md`, experiment 6 -> *Every reply is padded to three hundred octets* |
 | `dhcp-reply-names-itself-as-next-server` | **`siaddr` carries the server's own address in an OFFER and in an ACK, and is zero in a NAK**: `10.0.0.1` in an OFFER, in an ACK to a REQUEST and in an ACK to an INFORM, logged as `next server: 10.0.0.1`, and `0.0.0.0` in the one reply that refuses. | Observed, dnsmasq 2.91 | `linux-bridge-lab.md`, experiment 6 -> *Every reply names the server as the next server, except the one that refuses* |

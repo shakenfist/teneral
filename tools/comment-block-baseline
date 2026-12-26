@@ -34,5 +34,5 @@
 18 18 teneral-store/src/history.rs
 104 29 teneral-store/src/ops.rs
 28 28 teneral-store/src/schema.rs
-60 22 teneral/Cargo.toml
+38 19 teneral/Cargo.toml
 25 25 tools/release-version.sh

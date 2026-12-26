@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teneral_dns::hickory_server::Server;
-use teneral_dns::{Prefix, catalog_for};
+use teneral_dns::{Prefix, UpstreamSockets, catalog_for};
 use teneral_store::BindingStore;
 
 use crate::configure;
@@ -93,6 +93,42 @@ const AGREEMENTS: &[&str] = &["counts-match-sections", "answer-names-the-questio
 /// How long a reply may take before the case fails instead of hanging.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// Upstream sockets made where the rig is running.
+///
+/// A case runs in one namespace -- the container's -- so there is no
+/// second one for a query to leave by, and a handle on a namespace
+/// would be a handle on the one the rig is already in. What the
+/// daemon hands the front-end instead is a handle on the namespace the
+/// query arrived in; which namespace a socket ends up in is a kernel
+/// fact no case here can observe, and the lab is where it is measured.
+struct RigSockets;
+
+impl UpstreamSockets for RigSockets {
+    fn datagram(&self, local: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+        let socket = std::net::UdpSocket::bind(local)?;
+        socket.set_nonblocking(true)?;
+
+        tokio::net::UdpSocket::from_std(socket)
+    }
+
+    fn stream(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+    ) -> std::io::Result<tokio::net::TcpSocket> {
+        let socket = match server {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+
+        if let Some(bind) = bind {
+            socket.bind(bind)?;
+        }
+
+        Ok(socket)
+    }
+}
+
 /// teneral's answer to a captured query.
 struct Answer {
     /// The reply as it came off the socket.
@@ -129,6 +165,7 @@ async fn ask(configuration: &Configuration, query: &[u8]) -> Result<Answered, St
         &configuration.name,
         configuration.server_address,
         prefix,
+        &(Arc::new(RigSockets) as Arc<dyn UpstreamSockets>),
     )
     .await
     .map_err(|why| {

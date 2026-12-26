@@ -1099,15 +1099,20 @@ is the reference.
 | `--max-connections` | 256 | A connection is a task, so this is what stops an accept loop becoming unbounded memory. A daemon at the bound stops taking connections off the queue rather than accepting and idling them. |
 | `--heartbeat-seconds` | 15 | How soon a consumer notices a dead connection, against how much a quiet stream chatters. |
 | `--sweep-interval` | 86400 (a day) | How often lapsed leases are swept, in seconds. One interval sets two things that cannot be set apart: how soon a consumer is told an address was given up, and how long a client that has been away keeps getting its old address back. A day optimises for the second, because nothing in the store waits for the expiry event -- every read evaluates expiry against the clock -- while the lapsed row is the only source of address stability the daemon has. Lower it where a consumer needs expiries promptly and the stickiness does not matter. |
-| `--dhcp-interface` | none | An interface to serve DHCPv4 on, repeatable. It must already be attached to a network, under the namespace `root`, and an interface no network has claimed is a refusal to start rather than a warning. With none given the daemon serves no DHCP, binds no privileged port and opens no socket below the IP layer. Naming the interfaces is deliberate: a daemon that served every attachment the store held would have turned a configuration write into a privileged action. |
+| `--dhcp-interface` | none | An interface to serve DHCPv4 on, repeatable, written `<namespace>/<ifname>` or as a bare name for the namespace `root`, which is where an interface in no namespace of its own is attached. It must already be attached to a network, and a pair no network has claimed is a refusal to start rather than a warning, as is a namespace that does not exist. With none given the daemon serves no DHCP, binds no privileged port and opens no socket below the IP layer. Naming the interfaces is deliberate: a daemon that served every attachment the store held would have turned a configuration write into a privileged action. |
 | `--dhcp-port` | 67 | The port DHCPv4 is served on. The protocol's, and a client cannot be told to use another, so this exists for a test that needs a port an unprivileged process may bind rather than as a second place to configure a deployment. |
+| `--dns-interface` | none | An interface to serve DNS on, repeatable, with the same `<namespace>/<ifname>` form, the same bare-name meaning of `root` and the same refusals as `--dhcp-interface`. With none given the daemon serves no DNS and binds no port. Forwarded queries leave by the namespace they arrived in; [DNS](dns.md) has the rest. |
+| `--dns-port` | 53 | The port DNS is served on, for UDP and TCP alike. A client cannot be told to use another, so this exists for a test that needs a port an unprivileged process may bind. |
 
 All numeric flags must be at least 1, and an interval further ahead than this
 machine's monotonic clock can name is refused by name before the daemon creates
 anything. The daemon stops cleanly on `SIGINT` and
 `SIGTERM`: it stops accepting, tells every open stream it is stopping, waits up
 to five seconds for connections to finish with the store, and then closes the
-store. It logs one line per message to standard error and uses no logging
+store. It exits zero when it was asked to stop that way, and non-zero when it
+stopped because it had no served network left -- a daemon that gave up on its
+sockets is not a daemon that finished, and the status is what a unit with
+`Restart=on-failure` acts on. It logs one line per message to standard error and uses no logging
 framework; capturing and filtering that is left to whatever runs the daemon.
 A timer sweeps lapsed leases every `--sweep-interval` seconds, writing one
 expiry event per lease it removes and one log line per network it removed

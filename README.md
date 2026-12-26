@@ -16,9 +16,10 @@ who.
 licence gates, its CI lanes and the differential rig, and the
 binding store every front-end will read is built, and so is the
 control API over it, served by a daemon, and so are the DHCPv4 and
-DNS front-ends. What is not built is TFTP, the metadata service, the
-namespace datapath, and the packaging and web interface that would
-make this a deployment rather than a pair of libraries. See the
+DNS front-ends and the datapath that serves each of them inside a
+network namespace of its own. What is not built is TFTP, the metadata
+service, and the packaging and web interface that would make this a
+deployment rather than a pair of libraries. See the
 [implementation plan](https://github.com/shakenfist/teneral/blob/develop/docs/plans/PLAN-teneral-implementation.md).
 
 ## Why
@@ -67,6 +68,10 @@ as addresses, the same mechanism serves instance metadata.
 - [The DNS front-end](https://github.com/shakenfist/teneral/blob/develop/docs/dns.md)
   -- what is answered authoritatively and what is forwarded, how a
   name gets into a zone, how to run it, and the limits.
+- [The namespace datapath](https://github.com/shakenfist/teneral/blob/develop/docs/namespaces.md)
+  -- how one process serves networks in different network
+  namespaces: naming one, the thread that owns it, the capability
+  set, and what it refuses.
 - [Provenance](https://github.com/shakenfist/teneral/blob/develop/docs/provenance.md)
   -- where each behaviour came from, and why that question matters
   in an Apache-2.0 project that reimplements GPL software.

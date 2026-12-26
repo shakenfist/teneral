@@ -79,10 +79,54 @@ use tokio::net::UdpSocket;
 
 use crate::catalog_for;
 use crate::prefix::Prefix;
+use crate::runtime::UpstreamSockets;
 
 /// Distinguishes the directories of tests running at the same time in
 /// the same process.
 static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// Upstream sockets made where the test is running.
+///
+/// These tests have one namespace, which is whichever one the build
+/// container is in, so "the namespace the query arrived in" and "the
+/// namespace this thread is in" are the same thing here and a handle
+/// on a namespace would be a handle on that one. What a namespace
+/// actually changes is a kernel fact no test running under
+/// `--network none` can observe, and the lab is where it is proved;
+/// this exists so that a test can ask for the stub upstream it bound
+/// itself.
+pub(crate) struct LocalSockets;
+
+impl UpstreamSockets for LocalSockets {
+    fn datagram(&self, local: SocketAddr) -> std::io::Result<UdpSocket> {
+        let socket = std::net::UdpSocket::bind(local)?;
+        socket.set_nonblocking(true)?;
+
+        UdpSocket::from_std(socket)
+    }
+
+    fn stream(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+    ) -> std::io::Result<tokio::net::TcpSocket> {
+        let socket = match server {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+
+        if let Some(bind) = bind {
+            socket.bind(bind)?;
+        }
+
+        Ok(socket)
+    }
+}
+
+/// The socket source every catalog in these tests is built with.
+pub(crate) fn local_sockets() -> Arc<dyn UpstreamSockets> {
+    Arc::new(LocalSockets) as Arc<dyn UpstreamSockets>
+}
 
 /// The first network.
 pub(crate) const ALPHA: &str = "alpha";
@@ -392,6 +436,23 @@ impl Lab {
             .expect("a forwarded name");
     }
 
+    /// One network's catalog, as a served interface in it would have.
+    ///
+    /// The one place in these tests that names the four things a
+    /// catalog is built from, so that a test which only wants one
+    /// says which network and nothing else -- and so that a fifth
+    /// thing arriving is one edit here rather than one per test.
+    pub(crate) async fn catalog(&self, network: &str) -> crate::Result<Catalog> {
+        catalog_for(
+            &self.store(),
+            network,
+            SERVER_ADDRESS,
+            prefix(),
+            &local_sockets(),
+        )
+        .await
+    }
+
     /// Both networks served at once, each on a socket of its own.
     ///
     /// One catalog and one server per network, which is the arrangement
@@ -400,18 +461,8 @@ impl Lab {
     /// the whole of the isolation mechanism under test.
     pub(crate) async fn serve(&self) -> Served {
         Served {
-            alpha: Listener::new(
-                catalog_for(&self.store(), ALPHA, SERVER_ADDRESS, prefix())
-                    .await
-                    .expect("a catalog"),
-            )
-            .await,
-            beta: Listener::new(
-                catalog_for(&self.store(), BETA, SERVER_ADDRESS, prefix())
-                    .await
-                    .expect("a catalog"),
-            )
-            .await,
+            alpha: Listener::new(self.catalog(ALPHA).await.expect("a catalog")).await,
+            beta: Listener::new(self.catalog(BETA).await.expect("a catalog")).await,
         }
     }
 }

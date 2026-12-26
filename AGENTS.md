@@ -39,6 +39,18 @@ and each of them has already been decided:
   seems incidental.
 - **An interface in no network namespace is attached under the
   namespace `root`.** Not `/`, which the store refuses in a name.
+- **`setns` is called on one thread per namespace and never on a
+  runtime worker.** A worker that moved and did not move back poisons
+  every later task scheduled onto it, and no test can catch it,
+  because which worker a task lands on is not fixed. Every socket a
+  namespace needs is created on that namespace's own thread and
+  handed out as a descriptor; a question the kernel answers about the
+  *calling thread's* namespace -- `getifaddrs` is the one that
+  matters -- is asked on that thread too. Do not add an entry point
+  that runs a caller's code inside a namespace, and do not cache
+  anything network-shaped on a namespace handle: a namespace holds
+  several networks and they may be numbered identically. See
+  [docs/namespaces.md](docs/namespaces.md).
 - **There is no configuration file.** Teneral is configured
   through its API. This is load-bearing: it is what keeps the
   binding store the single source of truth, and it is what removed

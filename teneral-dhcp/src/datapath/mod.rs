@@ -3,7 +3,8 @@
 //! This is the layer the repository's own tests cannot reach, and
 //! everything above it is arranged so that what is lost is as small as
 //! it can be made. `make test` runs as an unprivileged uid with no
-//! added capabilities: it cannot open a socket below the IP layer, and
+//! added capabilities, in a network namespace of its own: it cannot
+//! open a socket below the IP layer, it cannot enter a namespace, and
 //! it has one interface, which is loopback. So nothing here decides
 //! what a client is told. What it decides is where the bytes go, and
 //! that is measured in a lab with a real client rather than asserted
@@ -26,9 +27,11 @@
 //! than cut down to a well-formed one; that naming the egress in a
 //! message produces a message the kernel accepts; that the address and
 //! prefix an answer is derived from come out of one address and are
-//! refused when there are none or several; and the whole of how a
-//! reply is addressed, which is a function of the reply and so needs
-//! no socket at all.
+//! refused when there are none or several; the whole of the protocol a
+//! namespace's own thread answers over, driven by a thread that enters
+//! no namespace, that call being the one line here nothing can reach;
+//! and the whole of how a reply is addressed, which is a function of
+//! the reply and so needs no socket at all.
 //!
 //! # One interface, two sockets
 //!
@@ -52,12 +55,14 @@
 mod error;
 mod frame;
 mod interface;
+mod namespace;
 mod receive;
 mod send;
 mod socket;
 
 pub use error::{Error, Result};
-pub use interface::{ETHERNET_ADDRESS_BYTES, Interfaces};
+pub use interface::ETHERNET_ADDRESS_BYTES;
+pub use namespace::{Namespace, Namespaces};
 pub use receive::{Arrived, ReceiveFailure, Receiver};
 // `Delivery` and the function that chooses one are public so that the
 // addressing of a reply can be read without a socket. The choice is
@@ -68,9 +73,11 @@ pub use receive::{Arrived, ReceiveFailure, Receiver};
 // may open the socket that would otherwise answer that.
 pub use send::{Delivery, Sender, delivery};
 
+use std::sync::Arc;
+
 use crate::wire::MAX_DATAGRAM_BYTES;
 use send::Served;
-use socket::{PacketSocket, Shared, UdpSocket};
+use socket::Shared;
 
 /// The namespace an interface that is in no namespace of its own is
 /// attached under.
@@ -115,43 +122,49 @@ const ETHERNET_PROTOCOL_IPV4: u16 = 0x0800;
 /// unparsed.
 pub const RECEIVE_BUFFER_BYTES: usize = MAX_DATAGRAM_BYTES + 1;
 
-/// Open the sockets one interface is served by.
+/// Open the sockets one interface is served by, inside the namespace
+/// it is in.
 ///
-/// In order: the datagram socket, told which interface it serves and
-/// then bound, because naming the interface after the bind does not
-/// move a socket that is already in the port's table; and the socket a
-/// frame leaves by. A failure carries the name of the call and the
-/// kernel's own errno, which is what distinguishes a missing
-/// capability from a port something else is already serving.
+/// Two steps, and where the line between them falls is the point.
+/// Every socket is created on that namespace's own thread, in order:
+/// the datagram socket, told which interface it serves and then bound,
+/// because naming the interface after the bind does not move a socket
+/// that is already in the port's table; and the socket a frame leaves
+/// by. A failure carries the name of the call and the kernel's own
+/// errno, which is what distinguishes a missing capability from a port
+/// something else is already serving.
 ///
-/// The interface's index is resolved here and kept, and that is not a
-/// front-end remembering state: the socket is bound to the interface
-/// by the same identity, so an index that went stale would be a socket
-/// that had stopped receiving anything. Everything an answer is
-/// *derived* from is read again for each request.
-pub fn open(namespace: &str, ifname: &str, port: u16) -> Result<(Receiver, Sender)> {
-    let interfaces = Interfaces::open()?;
-    let ifindex = interfaces.index_of(ifname)?;
-
-    let datagrams = UdpSocket::open()?;
-    datagrams.serve_only(ifname)?;
-    datagrams.bind(port)?;
-    let datagrams = Shared::new(datagrams);
-    let frames = PacketSocket::open()?;
+/// Registering the datagram socket with the runtime happens here,
+/// afterwards, because [`Receiver::new`] needs a runtime running and
+/// the namespace's thread is deliberately outside the runtime.
+///
+/// The interface's index is resolved on that thread and travels with
+/// the sockets, which is not a front-end remembering state: an index
+/// is only meaningful inside the namespace it was resolved in, and the
+/// socket is bound to the interface by the same identity, so an index
+/// that went stale would be a socket that had stopped receiving
+/// anything. Everything an answer is *derived* from is read again for
+/// each request -- and the address it is derived from is read on that
+/// thread too, which is why the receiving half keeps a share of the
+/// handle rather than a socket alone.
+pub fn open(namespace: &Arc<Namespace>, ifname: &str, port: u16) -> Result<(Receiver, Sender)> {
+    let sockets = namespace.sockets(ifname, port)?;
+    let datagrams = Shared::new(sockets.datagrams);
 
     let receiver = Receiver::new(
         datagrams.clone(),
-        Interfaces::open()?,
+        sockets.receiving,
+        Arc::clone(namespace),
         ifname.to_owned(),
-        ifindex,
+        sockets.ifindex,
     )?;
     let sender = Sender::new(
-        (datagrams, frames),
-        interfaces,
+        (datagrams, sockets.frames),
+        sockets.sending,
         Served {
-            namespace: namespace.to_owned(),
+            namespace: namespace.name().to_owned(),
             ifname: ifname.to_owned(),
-            ifindex,
+            ifindex: sockets.ifindex,
             port,
         },
     );

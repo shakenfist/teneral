@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teneral_api::{DnsCounters, Listener, ServerConfig};
+use teneral_dhcp::datapath::Namespaces;
 use teneral_store::{BindingStore, Retention, SqliteStore, SystemClock, TokenStore};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
 use crate::dhcp;
 use crate::dns;
 use crate::events;
+use crate::networks::Networks;
 use crate::sweep;
 
 type Failure = Box<dyn std::error::Error>;
@@ -31,20 +33,19 @@ pub(crate) fn log(message: &str) {
     eprintln!("teneral: {message}");
 }
 
-/// Wait for a served front-end's socket to fail, or forever where that
-/// front-end is not served.
+/// Wait for this daemon to have no network left to serve, or forever
+/// where it serves none to begin with.
 ///
-/// `None` is the daemon that was not asked to serve this protocol at
-/// all, and it waits forever so that the select below can hold an arm
-/// for each front-end without knowing which daemon it is.
+/// `None` is the daemon asked for neither front-end, and it waits
+/// forever so that the select below can hold the arm without knowing
+/// which daemon it is.
 ///
-/// Here rather than in either front-end, for the reason
-/// [`named_once`] is: both have one of these signals and
-/// the wait is the same wait, so a copy in each would be two, and a
-/// third front-end would copy whichever it read first. The signal
-/// itself is each front-end's own -- what has to have ended for it to
-/// fire differs, a DHCPv4 socket being a socket and a DNS server owning
-/// one -- and this only waits.
+/// Here rather than in either front-end, for the reason [`named_once`]
+/// is: what each of them loses is a network, the count of what is left
+/// is one count across both, and a copy of this in each would be two
+/// waits that could each stop a daemon the other was still serving on.
+/// What has ended differs between them -- a DHCPv4 socket being a
+/// socket and a DNS server owning one -- and this only waits.
 pub(crate) async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
     let Some(mut watcher) = watcher else {
         std::future::pending::<()>().await;
@@ -57,7 +58,7 @@ pub(crate) async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
             return;
         }
 
-        // Every sender gone means the service was dropped, which
+        // Every sender gone means the registry was dropped, which
         // happens when the daemon is already stopping. That is not a
         // failure to report, so this waits out whatever else is
         // stopping the daemon rather than claiming one.
@@ -67,25 +68,33 @@ pub(crate) async fn wait_for_failure(watcher: Option<watch::Receiver<bool>>) {
     }
 }
 
-/// Refuse a list that names an interface twice.
+/// Refuse a list that names one namespace's interface twice.
 ///
 /// Two sockets on one port and one interface is a conflict the kernel
 /// reports as a port already in use, which names neither the flag nor
 /// the interface that caused it. Checked over the whole list before
 /// anything is opened, so that the refusal comes before a socket does.
 ///
+/// The pair and not the bare name, because an interface is one only
+/// within its namespace: two namespaces each holding an `eth0` are two
+/// interfaces and the ordinary case here, and each socket names its
+/// own, so the kernel has nothing to object to. A repeat of the same
+/// pair is the conflict this exists for, and is still refused.
+///
 /// Here rather than in either front-end because both have the list and
 /// both have the conflict, and the flag it names is a parameter: two
 /// copies of this would be two chances for one of them to stop
 /// checking.
-pub(crate) fn named_once(flag: &str, interfaces: &[String]) -> Result<(), Failure> {
-    let mut seen: Vec<&str> = Vec::with_capacity(interfaces.len());
+pub(crate) fn named_once(flag: &str, interfaces: &[ServedInterface]) -> Result<(), Failure> {
+    let mut seen: Vec<(&str, &str)> = Vec::with_capacity(interfaces.len());
 
-    for ifname in interfaces {
-        if seen.contains(&ifname.as_str()) {
-            return Err(format!("{flag} {ifname} was given more than once").into());
+    for served in interfaces {
+        let pair = (served.namespace.as_str(), served.ifname.as_str());
+
+        if seen.contains(&pair) {
+            return Err(format!("{flag} {served} was given more than once").into());
         }
-        seen.push(ifname);
+        seen.push(pair);
     }
 
     Ok(())
@@ -108,7 +117,7 @@ pub fn run(runtime: Runtime, args: &ServeArgs) -> Result<(), Failure> {
     config.heartbeat = to_interval("--heartbeat-seconds", args.heartbeat_seconds)?;
     let sweep_every = to_interval("--sweep-interval", args.sweep_interval)?;
 
-    let store = runtime.block_on(serve(config, args, retention, sweep_every))?;
+    let (store, stopped) = runtime.block_on(serve(config, args, retention, sweep_every))?;
 
     // The order is the point, and it is why this is not left to the
     // end of scope. The listener has stopped accepting and every open
@@ -123,7 +132,31 @@ pub fn run(runtime: Runtime, args: &ServeArgs) -> Result<(), Failure> {
     drop(store);
 
     log("stopped");
-    Ok(())
+    outcome(stopped)
+}
+
+/// Why the daemon stopped.
+enum Stopped {
+    /// Because it was asked to, by SIGINT or SIGTERM.
+    Asked,
+    /// Because it had no network left to serve.
+    WithNothingLeft,
+}
+
+/// The status a stop deserves.
+///
+/// A daemon that gave up on the last network it served did not finish
+/// its work: `Restart=on-failure` restarts on the status and never on
+/// the log line, so success here is a process that stays down with
+/// nothing watching it. Being asked to stop is not a failure, however
+/// many networks were being served at the time.
+fn outcome(stopped: Stopped) -> Result<(), Failure> {
+    match stopped {
+        Stopped::Asked => Ok(()),
+        Stopped::WithNothingLeft => {
+            Err("no network could be served any longer; each loss is logged above".into())
+        }
+    }
 }
 
 /// Bind, open, announce and serve until asked to stop. Hands the store
@@ -134,7 +167,7 @@ async fn serve(
     args: &ServeArgs,
     retention: Retention,
     sweep_every: Duration,
-) -> Result<Arc<SqliteStore>, Failure> {
+) -> Result<(Arc<SqliteStore>, Stopped), Failure> {
     let store_path = args.store.as_path();
 
     // One set of DNS counters, held by the front-end that moves them
@@ -160,16 +193,30 @@ async fn serve(
 
     announce(&store, store_path, listener.path()).await?;
 
+    // One handle per namespace an interface is served in, held for as
+    // long as this daemon serves anything: the thread inside a
+    // namespace creates that namespace's sockets and is also where an
+    // address in it is read, so it outlives the binding rather than
+    // ending with it. Both front-ends are given the same registry,
+    // because a namespace serving DHCPv4 and DNS is one namespace.
+    let mut namespaces = Namespaces::new();
+
+    // One registry of served networks for both front-ends, because a
+    // network served DHCPv4 and DNS is one network: it is what decides
+    // which sockets a failure closes and when nothing is left to
+    // serve.
+    let networks = Networks::new();
+
     // After the store, because what may be served is what the store
     // says, and before anything is answered, because an interface that
     // cannot be served is a refusal to start rather than a daemon that
     // listens on a privileged port and answers nothing.
-    let dhcp = dhcp::start(&store, args).await?;
+    let dhcp = dhcp::start(&store, args, &mut namespaces, &networks).await?;
 
     // And DNS, after the same refusals and for the same reason: an
     // interface that cannot be served is a refusal to start rather
     // than a daemon holding port 53 and resolving nothing on it.
-    let dns = dns::start(&store, args, &dns_counters).await?;
+    let dns = dns::start(&store, args, &dns_counters, &mut namespaces, &networks).await?;
 
     // After every refusal above, so that a daemon which is not going
     // to come up has not started a timer holding a handle on the
@@ -179,26 +226,19 @@ async fn serve(
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    // Pends forever when no interface is served, so that the daemon
-    // without DHCP waits on exactly what it waited on before.
-    let dhcp_failed = dhcp.as_ref().map(dhcp::Service::failed);
-    // The same for DNS, and the same wait: it resolves only when a
-    // served server ended without being asked to, and pends forever
-    // for a daemon serving no DNS.
-    let dns_failed = dns.as_ref().map(dns::Service::failed);
+    // Pends forever when no network is served, so that the daemon
+    // asked for neither front-end waits on exactly what it waited on
+    // before. One arm for both of them: each front-end's failures are
+    // losses of networks, and a network is gone when every socket
+    // serving it is.
+    let nothing_left = networks.exhausted();
     let stop = async move {
         tokio::select! {
             _ = interrupt.recv() => log("stopping on SIGINT"),
             _ = terminate.recv() => log("stopping on SIGTERM"),
-            _ = wait_for_failure(dhcp_failed) => log(
-                "stopping: a socket DHCPv4 was served on can no longer be read, and a daemon \
-                 that holds the protocol's port while answering nothing on it is worse than one \
-                 that stopped",
-            ),
-            _ = wait_for_failure(dns_failed) => log(
-                "stopping: a server DNS was served on has ended, and a daemon that goes on \
-                 handing out leases naming itself as the resolver while it answers no queries is \
-                 worse than one that stopped",
+            _ = wait_for_failure(nothing_left) => log(
+                "stopping: no network is served any longer, and a daemon that holds the \
+                 protocol's port while answering nothing on it is worse than one that stopped",
             ),
         }
     };
@@ -206,6 +246,15 @@ async fn serve(
     let bindings: Arc<dyn BindingStore> = Arc::clone(&store) as Arc<dyn BindingStore>;
     let tokens: Arc<dyn TokenStore> = Arc::clone(&store) as Arc<dyn TokenStore>;
     listener.serve(bindings, tokens, stop).await?;
+
+    // Read here rather than in the arm above, because what the exit
+    // status answers is whether anything was still being served when
+    // this daemon stopped, and the stops below are not losses.
+    let stopped = if networks.is_exhausted() {
+        Stopped::WithNothingLeft
+    } else {
+        Stopped::Asked
+    };
 
     // The sweeper and the sockets before the store, and before the
     // wait below. Each of those tasks holds a handle on the store, so
@@ -231,7 +280,7 @@ async fn serve(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    Ok(store)
+    Ok((store, stopped))
 }
 
 /// Say what this daemon is serving.
@@ -328,4 +377,82 @@ fn to_interval(flag: &str, seconds: u64) -> Result<Duration, Failure> {
     }
 
     Ok(interval)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stopped, named_once, outcome};
+    use crate::cli::ServedInterface;
+
+    /// The flag these are all about, named as an operator wrote it.
+    const FLAG: &str = "--dhcp-interface";
+
+    fn served(pairs: &[(&str, &str)]) -> Vec<ServedInterface> {
+        pairs
+            .iter()
+            .map(|(namespace, ifname)| ServedInterface {
+                namespace: (*namespace).to_owned(),
+                ifname: (*ifname).to_owned(),
+            })
+            .collect()
+    }
+
+    /// Two networks, each with an interface called `eth0` in a
+    /// namespace of its own: two interfaces, two sockets, and each
+    /// socket names its own, so there is no conflict for the kernel to
+    /// report. Refusing this would make the configuration this phase
+    /// exists for unserveable.
+    #[test]
+    fn two_namespaces_may_each_hold_one_interface_name() {
+        assert!(named_once(FLAG, &served(&[("ns-gw1", "eth0"), ("ns-gw2", "eth0")])).is_ok());
+    }
+
+    /// The conflict this check exists for, which the kernel reports as
+    /// a port already in use and names neither the flag nor the
+    /// interface for.
+    #[test]
+    fn one_pair_twice_is_refused_naming_the_flag() {
+        let refused = named_once(FLAG, &served(&[("ns-gw1", "eth0"), ("ns-gw1", "eth0")]))
+            .expect_err("a repeated pair");
+
+        assert_eq!(
+            refused.to_string(),
+            "--dhcp-interface ns-gw1/eth0 was given more than once"
+        );
+    }
+
+    /// `eth0` and `root/eth0` are two spellings of one attachment, so
+    /// the pair they parse to is what the check compares and the
+    /// refusal reads as the operator wrote it.
+    #[test]
+    fn the_two_spellings_of_an_unnamespaced_interface_are_one_pair() {
+        let refused = named_once(FLAG, &served(&[("root", "eth0"), ("root", "eth0")]))
+            .expect_err("a repeated pair");
+
+        assert_eq!(
+            refused.to_string(),
+            "--dhcp-interface eth0 was given more than once"
+        );
+    }
+
+    /// A daemon asked to stop and stopping is not a failure, which is
+    /// the half of the exit status a service manager reads on every
+    /// ordinary restart.
+    #[test]
+    fn a_daemon_asked_to_stop_succeeded() {
+        assert!(outcome(Stopped::Asked).is_ok());
+    }
+
+    /// And the half that was wrong: a daemon which gave up on every
+    /// network it served reported success, so `Restart=on-failure`
+    /// left it down.
+    #[test]
+    fn a_daemon_that_lost_every_network_failed() {
+        let failure = outcome(Stopped::WithNothingLeft).expect_err("a daemon that gave up");
+
+        assert_eq!(
+            failure.to_string(),
+            "no network could be served any longer; each loss is logged above"
+        );
+    }
 }

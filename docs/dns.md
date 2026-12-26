@@ -7,13 +7,13 @@ cited to an RFC section or a measured row in
 [provenance.md](provenance.md); where this page names a row, that row
 is the evidence and this page is only the summary.
 
-The front-end serves DNS on named interfaces of one host, in no
-network namespace, answering every query from the network that claimed
-the interface the query arrived on. It is authoritative for the
-suffixes that network publishes and for the reverse names of the
-addresses that interface serves; everything else it either forwards to
-that network's own resolvers or refuses. It reads the binding store
-and writes nothing at all.
+The front-end serves DNS on named interfaces of one host, each in its
+own network namespace or in none, answering every query from the
+network that claimed the interface the query arrived on. It is
+authoritative for the suffixes that network publishes and for the
+reverse names of the addresses that interface serves; everything else
+it either forwards to that network's own resolvers or refuses. It
+reads the binding store and writes nothing at all.
 
 It does not do DNSSEC, AAAA, zone transfer, DNS over TLS or DNS over
 HTTPS, and it answers three record types in a zone: address records,
@@ -61,7 +61,9 @@ So the store read is the cost, and it is ample for the networks this
 serves; the in-zone miss is the figure to watch if anything ever needs
 tens of thousands of queries a second, and a per-network cache
 invalidated by the control API's own cursor is the lever that exists
-if it does.
+if it does. Those figures were taken on faster hardware than the
+namespaced lab's; [the cost table](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
+holds the current ones, 2930 and 1578 for the same two operations.
 
 One query opens one view of the store and asks it two or three
 questions. The view is what makes the answers agree with each other: a
@@ -70,6 +72,17 @@ a change and a lifetime from after it, and nothing in the bytes would
 say so. If the store will not answer, the reply is SERVFAIL and the
 daemon logs it, because "this name does not exist" and "I could not
 find out" are different statements and only one of them is true.
+
+What that view costs is a thread, created for the query and joined
+when the answer goes out, and how many exist at once is set by the
+clients rather than by the operator: the DHCPv4 front-end answers one
+datagram at a time per socket and so cannot hold more views than it
+serves interfaces, and this one has no such limit. The lab has
+measured 81 live at once under three clients, against the 64 the
+diagnostics report as the bound -- a bound that covers the control
+plane's views and not these. The numbers, and the point at which they
+would argue for a different store, are in [the binding store
+page](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer).
 
 ### One catalog per network, and the socket is what picks it
 
@@ -177,6 +190,30 @@ host can reach, configured by nobody.
 Each resolver is reached on port 53, over UDP and TCP both, UDP first,
 so that an answer which does not fit a datagram can be re-asked over
 TCP rather than handed to the client truncated.
+
+**A forwarded query leaves by the namespace it arrived in, and the
+configured address does not say which resolver that is.** Every network
+namespace has a loopback of its own, so `127.0.0.1:53` in three
+namespaces is three sockets belonging to three resolvers
+(`netns-loopback-is-per-namespace`), and the only thing that decides
+which of them a query reaches is the namespace its own socket was
+created in. Teneral therefore creates every upstream socket through
+the thread inside the arrival interface's namespace, as it creates the
+sockets it answers on -- one socket per query, because that is when the
+resolver asks for one. A daemon that let the library create those
+sockets would create them wherever its runtime happened to be polling,
+which is the daemon's namespace rather than the network's: three
+networks configured with three different resolvers at one address
+would all reach the daemon's, and a resolver listening at the
+configured address inside the network's own namespace would be asked
+nothing. That is a cross-network leak rather than a failure to
+forward, and there is no fallback behind it.
+
+Such a socket is bound to an address and named for no interface,
+unlike the sockets a query is answered on. What it reaches follows
+from the routes inside the namespace, and a namespace with no uplink
+has only its own loopback; naming the served interface would put that
+loopback out of reach.
 
 **One forwarder, and therefore one resolver cache, per network, never
 shared.** That cache is this front-end's one piece of dangerous shared
@@ -897,16 +934,20 @@ bound and no port is held.
 That one and no others, which is **one less than the DHCPv4 front-end
 needs**: there is no socket below the IP layer here, because a query
 arrives from a client that already has an address, so there is no
-`CAP_NET_RAW`. `CAP_SYS_ADMIN` is what serving a network namespace
-will need and is not needed here. Teneral was run in the lab serving
-two overlapping networks from one process, as an unprivileged uid
-holding `cap_net_bind_service` and nothing else.
+`CAP_NET_RAW`. `CAP_SYS_ADMIN` is needed as well where any interface
+is named with a namespace, which is what `setns` needs and the only
+thing it is needed for, and it is broad and effectively root-equivalent,
+unlike `CAP_NET_BIND_SERVICE`; see [the namespace
+datapath](namespaces.md#what-privilege-this-needs). Teneral was run in
+the lab serving two overlapping networks from one process, as an
+unprivileged uid holding `cap_net_bind_service` and nothing else.
 
 By hand, with the interface already configured with exactly one IPv4
 address:
 
 ```
-# Grant the binary the one capability, once.
+# Grant the binary the one capability, once. Add cap_sys_admin to
+# serve an interface inside a namespace.
 sudo setcap cap_net_bind_service+ep /path/to/teneral
 
 teneral serve --store /var/lib/teneral/store.sqlite \
@@ -971,10 +1012,16 @@ reports a dead socket only to whoever awaits the server, and a server's
 wait ends only when every socket it owns has ended, so one server
 holding both would leave a dead UDP socket unnoticed while the listener
 lived. A server that ends when nobody asked it to stop is a failure and
-stops the daemon, with a message naming the transport, the interface
-and the network, as a dead DHCPv4 socket does: a daemon that keeps
-handing out leases naming itself as the resolver while no resolver is
-running is worse than one that stopped. An ordinary `SIGTERM` is
+stops that network, with a message naming the transport, the
+interface, the namespace and the network, as a dead DHCPv4 socket
+does: a daemon that keeps handing out leases naming itself as the
+resolver while no resolver is running is worse than one that stopped.
+What stops is the network and not the process, because one process
+serves many of them: that network's sockets are closed -- both
+transports, and its DHCPv4 socket with them -- and every other network
+goes on being answered. When the last served network has gone the
+daemon stops, and exits non-zero, that being the point at which the
+same sentence is true of the whole process. An ordinary `SIGTERM` is
 unchanged and silent about sockets.
 
 **The failure is noticed at the next read of the socket, not when it
@@ -1027,7 +1074,7 @@ costs.
 | **An Extended DNS Error on a refusal** | The reference's REFUSED carries an EDNS Extended DNS Error of 14, "Not Ready", which tells a client *why* it was refused. Teneral sends the bare REFUSED, and the reason is the library rather than the choice: its EDNS option type has no variant for an extended error, and the response's EDNS record is assembled inside its own request handling where a zone handler cannot reach. A refusal is therefore not diagnosable from the wire. |
 | **The recursion-available bit on an authoritative answer** | RFC 1035 section 4.1.1 defines `ra` as denoting whether recursive query support is available *in the name server*, which is a property of the server and not of the answer. Teneral sets it only on an answer its forwarder produced, so a network that really will recurse still clears the bit on every answer out of its own zone, which is untrue -- and a stub resolver entitled to believe it could stop asking teneral for any name outside the zone. **This is a defect and not a choice.** It is blocked on the same thing the Extended DNS Error is: the library builds the response header inside its own request handling, and a zone handler returns a lookup result and never sees it. One piece of work would close both. The differential corpus keeps `ra` in its divergent list, so the day it becomes settable a case fails and says so. |
 | **A reverse answer for the apex NS host** | `ns.<suffix>` is answered forward, from the arrival interface's address, and has no PTR of its own: the reverse side reads rows and this name is not one. A network publishing two zones derives two of these hosts for one address with nothing to choose between them, so the alternative is a reverse answer naming a host nobody configured. Costs a resolver that validates a delegation by reverse lookup the confirmation it was after; the forward answer, which is what following an NS record needs, is there. |
-| **A network namespace** | Every served interface is in no namespace, attached under `root`. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- so the variation changes where a socket is made and nothing else. |
+| **A network namespace** | A served interface may be in a network namespace of its own, named to `--dns-interface` as `<namespace>/<ifname>`; one named bare is attached under `root`, which is the namespace that is not entered. The sockets are created by this daemon's own code and handed to the server already bound, which is the seam a namespace needs -- entering one is a per-thread operation around a bare `bind` -- but it is not the whole of what a namespace costs. `setns` moves a thread, and a question answered in the asking thread's namespace rather than through a socket has to be asked of a thread that is in the right one: the address and prefix an answer is derived from is such a question, because `getifaddrs` opens a netlink socket of its own for each call. The socket a *forwarded* query leaves by is the third such question and was the costliest to get wrong, for the reason [forwarding](#what-is-answered-and-what-is-forwarded) gives. So the variation is a thread per namespace that creates every socket and goes on answering, not a change to where `bind` is called. The whole of it is [the namespace datapath](namespaces.md). |
 
 ## Where this was measured
 

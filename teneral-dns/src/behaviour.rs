@@ -27,11 +27,10 @@ use hickory_server::zone_handler::{
 };
 use teneral_store::BindingStore;
 
-use crate::catalog_for;
 use crate::test_support::{
     AA, ALPHA, ALPHA_ADDRESS, ALPHA_UPSTREAM_ANSWER, BETA, BETA_ADDRESS, BETA_UPSTREAM_ANSWER,
     LABEL, LEASE_SECONDS, Lab, NAME, NOERROR, NXDOMAIN, OUTSIDE, QR, RA, RD, REFUSED, Reply,
-    SERVER_ADDRESS, SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator, prefix,
+    SERVER_ADDRESS, SUFFIX, StubUpstream, UPSTREAM_TTL, ZONE_TTL, bind_serving, operator,
     reply_from,
 };
 
@@ -2294,7 +2293,7 @@ async fn the_names_a_zone_derives_fit_the_room_the_store_leaves() {
     // leaves is ever too little, or if a name longer than
     // `hostmaster.` is derived here without widening it -- rather than
     // an interface that stops being served for a zone the API took.
-    catalog_for(&lab.store(), ALPHA, SERVER_ADDRESS, prefix())
+    lab.catalog(ALPHA)
         .await
         .expect("a catalog for the longest zone the store accepts");
 }

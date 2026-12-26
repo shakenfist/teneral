@@ -47,7 +47,7 @@
 use std::sync::Arc;
 
 use teneral_dhcp::datapath::{
-    self, Interfaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
+    self, Namespace, Namespaces, RECEIVE_BUFFER_BYTES, ReceiveFailure, Receiver, Sender,
 };
 use teneral_dhcp::decide::{Arrival, Decider, domain_choice};
 use teneral_dhcp::wire;
@@ -55,7 +55,8 @@ use teneral_store::{BindingStore, SqliteStore};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
+use crate::networks::{Networks, Serving};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -74,28 +75,11 @@ const FAILURES_BEFORE_THE_SOCKET_IS_BLAMED: u32 = 64;
 pub struct Service {
     /// Told once, read by every task.
     stop: watch::Sender<bool>,
-    /// Set by a task whose socket can no longer be read.
-    ///
-    /// Shared rather than cloned per task because a `watch` sender is
-    /// not clonable, and every task needs to be able to say this.
-    failed: Arc<watch::Sender<bool>>,
     /// One task per served interface.
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Service {
-    /// Watch for a socket this service can no longer serve on.
-    ///
-    /// The daemon selects on this beside its signals, because a
-    /// process holding the protocol's port and answering nothing on it
-    /// is the state this module's startup refusals exist to prevent --
-    /// and reaching that state while running is no better than
-    /// starting in it. Stopping hands the operator's supervisor
-    /// something it can act on.
-    pub fn failed(&self) -> watch::Receiver<bool> {
-        self.failed.subscribe()
-    }
-
     /// Stop serving, and wait for every socket to be closed.
     ///
     /// Returns only when each task has returned, which is when its
@@ -118,7 +102,12 @@ impl Service {
 ///
 /// `None` when no interface was named, which is the case in which this
 /// daemon is what it was before DHCP existed.
-pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<Service>, Failure> {
+pub async fn start(
+    store: &Arc<SqliteStore>,
+    args: &ServeArgs,
+    namespaces: &mut Namespaces,
+    networks: &Arc<Networks>,
+) -> Result<Option<Service>, Failure> {
     if args.dhcp_interface.is_empty() {
         return Ok(None);
     }
@@ -126,26 +115,29 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
     named_once("--dhcp-interface", &args.dhcp_interface)?;
 
     let (stop, _) = watch::channel(false);
-    let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(args.dhcp_interface.len());
 
-    for ifname in &args.dhcp_interface {
-        let (receiver, sender) = open(store, ifname, args.dhcp_port).await?;
+    for ServedInterface { namespace, ifname } in &args.dhcp_interface {
+        // A namespace that cannot be entered -- one that does not
+        // exist being the ordinary cause -- is a refusal to start that
+        // names it, for the reason an interface no network has claimed
+        // is one: the alternative is a daemon holding the protocol's
+        // port while answering nothing on that link.
+        let entered = namespaces.enter(namespace).map_err(|error| {
+            format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+        })?;
+        let (receiver, sender, network) = open(store, &entered, ifname, args.dhcp_port).await?;
         let decider = Decider::new(Arc::clone(store) as Arc<dyn BindingStore>, sender);
 
         tasks.push(tokio::spawn(answer_on(
             receiver,
             decider,
+            networks.serving(&network),
             stop.subscribe(),
-            Arc::clone(&failed),
         )));
     }
 
-    Ok(Some(Service {
-        stop,
-        failed,
-        tasks,
-    }))
+    Ok(Some(Service { stop, tasks }))
 }
 
 /// Check one interface, open its sockets, and say what it will answer
@@ -154,16 +146,23 @@ pub async fn start(store: &Arc<SqliteStore>, args: &ServeArgs) -> Result<Option<
 /// Everything in the line this logs is read here rather than
 /// remembered: the network from the attachment, the lease time from
 /// that network, and the address and prefix from the interface itself.
+/// The network comes back with the sockets, because it is what a
+/// failure on one of them is a failure of.
 async fn open(
     store: &Arc<SqliteStore>,
+    entered: &Arc<Namespace>,
     ifname: &str,
     port: u16,
-) -> Result<(Receiver, Sender), Failure> {
-    let namespace = datapath::UNNAMESPACED;
+) -> Result<(Receiver, Sender, String), Failure> {
+    let namespace = entered.name();
     let attachment = store
         .interface_owner(namespace, ifname)
         .await
-        .map_err(|error| format!("asking which network has claimed {ifname}: {error}"))?
+        .map_err(|error| {
+            format!(
+                "asking which network has claimed {ifname} in the namespace {namespace}: {error}"
+            )
+        })?
         .ok_or_else(|| {
             format!(
                 "no network has claimed the interface {ifname} in the namespace {namespace}; \
@@ -181,7 +180,7 @@ async fn open(
         .map_err(|error| format!("reading the network {}: {error}", attachment.network))?
         .ok_or_else(|| {
             format!(
-                "the network {} claims {ifname} and no longer exists",
+                "the network {} claims {ifname} in the namespace {namespace} and no longer exists",
                 attachment.network
             )
         })?;
@@ -201,12 +200,15 @@ async fn open(
 
     // The interface before the sockets, so that an interface nothing
     // can be derived from is refused without a privileged port having
-    // been bound on it.
-    let facts = Interfaces::open()
-        .and_then(|interfaces| interfaces.facts(ifname))
-        .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
-    let (receiver, sender) = datapath::open(namespace, ifname, port)
-        .map_err(|error| format!("serving DHCPv4 on {ifname}: {error}"))?;
+    // been bound on it. Asked of the namespace, because the kernel
+    // answers this one about whichever namespace the asking thread is
+    // in and this one is the daemon's.
+    let facts = entered.facts(ifname).map_err(|error| {
+        format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let (receiver, sender) = datapath::open(entered, ifname, port).map_err(|error| {
+        format!("serving DHCPv4 on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     log(&format!(
         "serving DHCPv4 on {ifname} in the namespace {namespace}: network {}, address {}/{}, \
@@ -217,10 +219,10 @@ async fn open(
         network.lease_seconds,
     ));
 
-    Ok((receiver, sender))
+    Ok((receiver, sender, attachment.network))
 }
 
-/// Read one interface's socket until the daemon stops.
+/// Read one interface's socket until its network stops being served.
 ///
 /// One datagram at a time: the request being decided holds a view of
 /// the store, and reading the next datagram before this one is
@@ -229,16 +231,24 @@ async fn open(
 async fn answer_on(
     receiver: Receiver,
     decider: Decider<Sender>,
+    serving: Serving,
     mut stop: watch::Receiver<bool>,
-    failed: Arc<watch::Sender<bool>>,
 ) {
     let mut buffer = Vec::with_capacity(RECEIVE_BUFFER_BYTES);
     let mut consecutive = 0_u32;
+    // A receiver of this task's own, so that waiting on it leaves the
+    // handle free to report with.
+    let mut network_stopped = serving.stopping();
 
     loop {
         let arrived = tokio::select! {
             arrived = receiver.receive(&mut buffer) => arrived,
             _ = stop.changed() => return,
+            // Another of this network's sockets failed, and this one
+            // closes with it: what the rule below protects is a
+            // network, and half a network served is a client handed an
+            // address by a daemon that no longer resolves for it.
+            _ = network_stopped.wait_for(|stopped| *stopped) => return,
         };
 
         match arrived {
@@ -253,28 +263,32 @@ async fn answer_on(
             Err(failure) if after(&failure, consecutive) == Cost::TheDatagram => {
                 consecutive += 1;
                 log(&format!(
-                    "a datagram on {} was dropped rather than answered: {failure}",
-                    receiver.ifname()
+                    "a datagram on {} in the namespace {} was dropped rather than answered: \
+                     {failure}",
+                    receiver.ifname(),
+                    receiver.namespace()
                 ));
             }
             // The socket cannot be read, or has failed this way so
             // many times in a row that the classification above is
             // not describing what is happening. Either way this
             // process is holding the protocol's port on a link it can
-            // no longer answer on, so it stops rather than staying up
-            // as a server that listens and says nothing.
+            // no longer answer on, so it gives up that network rather
+            // than staying up as a server that listens and says
+            // nothing on it. The port is held one interface at a time,
+            // which is why the other networks go on being served.
             Err(failure) => {
                 log(&format!(
-                    "reading a datagram on {}: {failure}; DHCPv4 can no longer be served \
-                     on it, and this daemon is stopping rather than holding the port \
-                     without answering",
-                    receiver.ifname()
+                    "reading a datagram on {} in the namespace {} in the network {}: {failure}; \
+                     DHCPv4 can no longer be served on it, so this network's sockets are closed \
+                     rather than holding the port without answering, and the daemon goes on \
+                     serving its other networks",
+                    receiver.ifname(),
+                    receiver.namespace(),
+                    serving.name()
                 ));
 
-                // A send with no receivers is the daemon already
-                // shutting down for its own reasons, which is the
-                // outcome this was asking for.
-                let _ = failed.send(true);
+                serving.lost();
 
                 return;
             }
@@ -346,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_that_cannot_be_read_costs_the_daemon() {
+    fn a_socket_that_cannot_be_read_costs_its_network() {
         // EBADF, written as its number because this crate has no
         // libc dependency and one for a test would be a dependency
         // the whole binary carries.
@@ -425,7 +439,7 @@ mod tests {
 enum Cost {
     /// The datagram in hand. Serving continues.
     TheDatagram,
-    /// The socket, and so this daemon.
+    /// The socket, and so the network it was serving.
     TheSocket,
 }
 
@@ -485,6 +499,12 @@ fn answerable<'a>(arrived_on: Option<&'a str>, served: &str) -> Answerable<'a> {
 
 /// Answer one datagram, or say why it was not answered.
 async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, datagram: &[u8]) {
+    // Every line below names it, because an interface name is one only
+    // within its namespace: two namespaces each holding an `eth0` make
+    // an unqualified name in a log something an operator cannot act
+    // on.
+    let namespace = receiver.namespace();
+
     // The name the kernel has for the interface the datagram arrived
     // on, rather than the name this socket was opened with. The two
     // agree, the socket serving one interface, and asking is what
@@ -493,7 +513,8 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
     let named = receiver.name_of(ifindex);
     if let Err(error) = &named {
         log(&format!(
-            "a datagram arrived on interface {ifindex}, which has no name: {error}"
+            "a datagram arrived on interface {ifindex} in the namespace {namespace}, which has \
+             no name: {error}"
         ));
     }
     let named = named.ok();
@@ -505,8 +526,9 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Answerable::ArrivedNowhereNamed => return,
         Answerable::ArrivedElsewhere(name) => {
             log(&format!(
-                "a datagram that arrived on {name} reached the socket serving {}, and was \
-                 dropped rather than answered from the wrong network",
+                "a datagram that arrived on {name} reached the socket serving {} in the \
+                 namespace {namespace}, and was dropped rather than answered from the wrong \
+                 network",
                 receiver.ifname()
             ));
 
@@ -518,7 +540,7 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Ok(facts) => facts,
         Err(error) => {
             log(&format!(
-                "a request on {arrived_on} was not answered: {error}"
+                "a request on {arrived_on} in the namespace {namespace} was not answered: {error}"
             ));
 
             return;
@@ -529,15 +551,19 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
         Ok(request) => request,
         Err(refusal) => {
             log(&format!(
-                "a datagram on {arrived_on} was refused: {refusal}"
+                "a datagram on {arrived_on} in the namespace {namespace} was refused: {refusal}"
             ));
 
             return;
         }
     };
 
+    // The namespace the socket is in, which is what the attachment
+    // this request is answered from is keyed by along with the
+    // interface: a request answered under the wrong namespace would be
+    // answered from another network's configuration.
     let arrival = Arrival {
-        namespace: datapath::UNNAMESPACED,
+        namespace,
         ifname: arrived_on,
         server: facts,
     };
@@ -549,7 +575,7 @@ async fn answer(receiver: &Receiver, decider: &Decider<Sender>, ifindex: u32, da
             }
         }
         Err(error) => log(&format!(
-            "a request on {arrived_on} was not answered: {error}"
+            "a request on {arrived_on} in the namespace {namespace} was not answered: {error}"
         )),
     }
 }

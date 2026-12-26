@@ -1632,6 +1632,15 @@ one, and the step said so: a namespace datapath changes only
 syscall that `setns` can wrap, where an async bind inside the runtime
 could not be.
 
+**Correction, 2026-12-26.** The last sentence is wrong and was
+load-bearing. The hand-off is the seam it was taken to be, but it is
+not the whole change: `setns` moves a thread, and every read that
+follows the calling thread's namespace rather than a socket's has to
+be asked of a thread inside the right namespace. The address and
+prefix an answer is derived from is one such read, `getifaddrs`
+opening a netlink socket of its own for each call, so a namespace
+costs a thread that stays to answer rather than two wrapped `bind`s.
+
 All four diagnostics counters move, and the step checked them by
 mutation rather than by reading them once -- dropping an increment
 failed the test, and forcing the wrong-network predicate false made

@@ -24,11 +24,14 @@
 //! where one decider serves every socket and the network is a
 //! parameter it is passed.
 //!
-//! The sockets are created here and handed to the server already
-//! bound, which is the seam this shape exists for: creating a socket
-//! inside a network namespace and giving it to a runtime outside is
-//! then a change to [`bind_udp`] and [`bind_tcp`] and to nothing else.
-//! Nothing below this module ever creates a socket.
+//! The sockets are created inside the namespace the interface is in,
+//! on the thread that is in it, and reach this module already bound:
+//! [`bind_udp`] and [`bind_tcp`] register them with the runtime and
+//! create nothing. The namespace is not confined to that hand-over,
+//! though -- every read that follows the calling thread's namespace
+//! rather than the socket's has to be asked of that thread as well,
+//! and so does every socket a *forwarded* query leaves by, which
+//! [`NamespaceSockets`] is what hands the front-end.
 //!
 //! Each socket is bound to its interface by name as well as by
 //! address, and the lab is what established that it has to be. Two
@@ -42,7 +45,8 @@
 //! too: with two equally specific routes for one prefix, a reply sent
 //! from an unbound socket leaves by whichever route the kernel reached
 //! first, which for one of the two networks is the wrong link
-//! entirely. See [`bind_udp`].
+//! entirely. See [`Namespace::datagram`], which is where that order
+//! and the reasons for it are stated.
 //!
 //! # What is refused, and when
 //!
@@ -91,27 +95,27 @@
 //! leases naming itself as the resolver while no resolver is running
 //! is worse than one that stopped. A requested stop is not one.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use socket2::{Domain, Protocol, Socket, Type};
-
 use teneral_api::DnsCounters;
-use teneral_dhcp::datapath::{self, Interfaces};
+use teneral_dhcp::datapath::{Namespace, Namespaces};
 use teneral_dns::hickory_server::Server;
 use teneral_dns::hickory_server::net::runtime::Time;
 use teneral_dns::hickory_server::proto::op::ResponseCode;
 use teneral_dns::hickory_server::proto::rr::{LowerName, Name};
 use teneral_dns::hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use teneral_dns::hickory_server::zone_handler::Catalog;
-use teneral_dns::{Prefix, catalog_for};
+use teneral_dns::{Prefix, UpstreamSockets, catalog_for};
 use teneral_store::{BindingStore, SqliteStore};
 
-use crate::cli::ServeArgs;
+use crate::cli::{ServeArgs, ServedInterface};
+use crate::networks::{Networks, Serving};
 use crate::serve::{log, named_once};
 
 type Failure = Box<dyn std::error::Error>;
@@ -146,11 +150,6 @@ const REVERSE_NAME_SPACE: &str = "in-addr.arpa.";
 pub struct Service {
     /// Told once, read by every task.
     stop: watch::Sender<bool>,
-    /// Set by a task whose server ended without being asked to.
-    ///
-    /// Shared rather than cloned per task because a `watch` sender is
-    /// not clonable, and every task needs to be able to say this.
-    failed: Arc<watch::Sender<bool>>,
     /// One task per server: two for every served interface.
     tasks: Vec<JoinHandle<()>>,
 }
@@ -159,6 +158,8 @@ pub struct Service {
 struct Served {
     /// The served interface.
     ifname: String,
+    /// The namespace it is served in.
+    namespace: String,
     /// The network that claimed it.
     network: String,
     /// The server answering on the UDP socket.
@@ -176,6 +177,9 @@ struct Served {
 struct Label {
     /// The served interface.
     ifname: String,
+    /// The namespace it is served in, which is what says which `eth0`
+    /// a line naming one is about.
+    namespace: String,
     /// The network that claimed it.
     network: String,
     /// The transport of the socket the server owns.
@@ -183,16 +187,6 @@ struct Label {
 }
 
 impl Service {
-    /// Watch for a server that has stopped without being asked to.
-    ///
-    /// The daemon selects on this beside its signals, for the reason
-    /// the DHCPv4 front-end's is: a daemon whose resolver has died
-    /// but which goes on handing out leases that name it is the state
-    /// this front-end exists to prevent.
-    pub fn failed(&self) -> watch::Receiver<bool> {
-        self.failed.subscribe()
-    }
-
     /// Stop serving, and wait for every socket to be closed.
     ///
     /// Returns only when each server's task has ended, which is when
@@ -221,9 +215,13 @@ impl Service {
 async fn watch_server(
     mut server: Server<Handler>,
     label: Label,
+    serving: Serving,
     mut stop: watch::Receiver<bool>,
-    failed: Arc<watch::Sender<bool>>,
 ) {
+    // A receiver of this task's own, so that waiting on it leaves the
+    // handle free to report with.
+    let mut network_stopped = serving.stopping();
+
     tokio::select! {
         ended = server.block_until_done() => {
             let how = match ended {
@@ -232,28 +230,36 @@ async fn watch_server(
             };
 
             log(&format!(
-                "the {} server DNS was served on for {} in the network {} {how}; DNS can no \
-                 longer be served on it, and this daemon is stopping rather than handing out \
-                 leases that name a resolver which does not answer",
-                label.transport, label.ifname, label.network
+                "the {} server DNS was served on for {} in the namespace {} in the network {} \
+                 {how}; DNS can no longer be served on it, so this network's sockets are closed \
+                 rather than handing out leases that name a resolver which does not answer, and \
+                 the daemon goes on serving its other networks",
+                label.transport, label.ifname, label.namespace, label.network
             ));
 
-            // A send with no receivers is the daemon already shutting
-            // down for its own reasons, which is the outcome this was
-            // asking for.
-            let _ = failed.send(true);
+            serving.lost();
         }
-        // Either the daemon asked, or the service was dropped without
-        // being stopped, which is the same request made less politely.
-        _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
+        // The daemon asked, or this network was lost through another
+        // of its sockets, or the service was dropped without being
+        // stopped, which is the same request made less politely.
+        _ = asked_to_stop(&mut stop, &mut network_stopped) => {
             if let Err(error) = server.shutdown_gracefully().await {
                 log(&format!(
-                    "the {} server DNS was served on for {} in the network {} had already \
-                     stopped: {error}",
-                    label.transport, label.ifname, label.network
+                    "the {} server DNS was served on for {} in the namespace {} in the network \
+                     {} had already stopped: {error}",
+                    label.transport, label.ifname, label.namespace, label.network
                 ));
             }
         }
+    }
+}
+
+/// Wait until this server is to be stopped, by either of the two that
+/// may ask: the daemon, or the loss of the network it answers for.
+async fn asked_to_stop(asked: &mut watch::Receiver<bool>, network: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        _ = asked.wait_for(|stopped| *stopped) => {}
+        _ = network.wait_for(|stopped| *stopped) => {}
     }
 }
 
@@ -265,6 +271,8 @@ pub async fn start(
     store: &Arc<SqliteStore>,
     args: &ServeArgs,
     counters: &Arc<DnsCounters>,
+    namespaces: &mut Namespaces,
+    networks: &Arc<Networks>,
 ) -> Result<Option<Service>, Failure> {
     if args.dns_interface.is_empty() {
         return Ok(None);
@@ -273,42 +281,52 @@ pub async fn start(
     named_once("--dns-interface", &args.dns_interface)?;
 
     let mut served = Vec::with_capacity(args.dns_interface.len());
-    for ifname in &args.dns_interface {
-        served.push(serve_on(store, ifname, args.dns_port, counters).await?);
+    for ServedInterface { namespace, ifname } in &args.dns_interface {
+        // A namespace that cannot be entered is a refusal to start
+        // that names it, for the reason an interface no network has
+        // claimed is one: the alternative is a daemon holding port 53
+        // on that link and resolving nothing on it.
+        let entered = namespaces.enter(namespace).map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
+        served.push(serve_on(store, &entered, ifname, args.dns_port, counters).await?);
     }
 
     // Watched only once every interface has been bound, so that a
     // refusal to start leaves nothing running to be stopped.
     let (stop, _) = watch::channel(false);
-    let failed = Arc::new(watch::channel(false).0);
     let mut tasks = Vec::with_capacity(served.len() * 2);
 
     for Served {
         ifname,
+        namespace,
         network,
         udp,
         tcp,
     } in served
     {
+        // One registration for the interface and a view of it for
+        // each of its servers: two transports are two sockets of one
+        // network, and a network is not lost twice for being served
+        // on both.
+        let serving = networks.serving(&network);
+
         for (server, transport) in [(udp, "UDP"), (tcp, "TCP")] {
             tasks.push(tokio::spawn(watch_server(
                 server,
                 Label {
                     ifname: ifname.clone(),
+                    namespace: namespace.clone(),
                     network: network.clone(),
                     transport,
                 },
+                serving.clone(),
                 stop.subscribe(),
-                Arc::clone(&failed),
             )));
         }
     }
 
-    Ok(Some(Service {
-        stop,
-        failed,
-        tasks,
-    }))
+    Ok(Some(Service { stop, tasks }))
 }
 
 /// Check one interface, build its network's catalog, bind its sockets,
@@ -320,15 +338,20 @@ pub async fn start(
 /// interface itself.
 async fn serve_on(
     store: &Arc<SqliteStore>,
+    entered: &Arc<Namespace>,
     ifname: &str,
     port: u16,
     counters: &Arc<DnsCounters>,
 ) -> Result<Served, Failure> {
-    let namespace = datapath::UNNAMESPACED;
+    let namespace = entered.name();
     let owner = store
         .interface_owner(namespace, ifname)
         .await
-        .map_err(|error| format!("asking which network has claimed {ifname}: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "asking which network has claimed {ifname} in the namespace {namespace}: {error}"
+            )
+        })?;
 
     let network = match claimed_by(owner.as_ref().map(|attachment| attachment.network.as_str())) {
         Claim::By(network) => network,
@@ -349,7 +372,12 @@ async fn serve_on(
         .network(network)
         .await
         .map_err(|error| format!("reading the network {network}: {error}"))?
-        .ok_or_else(|| format!("the network {network} claims {ifname} and no longer exists"))?;
+        .ok_or_else(|| {
+            format!(
+                "the network {network} claims {ifname} in the namespace {namespace} and no \
+                 longer exists"
+            )
+        })?;
     let zones = view
         .zones(network)
         .await
@@ -373,29 +401,46 @@ async fn serve_on(
     // The interface and the catalog before the sockets, so that an
     // interface nothing can be derived from and a zone no answer can
     // be built from are both refused without a port having been bound.
-    let facts = Interfaces::open()
-        .and_then(|interfaces| interfaces.facts(ifname))
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let prefix = Prefix::new(facts.address(), facts.prefix_length())
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    // Asked of the namespace, because the kernel answers this one
+    // about whichever namespace the asking thread is in and this one
+    // is the daemon's.
+    let facts = entered.facts(ifname).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let prefix = Prefix::new(facts.address(), facts.prefix_length()).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     let bindings = Arc::clone(store) as Arc<dyn BindingStore>;
-    let catalog = catalog_for(&bindings, network, facts.address(), prefix)
+    // The forwarders in this catalog create their upstream sockets
+    // through this, so that a forwarded query leaves by the namespace
+    // it arrived in. One of these per served interface and one
+    // namespace handle behind all of them: `Namespaces::enter` is what
+    // makes the handle per namespace, and the handle is the whole of
+    // what decides where a socket is made.
+    let sockets = Arc::new(NamespaceSockets(Arc::clone(entered))) as Arc<dyn UpstreamSockets>;
+    let catalog = catalog_for(&bindings, network, facts.address(), prefix, &sockets)
         .await
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+        .map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
 
     let suffixes = zones
         .iter()
         .map(|zone| zone.suffix.clone())
         .collect::<Vec<String>>();
-    let handler = Counting::new(catalog, Arc::clone(counters), network, &suffixes)
-        .map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let handler =
+        Counting::new(catalog, Arc::clone(counters), network, &suffixes).map_err(|error| {
+            format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+        })?;
 
-    let address = SocketAddr::from((facts.address(), port));
-    let udp =
-        bind_udp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
-    let tcp =
-        bind_tcp(address, ifname).map_err(|error| format!("serving DNS on {ifname}: {error}"))?;
+    let address = SocketAddrV4::new(facts.address(), port);
+    let udp = bind_udp(entered, ifname, address).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
+    let tcp = bind_tcp(entered, ifname, address).map_err(|error| {
+        format!("serving DNS on {ifname} in the namespace {namespace}: {error}")
+    })?;
 
     let handler = Handler(Arc::new(handler));
     let mut udp_server = Server::new(handler.clone());
@@ -426,6 +471,7 @@ async fn serve_on(
 
     Ok(Served {
         ifname: ifname.to_owned(),
+        namespace: namespace.to_owned(),
         network: network.to_owned(),
         udp: udp_server,
         tcp: tcp_server,
@@ -466,54 +512,92 @@ fn forwarded_names(forwarded: &[teneral_store::ForwardName]) -> Vec<&str> {
 /// `TcpListener::bind` would have chosen a backlog itself.
 const TCP_BACKLOG: i32 = 128;
 
-/// The UDP socket a served interface answers on.
+/// The UDP socket a served interface answers on, registered with the
+/// runtime.
 ///
 /// Bound to the interface's own address rather than to the wildcard,
-/// which is what keeps one network's answers to one network's link:
-/// a wildcard socket would answer a query that arrived on any
-/// interface from this interface's catalog.
+/// which is what keeps one network's answers to one network's link: a
+/// wildcard socket would answer a query that arrived on any interface
+/// from this interface's catalog. And bound to the interface *by
+/// name*, which the module comment explains and the lab measured.
 ///
-/// And bound to the interface *by name*, which the module comment
-/// explains and the lab measured: two served interfaces may hold the
-/// same address, and two sockets on one address and port are a
-/// conflict only where they name the same interface or no interface at
-/// all. It decides the egress as well, which matters for exactly the
-/// same configuration -- two equally specific routes for one prefix,
-/// where an unbound socket's reply leaves by whichever the kernel
-/// reached first.
-///
-/// Created here and then handed to the runtime, which is the seam a
-/// namespace needs: entering a network namespace is a per-thread
-/// operation around a bare `bind`, and an `async` bind inside the
-/// runtime has no thread a caller can enter one on. The standard
-/// library cannot express this order -- its `bind` creates and binds
-/// in one call, where an interface has to be named on a socket that
-/// exists and is not yet bound -- which is the whole of why `socket2`
-/// is a dependency of this binary.
-fn bind_udp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.bind_device(Some(ifname.as_bytes()))?;
-    socket.bind(&address.into())?;
-    socket.set_nonblocking(true)?;
+/// Created by the thread inside the interface's namespace, which is
+/// where the order a socket is created in lives and why; what arrives
+/// here is a bound descriptor. The two are separate steps because this
+/// half needs a runtime context and that half must not have one: a
+/// thread that has entered a namespace is deliberately outside the
+/// runtime, so a descriptor is what crosses between them.
+fn bind_udp(
+    entered: &Namespace,
+    ifname: &str,
+    address: SocketAddrV4,
+) -> Result<tokio::net::UdpSocket, Failure> {
+    let bound = entered.datagram(ifname, address)?;
 
-    tokio::net::UdpSocket::from_std(socket.into())
+    Ok(tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(
+        bound,
+    ))?)
 }
 
-/// The TCP listener a served interface answers on.
+/// The TCP listener a served interface answers on, registered with the
+/// runtime.
 ///
 /// The first listening TCP socket in this tree, and it is here because
 /// a resolver without TCP fails on an answer that does not fit a
 /// datagram -- in the field rather than in a test. Bound to the
 /// interface's own address and to its name for the reasons
-/// [`bind_udp`] is, and created the same way for the same reason.
-fn bind_tcp(address: SocketAddr, ifname: &str) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.bind_device(Some(ifname.as_bytes()))?;
-    socket.bind(&address.into())?;
-    socket.listen(TCP_BACKLOG)?;
-    socket.set_nonblocking(true)?;
+/// [`bind_udp`] is, created in the same namespace by the same thread,
+/// and registered here for the same reason.
+fn bind_tcp(
+    entered: &Namespace,
+    ifname: &str,
+    address: SocketAddrV4,
+) -> Result<tokio::net::TcpListener, Failure> {
+    let bound = entered.listener(ifname, address, TCP_BACKLOG)?;
 
-    tokio::net::TcpListener::from_std(socket.into())
+    Ok(tokio::net::TcpListener::from_std(
+        std::net::TcpListener::from(bound),
+    )?)
+}
+
+/// One namespace's socket thread, as the DNS front-end asks for
+/// upstream sockets.
+///
+/// The front-end is handed this rather than the handle itself, and the
+/// reason is the layer diagram: the namespace thread lives in the
+/// DHCPv4 crate beside the rest of the datapath, and the two
+/// front-ends are peers over the store rather than one over the other.
+/// The daemon already depends on both, so the join belongs here, and
+/// it is two calls long.
+///
+/// Both halves are the split every socket in this daemon is created
+/// by: the descriptor is made on the thread inside the namespace, and
+/// registering it with the runtime happens here, where there is a
+/// runtime to register it with.
+struct NamespaceSockets(Arc<Namespace>);
+
+impl UpstreamSockets for NamespaceSockets {
+    fn datagram(&self, local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+        // The errno is carried through rather than flattened: the
+        // resolver picks its own source port and re-asks on
+        // `EADDRINUSE`, which it can only do if the refusal still says
+        // so.
+        let created = self.0.outbound_datagram(local)?;
+
+        tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(created))
+    }
+
+    fn stream(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+    ) -> io::Result<tokio::net::TcpSocket> {
+        let created = self.0.outbound_stream(server, bind)?;
+
+        Ok(tokio::net::TcpSocket::from_std_stream(
+            std::net::TcpStream::from(created),
+        ))
+    }
 }
 
 /// Which network a query arriving on a served interface may be
@@ -765,6 +849,7 @@ mod tests {
         Claim, Counted, Counting, Handler, Label, ResponseCode, claimed_by, counted,
         forwarded_names, watch_server,
     };
+    use crate::networks::Networks;
 
     /// Longer than anything here takes, and the bound that turns a
     /// wait that never ends into a failure instead of a hung run.
@@ -797,12 +882,13 @@ mod tests {
         assert_eq!(forwarded_names(&rows), vec!["one.lan", "two.lan"]);
     }
 
-    /// A server on a loopback socket, which needs no privilege.
-    async fn a_running_server() -> (Server<Handler>, Label) {
+    /// A server on a loopback socket, which needs no privilege, for
+    /// the network `network`.
+    async fn a_running_server(network: &str) -> (Server<Handler>, Label) {
         let handler = Counting::new(
             Catalog::new(),
             Arc::new(DnsCounters::default()),
-            "alpha",
+            network,
             &[],
         )
         .expect("a catalog with no zones");
@@ -814,7 +900,8 @@ mod tests {
 
         let label = Label {
             ifname: "eth7".to_owned(),
-            network: "alpha".to_owned(),
+            namespace: "ns-gw1".to_owned(),
+            network: network.to_owned(),
             transport: "UDP",
         };
 
@@ -823,22 +910,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_ends_unasked_is_reported_as_a_failure() {
-        let (server, label) = a_running_server().await;
+        let (server, label) = a_running_server("alpha").await;
         let (_stop, stopping) = watch::channel(false);
-        let failed = Arc::new(watch::channel(false).0);
-        let mut told = failed.subscribe();
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
 
         // Ending the server from outside is what a dead socket looks
         // like to the task awaiting it: the server's own tasks return
         // and nobody asked this one to stop.
         server.shutdown_token().cancel();
 
-        let watching = tokio::spawn(watch_server(server, label, stopping, failed));
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
 
-        tokio::time::timeout(A_MOMENT, told.wait_for(|failed| *failed))
+        tokio::time::timeout(A_MOMENT, serving.stopping().wait_for(|stopped| *stopped))
             .await
             .expect("a dead server is noticed")
-            .expect("the sender is alive");
+            .expect("the registry is alive");
         tokio::time::timeout(A_MOMENT, watching)
             .await
             .expect("the watcher returns")
@@ -847,12 +934,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_asked_to_stop_is_not_a_failure() {
-        let (server, label) = a_running_server().await;
+        let (server, label) = a_running_server("alpha").await;
         let (stop, stopping) = watch::channel(false);
-        let failed = Arc::new(watch::channel(false).0);
-        let told = failed.subscribe();
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
 
-        let watching = tokio::spawn(watch_server(server, label, stopping, Arc::clone(&failed)));
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
         stop.send(true).expect("the watcher is listening");
 
         tokio::time::timeout(A_MOMENT, watching)
@@ -861,8 +948,85 @@ mod tests {
             .expect("the watcher did not panic");
 
         assert!(
-            !*told.borrow(),
+            !*serving.stopping().borrow(),
             "a requested stop was reported as a failure"
+        );
+        assert!(
+            !networks.is_exhausted(),
+            "a requested stop gave up on the network"
+        );
+    }
+
+    /// Two networks, one server each: the one whose socket dies takes
+    /// its own network down and nothing else. This is the whole of the
+    /// change in scope -- one process now serves many networks, and
+    /// one network's failure ending the others is a worse outcome than
+    /// the one the rule was written to prevent.
+    #[tokio::test]
+    async fn one_network_losing_its_server_leaves_the_other_served() {
+        let (alphas, alpha_label) = a_running_server("alpha").await;
+        let (betas, beta_label) = a_running_server("beta").await;
+        let (_stop, stopping) = watch::channel(false);
+        let networks = Networks::new();
+        let alpha = networks.serving("alpha");
+        let beta = networks.serving("beta");
+
+        alphas.shutdown_token().cancel();
+        let watching_alpha = tokio::spawn(watch_server(
+            alphas,
+            alpha_label,
+            alpha.clone(),
+            stopping.clone(),
+        ));
+        let watching_beta = tokio::spawn(watch_server(betas, beta_label, beta.clone(), stopping));
+
+        tokio::time::timeout(A_MOMENT, alpha.stopping().wait_for(|stopped| *stopped))
+            .await
+            .expect("alpha's dead server is noticed")
+            .expect("the registry is alive");
+        tokio::time::timeout(A_MOMENT, watching_alpha)
+            .await
+            .expect("alpha's watcher returns")
+            .expect("alpha's watcher did not panic");
+
+        assert!(!*beta.stopping().borrow(), "beta's server was stopped too");
+        assert!(
+            !networks.is_exhausted(),
+            "the daemon gave up with beta still served"
+        );
+        assert!(!watching_beta.is_finished(), "beta's watcher returned");
+
+        // And beta goes when beta's own server does, which is when the
+        // process holds no port it answers nothing on.
+        beta.lost();
+        tokio::time::timeout(A_MOMENT, watching_beta)
+            .await
+            .expect("beta's watcher returns")
+            .expect("beta's watcher did not panic");
+        assert!(networks.is_exhausted(), "nothing was left to serve");
+    }
+
+    /// A network lost through one of its other sockets stops this one
+    /// too, and quietly: the loss has been logged once already, and
+    /// reporting it again would count the network out twice.
+    #[tokio::test]
+    async fn a_server_whose_network_was_lost_elsewhere_stops_with_it() {
+        let (server, label) = a_running_server("alpha").await;
+        let (_stop, stopping) = watch::channel(false);
+        let networks = Networks::new();
+        let serving = networks.serving("alpha");
+        let _elsewhere = networks.serving("beta");
+
+        let watching = tokio::spawn(watch_server(server, label, serving.clone(), stopping));
+        serving.lost();
+
+        tokio::time::timeout(A_MOMENT, watching)
+            .await
+            .expect("the watcher returns when its network is lost")
+            .expect("the watcher did not panic");
+        assert!(
+            !networks.is_exhausted(),
+            "beta was counted out by alpha's loss"
         );
     }
 

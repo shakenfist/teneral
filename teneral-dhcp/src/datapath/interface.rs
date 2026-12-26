@@ -2,26 +2,32 @@
 //!
 //! Four questions: an interface's index, the name of an index, the
 //! hardware address a frame leaves with, and the address and prefix
-//! every option but the lease time is derived from.
+//! every option but the lease time is derived from. The first three
+//! are asked through a socket and are about that socket's namespace.
+//! The fourth is a free function and is about the calling thread's,
+//! which is why it is not a method here.
 //!
 //! # Through a socket, never through `/sys/class/net`
 //!
 //! Both ways of enumerating interfaces work today and only one of
 //! them keeps working. `/sys/class/net` shows the network namespace
 //! its mount was made in, which is not necessarily the namespace the
-//! asking thread is in; an `ioctl` on a socket follows the thread.
-//! There is one namespace here and the two agree, so the choice costs
-//! nothing now and is the difference between working and silently
-//! wrong the day this process serves interfaces in namespaces it has
-//! moved into. A front-end that read a name out of sysfs would answer
-//! a request from the network that claimed an interface of that name
-//! in the wrong namespace, which is the failure this whole project is
-//! shaped to prevent arriving by the back door.
+//! asking thread is in; an `ioctl` on a socket follows the thread. A
+//! front-end that read a name out of sysfs would answer a request
+//! from the network that claimed an interface of that name in the
+//! wrong namespace, which is the failure this whole project is shaped
+//! to prevent arriving by the back door.
 //!
-//! Reading the addresses goes the same way: `getifaddrs` asks the
-//! kernel over a netlink socket it opens for the call, in the calling
-//! thread's namespace, rather than reading a filesystem whose mount
-//! was made somewhere else.
+//! Reading the addresses does not go the same way, and the difference
+//! is load-bearing. `getifaddrs` asks the kernel over a netlink
+//! socket it opens for the call, in the calling thread's namespace,
+//! so no socket held here decides what it answers about. Asking this
+//! socket instead -- `SIOCGIFADDR` beside the three `ioctl`s above --
+//! would be namespace-correct for free and would destroy the refusal
+//! below: it reports the primary address and cannot say that there
+//! were others. So the whole list is enumerated, and a caller that
+//! needs the answer to be about another namespace asks a thread that
+//! is in it.
 //!
 //! # Asked for every datagram, remembered between none
 //!
@@ -60,7 +66,7 @@ pub const ETHERNET_ADDRESS_BYTES: usize = 6;
 /// which namespace that descriptor belongs to is what decides which
 /// interfaces the answers are about.
 #[derive(Debug)]
-pub struct Interfaces {
+pub(crate) struct Interfaces {
     /// The descriptor the `ioctl`s are made on.
     socket: OwnedFd,
 }
@@ -70,7 +76,7 @@ impl Interfaces {
     ///
     /// A datagram socket in the IPv4 family, which needs no privilege
     /// and carries no traffic.
-    pub fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         // SAFETY: `socket` takes three integers and returns a
         // descriptor or -1. Nothing is borrowed across the call.
         let fd = unsafe {
@@ -166,14 +172,6 @@ impl Interfaces {
         Ok(hardware)
     }
 
-    /// The address and prefix `ifname` holds, which an answer's
-    /// options are derived from.
-    ///
-    /// Exactly one IPv4 address, or a refusal naming the interface.
-    pub fn facts(&self, ifname: &str) -> Result<ServerFacts> {
-        only_address(ifname, &addresses(ifname)?)
-    }
-
     /// An `ifreq` naming `ifname` and nothing else.
     fn named(&self, ifname: &str) -> Result<libc::ifreq> {
         let mut request = zeroed_request();
@@ -242,6 +240,18 @@ fn name_into(ifname: &str, field: &mut [c_char]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The address and prefix `ifname` holds, in the calling thread's
+/// namespace.
+///
+/// A free function rather than a method, because the namespace the
+/// answer is about is the asking thread's and not any socket's:
+/// `getifaddrs` opens a netlink socket of its own for the call. A
+/// caller that needs the answer to be about somewhere else asks a
+/// thread that is there.
+pub(crate) fn facts_of(ifname: &str) -> Result<ServerFacts> {
+    only_address(ifname, &addresses(ifname)?)
 }
 
 /// Every IPv4 address and netmask the interface `ifname` holds.
@@ -514,8 +524,7 @@ mod tests {
     /// against a real kernel even though nothing can be served on it.
     #[test]
     fn the_kernel_answers_what_an_interface_holds() {
-        let interfaces = Interfaces::open().expect("a socket to ask through");
-        let facts = interfaces.facts("lo").expect("loopback holds one address");
+        let facts = facts_of("lo").expect("loopback holds one address");
 
         assert_eq!(facts.address(), Ipv4Addr::LOCALHOST);
         assert_eq!(facts.prefix_length(), 8);

@@ -321,7 +321,7 @@ the crates.io API the same day.
      native form returns an opaque future that is not declared
      `Send`, and bounding it as such in generic code needs
      `return_type_notation`, which is unstable; it is also not
-     dyn-compatible, and phase 8 exists to put a second backend
+     dyn-compatible, and phase 8 was expected to put a second backend
      behind this trait. `async-trait` boxes one future per call,
      which is an allocation next to a channel round-trip and an
      `fsync`, so the cost is not worth measuring.

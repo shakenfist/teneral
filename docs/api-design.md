@@ -1078,9 +1078,10 @@ The store is planned as SQLite behind a trait, with the
 acknowledged risk that a trait designed against one backend
 usually fits only that backend. The API shape above makes five
 demands, and a trait written without them will have to be
-reopened when a second backend is tried -- which is the phase
-where overlapping address space and namespaces arrive, and the
-worst time to be changing the store's interface.
+reopened when a second backend is tried. Whether one is ever
+tried is now a measured question rather than an assumption; the
+figures and the threshold are in [the binding store
+page](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer).
 
 1. **A total order over mutations, assigned by the store.** The
    cursor is not something the API layer can invent on top of a
