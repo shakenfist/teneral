@@ -25,6 +25,7 @@ daemon is already in and never enters.
   steps](#creating-a-socket-and-registering-it-are-two-steps)
 - [Which questions are namespace-sensitive](#which-questions-are-namespace-sensitive)
 - [What privilege this needs](#what-privilege-this-needs)
+- [What a lost socket closes](#what-a-lost-socket-closes)
 - [What is refused, and when](#what-is-refused-and-when)
 - [A namespace deleted while the daemon runs is not
   detected](#a-namespace-deleted-while-the-daemon-runs-is-not-detected)
@@ -218,10 +219,16 @@ refusal rather than a permission error.
 A daemon serving only interfaces under `root` needs no
 `CAP_SYS_ADMIN`: it enters nothing. The capability is wanted by the
 `setns` call and so by the first namespaced interface on the command
-line. A failed socket closes every socket of its network, including those
-on a second interface the network is served on; that scope is
-deliberate, not a per-interface one. Packaging, and how a deployment grants these, are not decided
-in this repository.
+line. Packaging, and how a deployment grants these, are not decided in
+this repository.
+
+## What a lost socket closes
+
+A failed socket closes every socket of its network, including those on
+a second interface the network is served on. The scope is the network,
+deliberately, and not the interface; other networks, in this namespace
+or another, keep serving, and the daemon exits non-zero only when no
+served network is left.
 
 ## What is refused, and when
 

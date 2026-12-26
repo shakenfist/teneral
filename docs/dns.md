@@ -61,7 +61,9 @@ So the store read is the cost, and it is ample for the networks this
 serves; the in-zone miss is the figure to watch if anything ever needs
 tens of thousands of queries a second, and a per-network cache
 invalidated by the control API's own cursor is the lever that exists
-if it does.
+if it does. Those figures were taken on faster hardware than the
+namespaced lab's; [the cost table](binding-store.md#what-the-store-costs-and-when-sqlite-stops-being-the-answer)
+holds the current ones, 2930 and 1578 for the same two operations.
 
 One query opens one view of the store and asks it two or three
 questions. The view is what makes the answers agree with each other: a

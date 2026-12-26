@@ -1308,10 +1308,14 @@ answers is not something to discover at runtime.
 There is one implementation and the trait is what makes a second one
 possible. Whether a second one is *needed* was left as a question to
 be measured rather than guessed at, and it has now been measured: in
-the Linux-bridge lab, a daemon serving three networks across three
-network namespaces, on two vCPUs shared with the load generator, so
-every rate below is a floor and the memory figures are the only ones
-that are not. Each is the median of the readings taken for it, and
+the Linux-bridge lab (deployment `lbrlab-netns-1798239151`,
+experiments 12 and 13 in the lab's own document), a daemon serving
+three networks across three network namespaces, on two vCPUs shared
+with the load generator, so every rate below is a floor and the memory
+figures are the only ones that are not. The DNS figures are lower than
+the 5025 and 2113 [the DNS page](dns.md#a-query-is-a-store-read)
+quotes from phase 6: those were taken on different hardware, and this
+table is the current one. Each is the median of the readings taken for it, and
 each wants to be: the slowest and fastest readings of one unchanged
 arrangement differ by as much as three quarters, so a figure quoted
 from one round of it would be a number about the afternoon rather
@@ -1365,7 +1369,9 @@ deployment reaches:**
 1. **One daemon must commit more than about 150 writes a second --
    which in practice means lease grants -- and batching its
    acknowledgements has already been tried.** That second half is not
-   a formality. The cost of a grant is one `fsync`; [the durability
+   a formality. The threshold sits below the measured floor of 173 on
+   purpose, so a deployment is warned before it reaches the limit. The
+   cost of a grant is one `fsync`; [the durability
    point](#the-durability-point) names batching the acknowledgements
    as the honest answer to an `fsync` that costs too much; and no
    other store escapes the wait, because anything that may not lose

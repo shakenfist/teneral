@@ -1339,29 +1339,20 @@ chosen to defer to here, so that we do not forget them.
   equally specific routes covering the shared prefix. So the reply
   path is settled for a socket that names its device.
 
-  **Now answered on the receive side too, and this entry is closed.**
-  Phase 8's survey found the remaining question already measured:
-  lab experiment 6 served DHCPv4 on both `gw-n1` and `gw-n2`, each
-  holding `10.0.0.1/24` in one namespace, and experiment 10 served
-  DHCPv4 and DNS on both at once as a household replica, with the
-  second network configured differently in every respect the
-  software can configure so that every result is also an isolation
-  result. `IP_PKTINFO` for arrival and egress and per-interface
-  `SO_BINDTODEVICE` are both in the datapath today. What remains
-  untested is narrower and is phase 8's: the same configuration
-  inside a **non-root** namespace, and a mix where one namespace
-  holds several interfaces and another holds one. The build
-  container still cannot reach any of it, which is why the lab
-  answers it.
-
-  **And that narrower case has now run, so nothing here is open.**
-  One process served three networks across two namespaces -- one
-  namespace holding two interfaces that both hold `10.0.0.1/24`, the
-  other holding one -- with DHCPv4 and DNS on all three, each network
-  answering with its own configuration and a client in one unable to
-  obtain another's. Which namespace each thread stood in was read
-  from `/proc/<tid>/ns/net` rather than argued: one per served
-  namespace and none of the runtime's own outside the daemon's.
+  **Answered on the receive side, and this entry is closed.**
+  `IP_PKTINFO` for arrival and egress and per-interface
+  `SO_BINDTODEVICE` are both in the datapath. Lab experiments 6 and
+  10 served DHCPv4, and DNS, on two networks each holding
+  `10.0.0.1/24` in one namespace, the second configured differently
+  in every respect the software can configure so that every result
+  is also an isolation result. Phase 8 ran the remaining cases --
+  non-root namespaces, and one namespace holding two interfaces with
+  another holding one -- as one process serving three networks, with
+  DHCPv4 and DNS on all three, each answering with its own
+  configuration and no client able to obtain another's. Which
+  namespace each thread stood in was read from `/proc/<tid>/ns/net`:
+  one per served namespace and none of the runtime's own outside the
+  daemon's.
 * **Done: the lab was redeployed, and the differential rig now
   compares.** Phase 5 redeployed
   `playbooks/linux-bridge-lab-debian-13.yml` in

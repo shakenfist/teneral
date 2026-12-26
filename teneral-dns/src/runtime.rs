@@ -75,8 +75,8 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 /// How long connecting to an upstream resolver may take.
 ///
-/// Five seconds, which is what the library uses when a caller names no
-/// timeout. Written out here because that constant is private to it,
+/// Five seconds, which is what the library (hickory 0.26.4) uses when a
+/// caller names no timeout. Written out here because that constant is private to it,
 /// so the alternative to restating the number was to leave the connect
 /// unbounded -- which on a resolver that accepts and never answers is
 /// a task per query that never ends.

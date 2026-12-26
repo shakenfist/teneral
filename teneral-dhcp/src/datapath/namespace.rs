@@ -1088,7 +1088,7 @@ mod tests {
 
         assert!(
             Arc::ptr_eq(&first, &second),
-            "a second interface in one namespace is not a second thread in it"
+            "the registry returns one handle for one namespace; that a real namespace shares one thread is proved in the lab"
         );
     }
 
