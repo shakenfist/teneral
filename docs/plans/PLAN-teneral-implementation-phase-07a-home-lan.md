@@ -2253,3 +2253,22 @@ row fails there rather than quietly going uncovered.
 awaiting it. And `forward_name`'s single-row read answers nothing
 held for a name no row could carry, as the other single-row reads
 do, rather than refusing it.
+
+### The fourth review round, answered elsewhere
+
+A fourth automated review arrived on 2026-12-01 at 01:38Z -- after
+the last commit this phase pushed, at 01:27Z, and before the merge at
+09:50Z -- and nothing in this phase answered it. Three rounds are
+therefore not all of them, which is what the section above would
+otherwise imply.
+
+Its six action items are dispositioned in the namespace datapath
+phase, which is where they were found: each is recorded in the
+master plan's *Future work* with its verdict, the one false
+sentence it reported in `docs/dhcpv4.md` is fixed there, and the two
+that are real work are filed as issues #45 and #46. Nothing in it was a defect in
+what this phase shipped; the one finding with a consequence worth
+acting on is a forwarded name inside a zone published under
+`in-addr.arpa`, which is reachable by an operator and not by a
+client, needs a configuration nobody has asked for, and is half
+older than this phase.

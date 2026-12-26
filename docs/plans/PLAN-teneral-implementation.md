@@ -1353,6 +1353,15 @@ chosen to defer to here, so that we do not forget them.
   holds several interfaces and another holds one. The build
   container still cannot reach any of it, which is why the lab
   answers it.
+
+  **And that narrower case has now run, so nothing here is open.**
+  One process served three networks across two namespaces -- one
+  namespace holding two interfaces that both hold `10.0.0.1/24`, the
+  other holding one -- with DHCPv4 and DNS on all three, each network
+  answering with its own configuration and a client in one unable to
+  obtain another's. Which namespace each thread stood in was read
+  from `/proc/<tid>/ns/net` rather than argued: one per served
+  namespace and none of the runtime's own outside the daemon's.
 * **Done: the lab was redeployed, and the differential rig now
   compares.** Phase 5 redeployed
   `playbooks/linux-bridge-lab-debian-13.yml` in
@@ -1570,6 +1579,24 @@ chosen to defer to here, so that we do not forget them.
   time per socket, so the views it can hold at once is the number of
   interfaces an operator configured rather than a number a client can
   drive. Phase 8 then multiplies that by the namespaces it serves.
+
+  **Reopened in part, by measurement: the DNS front-end has no such
+  self-bound.** That paragraph is true of DHCPv4 and false of DNS.
+  Every DNS query calls `store.read()`, each view is a thread, and
+  the library spawns a task per request, so the number of views live
+  at once is driven by clients rather than by an operator. The lab
+  counted **81 live views against the 64 the diagnostics report as
+  the bound**, with nothing refused, because that bound belongs to
+  the control plane and the datapath cannot take its permits -- the
+  arrangement that was always meant to make a disagreement visible,
+  reporting the disagreement it was built for. It is a cost rather
+  than a defect at present: a view is created and joined per query,
+  and 11 MB served three networks. What would make it one is a
+  deployment where the query rate times the view lifetime exceeds
+  what the host will give threads, and the lever is either a bound
+  the datapath can take or the per-network cache the DNS phase
+  declined. Recorded where both numbers are reported, in
+  `docs/binding-store.md`.
 * **Content blobs have no capability yet.** Reading one is its own
   capability, because a blob holds credentials, and it arrives with
   the blobs in phase 10. Capabilities are rows of text rather than a
@@ -1685,6 +1712,21 @@ chosen to defer to here, so that we do not forget them.
   is safe precisely because those handlers read nothing and answer the
   same denial for every network. The forwarders may not be shared, for
   the reason `docs/dns.md` gives.
+
+  **Measured, and the expectation was the wrong way round.** Phase 8
+  took resident memory for a daemon serving one namespace, two and
+  three, each with a network of its own: a namespace costs about
+  179 kB and one thread, and a *network* costs less than a
+  resident-memory reading resolves at all. So the per-network cost
+  this entry is about has a bound rather than a figure, and the bound
+  is low enough that three networks across three namespaces is an
+  11 MB process -- the opposite of the expectation that the
+  per-network cost would dominate the per-namespace one. What the
+  measurement does not reach is the hundreds-of-networks case this
+  entry was written for, because three is not hundreds: the
+  eighty-three private reverse handlers are still built per network,
+  and sharing them is still the lever if the figure ever matters.
+  Phase 9, against a real Shaken Fist, is where it would show.
 * **A DNS query costs a store read, and the figure says no cache is
   needed yet.** Measured in the lab on two vCPUs shared with the
   daemon, so every number is a floor: 5025 queries a second for a
@@ -1907,6 +1949,28 @@ chosen to defer to here, so that we do not forget them.
   reports one address only, so keeping the "more than one address is a
   refusal" rule needs the netlink form.
 
+  **Still open, and now also a channel round trip -- measured, and
+  not material.** The namespace datapath did not change what is
+  asked, only who asks it: `getifaddrs` answers in the calling
+  thread's namespace, so the call moved on to the namespace's own
+  thread and the datapath asks it over a channel, once per DHCPv4
+  request. The ioctl route was considered and refused for the reason
+  above -- it cannot report that there were several addresses, so it
+  would turn a refusal into a confident wrong answer -- which leaves
+  the netlink form as the only fix that keeps both properties, and
+  it would now also remove the round trip. The round trip was
+  measured rather than assumed: paired arms with their order flipped
+  between rounds, under about 55 microseconds per request, and the
+  measurement cannot tell it from zero. So the condition for taking
+  the netlink alternative is not met, and what remains is the
+  original complaint, unchanged: answering one request still dumps
+  every interface the namespace has, which on a hypervisor with
+  thousands of taps in one namespace is a dump per packet. A netlink
+  socket opened inside the namespace and kept would close both
+  halves at the cost of either a dependency or hand-parsing a kernel
+  protocol, which is a trade to make on a measurement of that
+  deployment rather than on this one.
+
 * **The packet socket is opened eagerly, so no end-to-end DHCP test
   runs in CI.** `datapath::open` opens the `AF_PACKET` socket when the
   interface is opened, which needs `CAP_NET_RAW`, which the build
@@ -2004,6 +2068,105 @@ chosen to defer to here, so that we do not forget them.
   LFS repository already, which is where they belong; moving them
   there and recording the location in the write-up would make a digest
   something a later reader can verify rather than take on trust.
+
+* **A namespace that appears or disappears while the daemon runs is
+  not served and not noticed.** The interfaces a daemon serves, and
+  the namespaces it enters, are resolved once from its command line.
+  Deletion cannot be detected cheaply and is not attempted: a
+  namespace lives while anything references it, this daemon's thread
+  stands in it and its sockets are inside it, so after `ip netns del`
+  the daemon goes on serving a namespace `ip netns list` no longer
+  shows and does not serve a new one of the same name. Both halves
+  are stated in `docs/namespaces.md` because an operator will meet
+  them. Closing them means deciding how a namespace is noticed, what
+  closes when one goes, and what tells the daemon -- which is phase
+  9's, because phase 9 is where a consumer that creates and destroys
+  networks at runtime appears, and designing it before that would be
+  designing against a guess.
+
+* **The backend gate has never been tested against the deployment it
+  was written for.** `docs/binding-store.md` now carries the figure
+  at which SQLite stops being the answer, and the figures behind it
+  were taken on two shared vCPUs serving three networks -- a floor,
+  and a small one. Its first two clauses are rates a deployment can
+  count against itself and its third is not a rate at all. What
+  nobody has done is count: phase 9 should take a real Shaken Fist's
+  busiest second -- lease grants and queries both -- and say which
+  clause, if any, it reaches. The gate's value is that the answer is
+  then an arithmetic comparison rather than an argument, and its risk
+  is that a reader takes the numbers for ceilings, which is why both
+  qualifications are written beside them.
+
+* **Phase 7a's fourth review round was never answered, and its six
+  findings are recorded here.** The round arrived on pull request 22
+  after the third round's reply and before the merge, and nothing in
+  that phase answered it; phase 8's survey found it. None of the six
+  is a defect in what 7a shipped, and the two informational halves of
+  the round confirmed the write-path collision matrix and the option
+  encoder's length obligation. Each finding with its verdict:
+
+  1. **A forwarded name inside a zone published under `in-addr.arpa`
+     sends a PTR upstream** (`consider`, and the only one with a
+     consequence worth acting on). Nothing refuses a zone suffix
+     inside the reverse name space, a forwarded name inside such a
+     zone passes every refusal, and the catalog then holds a
+     forwarder deeper than both the private reverse handlers and the
+     arrival prefix's own -- so the label walk reaches it first and
+     a PTR for an address the interface serves leaves the box. That
+     contradicts `docs/dns.md`'s "Never forwarded either way" and
+     `ARCHITECTURE.md`'s "without ever forwarding one", both stated
+     without qualification. Operator-reachable and not
+     client-reachable, and it needs a configuration nobody has asked
+     for. Filed as issue #45: the fix is a refusal on `create_zone`
+     for a suffix inside `in-addr.arpa` and `ip6.arpa`, which closes
+     the class in one place and keeps both documents true, with a
+     test either way.
+  2. **An alias chase does not consult the forwarders** (`doc`). The
+     chase resolves each hop against the store rather than through
+     the catalog, so where an operator has forwarded `kettle.lan`
+     and aliased `www.lan` to it, the first name is forwarded and
+     the second is answered locally. It is the safe direction --
+     nothing leaves the box that was not meant to -- and it is
+     written down nowhere. Filed as issue #46: a paragraph in
+     `docs/dns.md` beside the existing one about a forwarded name
+     reaching a projection, and a test pinning whichever reading is
+     intended.
+  3. **A chase whose target is the derived apex NS name returns the
+     alias alone** (`consider`). The derived address is produced on
+     the direct path and not in the chase, so `alias.lan CNAME
+     ns.lan` answers with no address where a direct query for
+     `ns.lan` answers the arrival interface's. A resolver recovers by
+     re-querying, so the outcome is correct and slower. Not taken:
+     nothing points an alias at a zone's own name server, and it is
+     two lines of code or one of prose whenever somebody cares.
+  4. **`docs/dhcpv4.md`'s opening sentence denied the derived
+     options the front-end serves** (`doc`). It said the front-end
+     serves no option outside the seven an operator can configure,
+     which excludes the nine derived ones the page's own table is
+     about; `ARCHITECTURE.md` had it right. **Fixed in phase 8**,
+     which was editing that page, along with the review's second
+     half: the table has a row per option the front-end *can* send,
+     and nine is the shape of an answer with nothing configured.
+  5. **A chase's per-hop cost scales with the number of zones when a
+     hop resolves to a projection** (`consider`). Each hop reads the
+     record table once per zone before reaching the binding and
+     lease paths, and a chase may do that eight times; 7a's measured
+     1817 queries a second was taken on a one-zone network whose
+     chase ended at address records and never entered the loop. Not
+     taken: the loop predates 7a, the worst case measured is still
+     cheaper than the NXDOMAIN phase 6 shipped, and the structural
+     fix -- one read across all of a network's candidate names --
+     wants a measurement of the twelve-zone shape first. What is
+     true and worth repeating is that the figure does not say which
+     shape it was taken on.
+  6. **The derived-label reservation short-circuits the
+     static-record branch** (`consider`). Where an operator has
+     written a record at `ns.<suffix>` and a client also asks for
+     `ns`, the DHCPv4 note names the derivation rather than the
+     record. The client's outcome is identical and correct. Not
+     taken: the reservation is checked first on purpose, it holds
+     whatever else is true, and the cost is an operator reading one
+     reason where two apply.
 
 ### Bugs fixed during this work
 
