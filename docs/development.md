@@ -187,7 +187,7 @@ The hooks today:
 | `wrapped-strings` | The `.rs` files that changed, for a string literal wrapped across source lines without the `\` that joins them -- which leaves a run of spaces in the middle of a user-visible message that nothing else in this suite can see. |
 | `store-trait` | `teneral-store/src/store.rs`, for the two things about the shape of its traits that fail silently when they are broken. |
 | `api-docs` | `teneral-api/proto/teneral.v1.proto` and `docs/control-api.md`, for an operation one of them has and the other does not. |
-| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may not grow, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. The tool has a second, comment-block half, held to `tools/comment-block-baseline` the same way. |
+| `source-size-ratchet` | Every tracked source file, against the lengths recorded in `tools/source-size-baseline`: a file listed there may grow 5% past its entry and no further, and no file may newly cross 1,500 lines, unless the same commit edits the baseline. The tool has a second, comment-block half, held to `tools/comment-block-baseline` with no headroom. |
 | `actionlint` | The workflow files, including their embedded shell. Its runner-label list is `.github/actionlint.yaml`. |
 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict` | Everything, except that the two rewriting hooks skip weAudit's review marks under `.vscode/`, which are generated without a trailing newline. |
 | `shellcheck` | Shell under `scripts/` and `tools/`, with `-x` so a sourced sibling is followed. |
@@ -247,13 +247,15 @@ gated on a path -- the baselines and the exclude files change its
 verdict as much as the source does.
 
 `tools/source-size-baseline` is the list of files that already owe a
-reason to stay whole, not an endorsement of their length. Shrinking
-one needs no hand edit: `--update` lowers entries and drops files
-that have fallen under the threshold, and never raises one. Growing
-one is a hand edit in the pull request that grows it, which is the
-whole mechanism -- a file over 1,500 lines rarely got there in one
-change, and a reviewer scoped to a diff cannot see growth spread
-across fifty of them.
+reason to stay whole, not an endorsement of their length. An entry is
+a floor with 5% headroom above it (truncated): growth inside that
+needs no edit, and the hook prints a note. Shrinking one needs no
+hand edit either: `--update` lowers entries and drops files that
+have fallen under the threshold, and never raises one. Growing one
+past its headroom is a hand edit in the pull request that does it,
+which is the whole mechanism -- a file over 1,500 lines rarely got
+there in one change, and a reviewer scoped to a diff cannot see
+growth spread across fifty of them.
 
 The tool also carries a second ratchet, on comment blocks longer than
 15 lines (`BLOCK_THRESHOLD`), measured per file as the total of its
