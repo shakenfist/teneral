@@ -121,14 +121,15 @@ Then the grep-level checks on the diff:
 # the audit silently, even under the range rule above
 git fetch origin
 
-# Touched source files long enough for `source-file-size` in 2a to
-# be worth raising -- 800 lines to ask the question, 1500 past which
-# a file may not grow without a reviewed edit to the repository's
-# baseline. Judging them is wave 2's job; this only produces the
-# number, so that the judgement is made about a named file rather
-# than left to whether anyone happened to notice. wc measures each
-# touched file whole, not the branch's hunks, because the block has
-# 2a read the files a diff touches: a small addition to a long file
+# Touched source files long enough for `source-file-size` in 2a
+# to be worth raising -- 800 lines to ask the question; without
+# a reviewed baseline edit no new file may cross 1500, and a
+# baselined one may grow only 5% past its entry. Judging them is
+# wave 2's job; this only produces the number, so that the
+# judgement is made about a named file rather than left to
+# whether anyone happened to notice. wc measures each touched
+# file whole, not the branch's hunks, because the block has 2a
+# read the files a diff touches: a small addition to a long file
 # is how slow growth gets past a review of the diff alone.
 # The extension list is this repository's: Rust, plus the Python and
 # shell under tools/. --diff-filter=d keeps a deleted path out of

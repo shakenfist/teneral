@@ -109,6 +109,10 @@ repos:
         # here: lengthening a comment block over 15 lines, or adding
         # one, needs a hand edit to tools/comment-block-baseline.
         always_run: true
+        # The notes are the point of the headroom: pre-commit prints a
+        # passing hook's output only with this, and without it growth
+        # inside the band is invisible.
+        verbose: true
 
   # GitHub Actions workflow linter. The config declares the self-hosted
   # runner labels these workflows use, so a label that does not exist

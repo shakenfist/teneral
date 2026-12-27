@@ -150,13 +150,14 @@ and each of them has already been decided:
   Neither number moves to accommodate code: exempt a function with
   `#[expect(clippy::too_many_lines, reason = "...")]`, saying what
   its length is a count of, and raise a baseline entry by hand in
-  the pull request that grows the file, saying why it should grow
-  rather than split. `#[allow]` is not the attribute to use -- an
-  `expect` goes stale loudly and an `allow` goes stale silently. The
-  tool's comment-block ratchet holds a block over 15 lines to its
-  file's entry in `tools/comment-block-baseline` the same way:
-  lengthening one, or adding one, fails until the entry is raised by
-  hand, with the reason in the pull request.
+  the pull request that takes the file past its headroom, saying
+  why it should grow rather than split. `#[allow]` is not the
+  attribute to use -- an `expect` goes stale loudly and an `allow`
+  goes stale silently. The tool's comment-block ratchet holds a
+  block over 15 lines to its file's entry in
+  `tools/comment-block-baseline` with no headroom: lengthening one,
+  or adding one, fails until the entry is raised by hand, with the
+  reason in the pull request.
   See [docs/development.md](docs/development.md).
 
 ## Working here
