@@ -310,7 +310,7 @@ Then the judgment-level review of
   helper already exists and was not used, or where a front-end
   reimplements the lookup rather than calling it.
 
-<!-- shared-block: comment-proportion v1 -->
+<!-- shared-block: comment-proportion v2 -->
 Comment proportion (shared block; do not edit -- the canonical
 copy lives in shakenfist/development at
 `templates/shared-blocks/comment-proportion.md`):
@@ -319,20 +319,36 @@ copy lives in shakenfist/development at
   cannot: the contract, the units, the failure modes, the reason a
   surprising choice is correct. Restating the code in prose is not
   documentation.
+- A comment describes the code as it is now. What a block replaced,
+  what was removed and which fix came when belong in the commit
+  message, not the comment.
+- The one exception is a previous mistake that must not be made
+  again and that the implementation does not make obvious. It is
+  written as the lesson ("do not X: Y happens"), not as the story
+  of learning it.
+- Measurements, figures, comparisons of alternatives and prose
+  about user-visible behaviour go stale in a comment: they belong
+  in `docs/`, the comment keeping the conclusion and a pointer.
+- When the code a comment describes changes, rewrite the comment to
+  fit. A paragraph appended to an existing comment is a finding.
 - Treat as candidates any added comment or docstring that is longer
   than the code it documents, and any comment block over roughly
   fifteen lines attached to a body under ten. These are candidates,
   not verdicts -- a subtle algorithm, a public API contract, or a
-  hard-won bug explanation can justify the length.
+  hard-won bug explanation can justify the length. In configuration
+  (a workflow, an action, an Ansible task) the commented code is
+  often one line, so the test is whether each sentence is still a
+  constraint on that line.
 - Where the length is not justified the finding is advisory, and
   the fix is to cut the restatement rather than delete the comment:
   keep the why, drop the line-by-line narration of the what.
-- Prose that documents user-visible behaviour rather than the
-  implementation usually belongs in `docs/`, with the comment
-  reduced to a pointer.
+- Where a repository's `source-size-ratchet` baselines comment
+  blocks, it ratchets their length alone, so a block the length
+  rule accepts can still fail the hook. That asks for a baseline
+  entry with a reason in the pull request, not a shorter comment.
 <!-- shared-block-end -->
 
-<!-- shared-block: source-file-size v2 -->
+<!-- shared-block: source-file-size v3 -->
 Source file size (shared block; do not edit -- the canonical
 copy lives in shakenfist/development at
 `templates/shared-blocks/source-file-size.md`):
@@ -349,10 +365,11 @@ copy lives in shakenfist/development at
   measurable, not what makes a long file expensive to read.
 - There is no cap, and no file is ever forced to split: a file
   already over 1,500 lines may stay exactly that long. What it may
-  not do is grow, and no file may cross 1,500, without a reviewed
-  edit to the repository's baseline of oversize files -- the
-  ratchet in shakenfist/development's
-  `templates/source-size-ratchet/` checks that on every commit.
+  not do is grow more than 5% past its baseline entry, and no file
+  may cross 1,500, without a reviewed edit to the repository's
+  baseline of oversize files -- the ratchet in
+  shakenfist/development's `templates/source-size-ratchet/`
+  checks that on every commit.
   Raising an entry is allowed: it is the stated reason, asked for
   where a reviewer cannot scroll past it. Where a repository has
   not adopted the ratchet, the push auditor applies the same rule
@@ -383,6 +400,29 @@ copy lives in shakenfist/development at
   cannot tell the difference, so the reviewer has to. Cut
   duplicated scaffolding first; see `comment-proportion` for what
   earns its length.
+<!-- shared-block-end -->
+
+<!-- shared-block: log-context v1 -->
+Log context (shared block; do not edit -- the canonical copy
+lives in shakenfist/development at
+`templates/shared-blocks/log-context.md`):
+
+- A warning or error about a request, connection or object says
+  which one it was, and who asked, using what is in scope at that
+  point. "Token is invalid, denying connection" with no client
+  address is a finding: nobody can act on it.
+- Attach the context once, where the request arrives, and log
+  through that logger from then on, adding to it as more becomes
+  known. Fields repeated at each call are the ones a new call
+  forgets.
+- Use the logger's structured fields rather than message text
+  where it has them, and the names other components already use
+  for the same thing, so that one query follows a request across
+  all of them.
+- Choose fields by name. Never log a whole request or object: it
+  may carry a token, ticket or password.
+- A message with no requester or object behind it, such as one
+  about startup or configuration, needs none of this.
 <!-- shared-block-end -->
 
 <!-- shared-block: plan-references-in-code v1 -->
@@ -522,6 +562,58 @@ canonical copy lives in shakenfist/development at
   change or silently leaving it unsaid.
 <!-- shared-block-end -->
 
+<!-- shared-block: test-tooling-separation v1 -->
+Test and tooling separation (shared block; do not edit -- the
+canonical copy lives in shakenfist/development at
+`templates/shared-blocks/test-tooling-separation.md`):
+
+- For each test the change adds or moves, ask what it guards: does
+  an operator or user run it, or does only this repository? Tests of
+  our own scripts, CI workflows, functional suite helpers, lint
+  configuration and documentation checks are of the second kind.
+- In a Python package those live in a `tools/` directory beneath the
+  package's `tests/`, so that a reader can tell which tests cover
+  production code. One among the product tests is a finding.
+- What a test guards decides it, not what it imports. A tooling test
+  may import product code, and the `test-tooling-separation` audit
+  cannot see that it is misplaced, so look for that case.
+- Shipped templates, example configuration and deployment roles are
+  product. So is a test holding product code and its documentation
+  together.
+- No product test imports from the tooling tests. A helper both need
+  sits above the two.
+- This does not apply to a repository whose product is its tooling,
+  or to tests which sit outside a Python package.
+<!-- shared-block-end -->
+
+<!-- shared-block: evidence-controls v1 -->
+Evidence discipline (shared block; do not edit -- the canonical
+copy lives in shakenfist/development at
+`templates/shared-blocks/evidence-controls.md`). This applies both to
+the change under review and to the findings you report about it:
+
+- A negative result asserted without a positive control is a
+  finding. "Not found" and "the query never ran" are
+  indistinguishable from the result alone, so a change that reports
+  nothing found must also show something being found through the
+  same code path. For a pattern-based check, show the pattern
+  matching a line you know is present; a judgment review satisfies
+  this by naming the files it read.
+- A claim says what was compared, not what kind of check was run.
+  "Matches HEAD plus the one staged file" is the claim; "verified
+  against HEAD" implies more than was done, and the gap between the
+  two is where overclaiming lives.
+- Where a document asserts a count drawn from a file, the
+  reconciliation is an explicit step and the command that did it is
+  recorded. A figure and its evidence in separate files drift
+  silently, and a reader cannot repeat a check nobody wrote down.
+- A checksum proves the bytes are the ones stored. It cannot prove
+  the right bytes were stored, so treat integrity and correctness
+  as separate questions with separate evidence.
+- Coordinating with other agents or sessions follows `docs/swarm.md`
+  in shakenfist/development.
+<!-- shared-block-end -->
+
 Report findings as a bullet list grouped by file.
 
 ### 2c. Documentation review
@@ -536,7 +628,7 @@ Report findings as a bullet list grouped by file.
 Check that documentation matches the current code state. Read
 `git diff "${AUDIT_RANGE:-origin/develop...HEAD}"` and verify:
 
-<!-- shared-block: readme-discipline v1 -->
+<!-- shared-block: readme-discipline v2 -->
 README discipline (shared block; do not edit -- the canonical
 copy lives in shakenfist/development at
 `templates/shared-blocks/readme-discipline.md`):
@@ -552,6 +644,10 @@ copy lives in shakenfist/development at
 - README growth is itself a finding: if the diff adds README
   content that belongs in `docs/`, flag it as blocking and
   move it.
+- A short section near the end that says where to arrange
+  paid support, commercial development or sponsorship is part
+  of the pitch, not growth. Keep it to a few lines and link to
+  the page that holds the details, rather than copying them.
 <!-- shared-block-end -->
 
 <!-- shared-block: llm-doc-discipline v1 -->
@@ -629,6 +725,42 @@ copy lives in shakenfist/development at
 - The API is the product's interface, so a change to it is a
   documentation change by definition. An endpoint, field or event
   added without its reference page updated is a finding.
+
+<!-- shared-block: reading-guide-discipline v1 -->
+Reading guide discipline (shared block; do not edit -- the
+canonical copy lives in shakenfist/development at
+`templates/shared-blocks/reading-guide-discipline.md`):
+
+- Where the project carries a reading guide,
+  `docs/reading-guide.md` is an order to read its code in and
+  what to look at in each file: the invariants a file keeps,
+  where a mistake would be subtle, and what to read beside it.
+  The top-level `README.md` links it, so somebody who was never
+  told finds it anyway. The `reading-guide` consistency
+  criterion decides which projects need one; this is what review
+  asks of it once it is there.
+- A diff that adds, moves, splits or renames a file the guide
+  names leaves the guide wrong, and a guide describing code that
+  is not there is worse than none. Fixing it belongs in the same
+  branch; leaving it is a finding.
+- The guide names code by symbol rather than by line number, and
+  states the conventions that hold everywhere once, at the
+  front, rather than a file at a time.
+- **If the guide has to explain something that makes no sense,
+  the finding is in the code and not in the guide.** A seam that
+  has to be apologised for, a flow the reader is walked around
+  rather than through, a file whose contents can only be
+  explained by how it came to be: write the explanation down,
+  and then raise the refactor it is asking for. A reading guide
+  is the cheapest structural review a project gets -- nothing
+  else makes somebody state, in order and in prose, what each
+  part of the system is for -- and a design that cannot survive
+  being stated that way has already told you something.
+- That refactor is a finding, not a blocker on the branch under
+  review. Say how large it looks and where it should land --
+  here, or as a plan of its own -- and leave the decision with
+  the operator.
+<!-- shared-block-end -->
 
 <!-- shared-block: plan-phase-references v1 -->
 Plan phase references (shared block; do not edit -- the canonical
