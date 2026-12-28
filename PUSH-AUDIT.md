@@ -40,44 +40,42 @@ code and apply judgment. They can be spawned in parallel.
 The management session reviews all findings, fixes any issues,
 and confirms the push.
 
-Every diff command below reads a range held in one variable,
-`AUDIT_RANGE`. Run `git fetch origin` first: `origin/develop` is
-itself a cached ref that only advances on fetch, so a clone
-left alone for a while would otherwise widen the audit
-silently, even under the range below.
+<!-- shared-block: audit-range-rule v1 -->
+Audit range (shared block; do not edit -- the canonical copy lives
+in shakenfist/development at
+`templates/shared-blocks/audit-range-rule.md`):
 
-The default, for work not yet merged, is `origin/develop...HEAD`.
-Work that has already landed sets `AUDIT_RANGE` explicitly
-instead: a phase that landed as one merge commit sets
-`AUDIT_RANGE=<sha>^1..<sha>`, and a plan whose phases landed as
-several merges runs every command once per merge. A phase that
-landed on `develop` directly, with no merge commit, sets
-`AUDIT_RANGE=<first>^..<last>` -- with the caret. `first..last`
-is the label the `Merged` column records, but `A..B` excludes
-`A`, so the diff that actually covers that label is one commit
-wider than the bare range; drop the caret and the first commit
-of the phase silently falls out of the diff, which is where a
-version bump or a column addition tends to live.
+- Fetch first. The default range runs from the remote-tracking
+  default branch to `HEAD`, with three dots. Never diff against a
+  local branch: a stale one silently adds other people's work to the
+  audit.
+- Write each command's range as
+  `"${AUDIT_RANGE:-origin/<default-branch>...HEAD}"`, with this
+  repository's default branch spelled out. A bare `$AUDIT_RANGE`
+  that is unset leaves `git diff` comparing the working tree with
+  the index, which is empty on a clean checkout, so every check
+  passes over nothing.
+- Work that has already landed is outside the default range. Audit
+  it from its recorded landings: `<sha>^1..<sha>` for a merge
+  commit, `<first>^..<last>` for commits that landed directly. Read
+  several landings one at a time and pool the findings, or read the
+  union of their diffs. Never use one span from the first landing to
+  the last: it also holds unrelated work.
+- A sub-agent's shell inherits nothing. Give every reviewer the
+  resolved range, or a patch file made from it, including when
+  another document sends a reviewer to a brief in this file.
+- Every review reports the insertions and deletions it read. An
+  empty diff, or totals that do not match the range, means the work
+  was not audited, not that it passed.
+<!-- shared-block-end -->
 
-Every command below is written
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`, with the
-default in the shell expansion rather than left for the reader
-to export: an unset bare `$AUDIT_RANGE` diffs the working tree
-instead, which is empty on a clean checkout, and every check
-then passes over nothing.
-
-One consequence matters for wave 2, because it is silent. A
-sub-agent runs in its own shell and inherits nothing, so a brief
-handed over with the expansion in it expands to the default --
-which against already-landed work is the empty diff this rule
-exists to prevent, and an empty diff reads as a clean review. So
-the management session substitutes the concrete range into each
-wave 2 brief rather than passing the expansion, tells each agent
-which range it is reading, and requires every report to state
-the insertion and deletion totals it measured. A report whose
-totals do not match the range is re-run rather than triaged: it
-is the one check on this that does not depend on the agent
-noticing its own mistake.
+Every diff command below is written with that default already in
+it. Work that has already landed sets `AUDIT_RANGE` instead, and
+a plan whose phases landed as several merges runs every command
+once per merge. In the wave 2 briefs the command names the range
+to read: the management session replaces it with the resolved
+range, tells each agent which range that is, and re-runs, rather
+than triages, a report whose totals do not match.
 
 ## Wave 1: Mechanical checks
 
@@ -264,7 +262,8 @@ files over 800 lines: read each of those whole, not only its
 hunks, and judge it against `source-file-size` below.
 
 Then the judgment-level review of
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`:
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
+(the management session replaces this with the resolved range):
 
 - **Per-network or global?** For every piece of state the diff
   adds or changes, decide which it is, and say so. A cache, a
@@ -527,7 +526,8 @@ and whether it is blocking or advisory.
 
 **Brief for sub-agent:**
 
-Review `git diff "${AUDIT_RANGE:-origin/develop...HEAD}"` for test
+Review `git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
+(the management session replaces this with the resolved range) for test
 coverage. Tests are Rust: unit tests beside the code, integration
 tests under `teneral/tests/`, and the differential rig under
 `teneral/tests/differential/`, which compares teneral's bytes with
@@ -659,7 +659,8 @@ Report findings as a bullet list grouped by file.
 **Brief for sub-agent:**
 
 Check that documentation matches the current code state. Read
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"` and verify:
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
+(the management session replaces this with the resolved range) and verify:
 
 <!-- shared-block: readme-discipline v2 -->
 README discipline (shared block; do not edit -- the canonical
@@ -848,7 +849,8 @@ is a valid answer.
 **Brief for sub-agent:**
 
 Security review of
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`. Read the
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
+(the management session replaces this with the resolved range). Read the
 actual code, not just the diff summary.
 
 The threat model: this daemon listens on unauthenticated network
