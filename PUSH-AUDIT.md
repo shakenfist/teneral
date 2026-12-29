@@ -69,12 +69,11 @@ in shakenfist/development at
   was not audited, not that it passed.
 <!-- shared-block-end -->
 
-Every diff command below spells the default as `origin/develop`.
-Work that has already landed sets `AUDIT_RANGE` instead, and a plan
-whose phases landed as several merges runs every command once per
-merge. The caret matters: `A..B` excludes `A`, so a bare
-`first..last` drops the phase's first commit, which is where a
-version bump or a new column tends to live. In the wave 2 briefs the
+Run `git fetch origin` before starting: `origin/develop` is itself
+a cached ref that only advances on fetch. Every diff command below
+spells that default out. Work that has already landed sets
+`AUDIT_RANGE` instead, and a plan whose phases landed as several
+merges runs every command once per merge. In the wave 2 briefs the
 management session replaces the range placeholder with the resolved
 range, tells each agent which range that is, and re-runs, rather
 than triages, a report whose totals do not match.
@@ -264,11 +263,15 @@ files over 800 lines: read each of those whole, not only its
 hunks, and judge it against `source-file-size` below.
 
 Then the judgment-level review of
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
-(the management session replaces this with the resolved range). Report the insertion and deletion totals you read; if the diff is empty, or the range still reads
-`${AUDIT_RANGE...}` rather than resolved commits, stop and ask the management session for the range
-instead of reporting a clean review.
-Then:
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`.
+
+The management session resolves that range placeholder to the
+commits it wants audited. Report the insertion and deletion totals
+you read; an empty diff means the work was not audited, so stop and
+ask the management session for the range rather than reporting a
+clean review.
+
+Review for:
 
 - **Per-network or global?** For every piece of state the diff
   adds or changes, decide which it is, and say so. A cache, a
@@ -531,13 +534,17 @@ and whether it is blocking or advisory.
 
 **Brief for sub-agent:**
 
-Review `git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
-(the management session replaces this with the resolved range). Report the insertion and deletion totals you read; if the diff is empty, or the range still reads
-`${AUDIT_RANGE...}` rather than resolved commits, stop and ask the management session for the range
-instead of reporting a clean review.
-Then review it for test
-coverage. Tests are Rust: unit tests beside the code, integration
-tests under `teneral/tests/`, and the differential rig under
+Review `git diff "${AUDIT_RANGE:-origin/develop...HEAD}"` for test
+coverage.
+
+The management session resolves that range placeholder to the
+commits it wants audited. Report the insertion and deletion totals
+you read; an empty diff means the work was not audited, so stop and
+ask the management session for the range rather than reporting a
+clean review.
+
+Tests are Rust: unit tests beside the code, integration tests under
+`teneral/tests/`, and the differential rig under
 `teneral/tests/differential/`, which compares teneral's bytes with
 a dnsmasq exchange captured in a lab. It runs no dnsmasq itself,
 deliberately: the lab is the only lawful place dnsmasq runs, and
@@ -667,10 +674,14 @@ Report findings as a bullet list grouped by file.
 **Brief for sub-agent:**
 
 Check that documentation matches the current code state. Read
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
-(the management session replaces this with the resolved range). Report the insertion and deletion totals you read; if the diff is empty, or the range still reads
-`${AUDIT_RANGE...}` rather than resolved commits, stop and ask the management session for the range
-instead of reporting a clean review.
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`.
+
+The management session resolves that range placeholder to the
+commits it wants audited. Report the insertion and deletion totals
+you read; an empty diff means the work was not audited, so stop and
+ask the management session for the range rather than reporting a
+clean review.
+
 Then verify:
 
 <!-- shared-block: readme-discipline v2 -->
@@ -860,12 +871,14 @@ is a valid answer.
 **Brief for sub-agent:**
 
 Security review of
-`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`
-(the management session replaces this with the resolved range). Report the insertion and deletion totals you read; if the diff is empty, or the range still reads
-`${AUDIT_RANGE...}` rather than resolved commits, stop and ask the management session for the range
-instead of reporting a clean review.
-Read the
+`git diff "${AUDIT_RANGE:-origin/develop...HEAD}"`. Read the
 actual code, not just the diff summary.
+
+The management session resolves that range placeholder to the
+commits it wants audited. Report the insertion and deletion totals
+you read; an empty diff means the work was not audited, so stop and
+ask the management session for the range rather than reporting a
+clean review.
 
 The threat model: this daemon listens on unauthenticated network
 segments, serves many networks from one process, assigns the

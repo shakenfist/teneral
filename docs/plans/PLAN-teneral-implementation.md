@@ -878,17 +878,18 @@ and each is audited with the caret, per `plan-push-audit-phase` --
 `fa77a8e^..1337e79`, `482edf7^..8fa1b4b`, `a6189fc^..190425f` and
 `14dce3a^..5a2ef38`. Phases 5 and 6 landed as one merge commit
 each, so they are audited as `c2cfacc^1..c2cfacc` and
-`2ad0f29^1..2ad0f29`. The six are read one at a time with the findings pooled
-across all of them, or as the union of their diffs, per `plan-push-audit-phase`,
-and never as one span from `fa77a8e` to `2ad0f29`, which also holds unrelated
-work. Those six ranges are the whole of what this
-plan has landed in teneral so far; the homelab halves of phases
-1, 6, 7a and 8 (`homelab-deployments-lfs 658caab (!12)`,
-`3b94326 (!13)` and `55ac9f6 (!14)`) are deliberately not among
-them, for the reason the next paragraph gives. `!14` is one merge
-request carrying two phases' experiments -- 9 and 10 are 7a's,
-which merged in teneral without them, and 11 to 13 are phase 8's
--- so the same commit is the record for both rows.
+`2ad0f29^1..2ad0f29`. Those six ranges are the whole of what this
+plan has landed in teneral so far. They are read one at a time with
+the findings pooled across all of them, or as the union of their
+diffs, per `plan-push-audit-phase`, and never as one span from
+`fa77a8e` to `2ad0f29`, which also holds unrelated work. The
+homelab halves of phases 1, 6, 7a and 8
+(`homelab-deployments-lfs 658caab (!12)`, `3b94326 (!13)` and
+`55ac9f6 (!14)`) are deliberately not among them, for the reason
+the next paragraph gives. `!14` is one merge request carrying two
+phases' experiments -- 9 and 10 are 7a's, which merged in teneral
+without them, and 11 to 13 are phase 8's -- so the same commit is
+the record for both rows.
 
 One wrinkle is specific to this project. Some phases land in
 **other** repositories -- the research spikes add a playbook to
