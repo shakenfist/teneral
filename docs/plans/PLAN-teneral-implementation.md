@@ -758,7 +758,7 @@ for a phase that is written down but deliberately not scheduled,
 and this project has several: do not promote one to `Not started`
 to make the table look busier.
 
-<!-- shared-block: plan-push-audit-phase v5 -->
+<!-- shared-block: plan-push-audit-phase v6 -->
 Push audit phase (shared block; do not edit -- the canonical
 copy lives in shakenfist/development at
 `templates/shared-blocks/plan-push-audit-phase.md`):
@@ -771,12 +771,15 @@ copy lives in shakenfist/development at
   `Superseded` and does not carry the phase is not reopened to
   acquire one, and a plan that has the phase runs it even if it
   reaches `Complete` before the phase does.
-- That phase audits the accumulated diff of every phase in the plan
-  against the default branch, not the diff of the last phase alone.
-  Auditing one phase at a time would miss what the phases did to
-  each other -- the duplicated helper that only exists once phases
-  three and six have both landed, the doc page that phase two made
-  wrong and phase five never revisited.
+- That phase audits what every phase of the plan landed, taken
+  together, not the last phase alone. Read it from the recorded
+  landings, either in one pass per landing with the findings pooled,
+  or as the union of the landings' diffs. Never read it as one span
+  from the first landing to the last, which also holds unrelated
+  work. Auditing one phase at a time without pooling would miss what
+  the phases did to each other -- the duplicated helper that only
+  exists once phases three and six have both landed, the doc page
+  that phase two made wrong and phase five never revisited.
 - Once the plan's phases have merged, a diff against the default
   branch is empty and would read as a clean audit. The range is not
   reliably derivable after the fact either: unrelated work lands on
@@ -876,13 +879,17 @@ and each is audited with the caret, per `plan-push-audit-phase` --
 `14dce3a^..5a2ef38`. Phases 5 and 6 landed as one merge commit
 each, so they are audited as `c2cfacc^1..c2cfacc` and
 `2ad0f29^1..2ad0f29`. Those six ranges are the whole of what this
-plan has landed in teneral so far; the homelab halves of phases
-1, 6, 7a and 8 (`homelab-deployments-lfs 658caab (!12)`,
-`3b94326 (!13)` and `55ac9f6 (!14)`) are deliberately not among
-them, for the reason the next paragraph gives. `!14` is one merge
-request carrying two phases' experiments -- 9 and 10 are 7a's,
-which merged in teneral without them, and 11 to 13 are phase 8's
--- so the same commit is the record for both rows.
+plan has landed in teneral so far. They are read one at a time with
+the findings pooled across all of them, or as the union of their
+diffs, per `plan-push-audit-phase`, and never as one span from
+`fa77a8e` to `2ad0f29`, which also holds unrelated work. The
+homelab halves of phases 1, 6, 7a and 8
+(`homelab-deployments-lfs 658caab (!12)`, `3b94326 (!13)` and
+`55ac9f6 (!14)`) are deliberately not among them, for the reason
+the next paragraph gives. `!14` is one merge request carrying two
+phases' experiments -- 9 and 10 are 7a's, which merged in teneral
+without them, and 11 to 13 are phase 8's -- so the same commit is
+the record for both rows.
 
 One wrinkle is specific to this project. Some phases land in
 **other** repositories -- the research spikes add a playbook to
@@ -1052,7 +1059,7 @@ already in the fleet.
 
 ### Step-level guidance
 
-<!-- shared-block: subagent-step-guidance v1 -->
+<!-- shared-block: subagent-step-guidance v2 -->
 Sub-agent step guidance (shared block; do not edit -- the
 canonical copy lives in shakenfist/development at
 `templates/shared-blocks/subagent-step-guidance.md`):
@@ -1092,6 +1099,14 @@ the implementing agent does not repeat it. Instead of "add storage
 functions for the new object", name the functions to add, the file
 they belong in, the existing equivalent to mirror (with line
 numbers), and any registration the change also needs.
+
+A brief written to prevent a failure can reintroduce it. Before
+writing a verification step, name each file it tests and say why
+that file is quiet when the work did nothing. A file whose bytes
+the run itself changes, because it carries a timestamp or the very
+data the run bumps, can never report "nothing moved" as a whole
+file, so it belongs in a did-anything-change test only if the
+brief says which part of it is excluded.
 
 The better the brief, the lower the effort level needed and the
 lighter the model that can succeed.
