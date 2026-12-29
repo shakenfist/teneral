@@ -969,6 +969,10 @@ After all agents complete:
 
 - [ ] Wave 1 passed (`pre-commit` clean, `make lint`, `make test`
       and `make deny` clean, greps reviewed).
+- [ ] Every wave 2 report stated the insertions and deletions it
+      read, the totals match the audited range, and each sub-agent
+      was handed the resolved range rather than its expansion. A
+      report that fails any of these is re-run, not triaged.
 - [ ] Wave 2 findings reviewed.
 - [ ] Any blocking findings from 2a/2b/2c fixed and re-verified.
 - [ ] Security findings assessed -- critical and high must be
@@ -988,5 +992,5 @@ After all agents complete:
       that repository's default branch.
 - [ ] Commit history is clean -- no fixups that should be
       squashed, no accidental files, no WIP messages.
-- [ ] Branch is up to date with `develop`.
+- [ ] Branch is up to date with `origin/develop`.
 - [ ] Ready to push.
