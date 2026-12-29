@@ -1,1 +1,8 @@
-[]
+[
+    {
+        "enforcement": "active",
+        "id": 30739854,
+        "name": "Protect default branch history",
+        "target": "branch"
+    }
+]
