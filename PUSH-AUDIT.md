@@ -200,11 +200,14 @@ git diff "${AUDIT_RANGE:-origin/develop...HEAD}" -- '*.rs' | \
     grep -nE '^\+.*#\[allow\('
 git diff "${AUDIT_RANGE:-origin/develop...HEAD}" -- 'deny.toml' | grep -nE '^\+'
 
-# Plan references added to code, which the `plan-references-in-code`
-# block below makes a finding. Markdown and plans directories, where
-# plans cite themselves, are excluded; the plans exclusion needs
-# `glob` magic, without which `docs/**/plans/**` matches nothing under
-# docs/plans/. A hit is a candidate for the reviewer, not a verdict.
+# Spelled-out plan citations added to code, which the
+# `plan-references-in-code` block below makes a finding. Bare labels
+# (`D13`, `P7`) are the same finding but too noisy to grep (`4.4.3-P1`
+# version strings); the 2a sub-agent finds them. Markdown and plans
+# directories, where plans cite themselves, are excluded; the plans
+# exclusion needs `glob` magic, without which `docs/**/plans/**`
+# matches nothing under docs/plans/. A hit is a candidate for the
+# reviewer, not a verdict.
 git diff "${AUDIT_RANGE:-origin/develop...HEAD}" -- ':!*.md' ':(exclude,glob)docs/**/plans/**' | \
     grep -niE '^\+[^+].*(\bphases?\s+[0-9]+[a-z]*\b|\bphase-[0-9]+\b|\bdecisions?\s+[0-9]+\b|\bsteps?\s+[0-9]+[a-z]+\b|PLAN-[A-Za-z0-9._-]+\.md)'
 
