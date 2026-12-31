@@ -152,7 +152,7 @@ repos:
   # Shell scripts, wherever they land. -x so a script that sources a
   # sibling is followed rather than guessed at.
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
         files: ^(scripts|tools)/
@@ -172,6 +172,6 @@ repos:
   # tricks and pasted credentials. A weekly fleet audit reports the
   # same thing; this is what catches it in the commit that writes it.
   - repo: https://github.com/stbenjam/skillsaw
-    rev: v0.23.0
+    rev: v0.25.0
     hooks:
       - id: skillsaw
